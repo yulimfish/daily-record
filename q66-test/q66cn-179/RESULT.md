@@ -53,6 +53,20 @@
 - 分别对 Boot 1 / Boot 2 临时副本执行 12 项篡改负测（Boot 1 多余 `2.wav`、`prefix.bin` 摘要翻转、`open.tmp` 截断；Boot 2 篡改 `2.wav` 样本、截断 `open.tmp`、篡改 `prefix.bin` 魔数或摘要、修改 `corrupt.wav`、翻转 `done.bin` 的重跑/拒绝标志或 SHA-256、添加残留 `2.tmp`），[校验器](recovery/verify.py) 全部拒绝。
 - 本探针验证了正常关机后跨重启的 LittleFS 持久性、Supervisor 重载激活与持久化前缀元数据恢复；尚未验证写入中强断电（无 `sync`/QEMU 强杀）、无 `O_EXCL` 下的并发建档、真实麦克风或可用空间查询。不得用于已有数据的设备。
 
+## 固件直调麦克风采集（项目内实现，未改上游 Canopus）
+
+从 Q66CN `4.100.179` 固件 `vela_ap.bin`（SHA-256 `307adabe0ff61c77be73d045a8260e279cddd131c7a535a2678eb34199278a2b`，XIP 基址 `0x0C0C0000`、RO 数据别名 `0x2C0C0000`）静态逆向并定位到完整 BES AudioFlinger 采集链路与硬件输入表：
+
+- `nuttx_audio_open`（`0x0c918a75`）、`nuttx_audio_start`（`0x0c918c61`）、`nuttx_audio_stop`（`0x0c918ca9`）、`nuttx_audio_close`（`0x0c918c0d`），内部转发至 `af_stream_open/start/stop/close`（`0x0c91bf35` / `0x0c91c169` / `0x0c91c30d` / `0x0c91c3c9`）。
+- 硬件麦克风输入表 `cfg_aud_input_path_cfg`（`0x2cb05eb0`）为唯一入口：`io_path = 1`（`AUD_IO_PATH_INPUT_MIC`）、`mic_map = 0x00050007`。
+- `af_thread` 全局句柄位于 `0x200f3948`，开机后已由系统初始化。
+
+在独立 Mirage `.179` 设备运行 [mic179 探针](mic/src/lib.rs)（[运行日志](mic/run.log)），以 16 kHz / 单声道 / 16-bit / 20 ms 半缓冲 / `INT_CODEC` / `CAPTURE` 调用上述 4 个固件地址，关机后读回 `/canopus/m.mic179/mic_result.bin`：
+
+- `af_thread=0x200a2748`（开机已就绪）、`open_ok=1`、`start_ret=0`、`stop_ret=0`、`close_ret=0`，全程无崩溃/断言且干净释放。
+- `cb_count=0`（预期结果：Mirage `best1503` 模拟器未驱动 CODEC RX DMA 请求线 `0x32`，因此模拟器内不会触发 DMA 半缓冲回调；真机音频帧波形与功耗仍待真机验证）。
+- 已在项目内实现 [daily_record/src/mic.rs](../../daily_record/src/mic.rs)（带目标检查、4 函数 Thumb-2 入口序言与 `cfg_aud_input_path_cfg` 运行时指纹校验、16 KiB 无锁 SPSC 环形缓冲与停录后过期回调丢弃），主机 26 项单测与 `thumbv8m` 交叉检查全部通过，未改动任何上游 Canopus 文件。
+
 ## 首次启动检查（历史记录）
 
 ## 固件和支持依据

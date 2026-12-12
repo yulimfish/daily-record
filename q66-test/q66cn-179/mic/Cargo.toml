@@ -1,0 +1,16 @@
+[package]
+name = "mic179"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+device = []
+
+[dependencies]
+canopus-abi = { path = "../../../../Canopus/sdk/rust/canopus-abi" }
+
+[workspace]

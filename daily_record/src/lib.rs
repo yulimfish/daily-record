@@ -11,6 +11,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 pub mod consent;
+pub mod mic;
 mod protocol;
 mod endpoint;
 pub mod sender;
@@ -24,6 +25,7 @@ static CONNECT_STATUS: AtomicI32 = AtomicI32::new(-38);
 static CALLBACK_BUSY: AtomicBool = AtomicBool::new(false);
 // Canopus delivers Connect callbacks on the serialized module/UI owner.
 static mut ENDPOINT: endpoint::Endpoint = endpoint::Endpoint::new();
+static mut MIC: mic::MicCapture = mic::MicCapture::new_q66cn_179();
 
 struct UnverifiedBackend;
 impl sender::Backend for UnverifiedBackend {
@@ -80,6 +82,12 @@ pub extern "C" fn canopus_mod_prepare(_ctx: *const ContextV1) -> i32 {
 #[no_mangle]
 pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
     ACTIVE.store(false, Ordering::Release);
+    unsafe {
+        let mic_ctl = &mut *core::ptr::addr_of_mut!(MIC);
+        if mic_ctl.is_running() {
+            let _ = mic_ctl.stop();
+        }
+    }
     if !ctx.is_null() {
         if let Some(c) = context(ctx) {
             if unsafe { services_has(ctx, SVC_CONNECT, 1) } && !c.connect.is_null() {

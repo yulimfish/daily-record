@@ -9,7 +9,8 @@
 - `q66-test/q66cn-179/pcm/` 独立合成探针已按 32,000 B/s 写出 4 个 256 KiB WAV，关机后 524,200 帧读回一致。该探针未接入业务录音器，不能证明音频采集。
 - `q66-test/q66cn-179/recorder/` 已在独立测试模块中接入 Rust `Recorder`，关机后读回两段满文件和一段尾段，320,000 帧逐帧一致。空间预算仅用于测试，正式构建仍拒绝未验证采集和敏感传输。
 - `q66-test/q66cn-179/recovery/` 已在独立测试模块中完成 Mirage `.179` **跨重启**恢复验证：Boot 1 封存 `1.wav`、写出未封尾奇尾 `open.tmp` 并原子落盘带 SHA-256 校验的 `prefix.bin` 后关机；Boot 2 重启后重载 Supervisor 并自动激活模块，读回 `prefix.bin` 并调用 Rust `recover_pcm` 重建 `2.wav`、完成幂等重跑与受损目标拒绝校验。两轮关机读回均通过独立校验，12 项篡改负测全部拒绝。本探针验证了正常关机后的跨重启持久性，未证明写入中强断电。
-- 下一步优先确认受支持的音频输入和可用空间查询。当前 Canopus 未公开麦克风服务（`canopus_services.h` 无录音组），`canopus_fs_obj` 无 `statvfs` 可用空间查询及 `O_EXCL` 独占建档标志，Mirage 的 best1503 板级代码未找到音频输入接线。写入中强断电恢复、双端身份和插件持久化仍待解决。
+- `q66-test/q66cn-179/mic/` 与 `daily_record/src/mic.rs` 已在**本项目内**实现 Q66CN `4.100.179` 固件直调麦克风采集（未改上游 Canopus）：调用 `nuttx_audio_open/start/stop/close`（`0x0c918a75` / `0x0c918c61` / `0x0c918ca9` / `0x0c918c0d` → `af_stream_*`），带目标与运行时 Thumb-2 序言/`cfg_aud_input_path_cfg` 指纹校验及 16 KiB 无锁 SPSC 环形缓冲。Mirage `.179` 实测 `af_thread=0x200a2748`、`open_ok=1`、`start_ret=0`、`stop_ret=0`、`close_ret=0`（模拟器无 CODEC RX DMA 驱动，真实音频回调需真机验证）。主机测试现为 45 + 26 + 44 全部通过。
+- 下一步优先确认可用空间查询（`statvfs`）、将 `mic.rs` SPSC 缓冲与 `Recorder` / 存储链路在模块内闭环接线，以及写入中强断电恢复、双端身份和插件持久化。
 
 ## 历史交接（以下进度、版本和命令可能过时）
 
