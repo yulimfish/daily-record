@@ -1,0 +1,18 @@
+[package]
+name = "recovery179"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+device = []
+
+[dependencies]
+daily-record-core = { path = "../../.." }
+canopus-abi = { path = "../../../../Canopus/sdk/rust/canopus-abi" }
+sha2 = { version = "0.10.9", default-features = false }
+
+[workspace]

@@ -38,6 +38,21 @@
 - 分别篡改临时副本中第二段的首个样本、尾段的 WAV 数据长度和完成标记的封存计数，[校验器](recorder/verify.py) 均拒绝。
 - 探针使用固定测试预算，按经过时间补生成输入。未验证麦克风、实时采集连续性、真实容量、目录断电持久性或正式模块接入。不得用于已有数据的设备。
 
+## Rust `recover_pcm` 跨重启未封尾段恢复与幂等重跑
+
+[恢复探针](recovery/src/lib.rs) 直接依赖仓库的 `daily-record-core`，分两次启动验证跨重启恢复：
+
+- **第 1 次启动（Boot 1）**：在空白目录中用 `Recorder::with_byte_budget` 封存第 1 段 `1.wav`（262,144 字节、131,050 帧），随后向第 2 段临时文件 `open.tmp` 写入 16,000 帧合成样本并额外追加 1 字节奇尾（`0xAA`）、同步后直接关闭句柄且不调用 `Recorder::stop()`，再将带魔数 `DRP1` 与 SHA-256 摘要的 64 字节已确认前缀元数据经 `prefix.tmp` 同步并原子改名为 `prefix.bin`，随后停止并关机，不执行恢复。
+- **第 2 次启动（Boot 2，真实重启）**：对同一隔离设备重新 `miragectl boot`，重新加载 Canopus Supervisor（重启后自动发现并激活已启用的 `recovery179`，槽位状态 `state:9`）。模块在 `activate` 中检测到 `1.wav`、`open.tmp` 与 `prefix.bin` 后进入恢复阶段：从 `prefix.bin` 读回并校验前缀元数据（非硬编码常量），校验 `open.tmp` 实际大小满足已确认前缀长度并限制读取边界，调用 `daily_record_core::recovery::recover_pcm` 重建 `2.wav`（写入 `2.tmp`、校验大小并 `sync`、重开读回比对 SHA-256，再改名为 `2.wav`）；随后再次调用 `recover_pcm` 验证幂等重跑不重建临时文件，并对已存在的受损目标 `corrupt.wav` 验证返回 `RecoveryError::Verification` 且保留原文件。
+
+在独立 Mirage 库与空白 .179 设备运行两轮启动流程（Boot 1 使用 `band11_smoke.py 179 --region cn --module "<Daily record 绝对路径>/q66-test/q66cn-179/recovery" --activate --keep-device`，Boot 2 对同一设备重启并重载安装器与 `e2e_services`），分别在 Boot 1 关机后导出至 `build/recovery-readback/boot1/` 跑 `verify.py --phase boot1`，以及在 Boot 2 关机后导出至 `build/recovery-readback/boot2/` 跑 `verify.py --phase boot2`。
+
+- [两轮激活日志](recovery/run.log)。Boot 1 关机后读回仅包含 `1.wav`（262,144 B）、`open.tmp`（32,045 B）与 `prefix.bin`（64 B），无 `2.wav`、`done.bin` 或 `prefix.tmp`。
+- Boot 2 关机后读回仅包含 `1.wav`（262,144 B）、`2.wav`（32,044 B）、`open.tmp`（32,045 B）、`prefix.bin`（64 B）、`corrupt.wav`（21 B）和 `done.bin`（48 B），无残留 `2.tmp`、`prefix.tmp` 或 `corrupt.tmp`。
+- `1.wav`（131,050 帧）与跨重启恢复后的 `2.wav`（16,000 帧，丢弃 1 字节奇尾）逐样本与合成序列一致；`open.tmp`、`prefix.bin` 与 `corrupt.wav` 原样保留；`done.bin` 记录的帧数、丢弃字节数、幂等重跑标志（`repeat_ok=1`）、受损目标拒绝标志（`corrupt_rejected=1`）及 `2.wav` SHA-256（`8905a95ee087b5fb...`）均与主机独立校验相符。
+- 分别对 Boot 1 / Boot 2 临时副本执行 12 项篡改负测（Boot 1 多余 `2.wav`、`prefix.bin` 摘要翻转、`open.tmp` 截断；Boot 2 篡改 `2.wav` 样本、截断 `open.tmp`、篡改 `prefix.bin` 魔数或摘要、修改 `corrupt.wav`、翻转 `done.bin` 的重跑/拒绝标志或 SHA-256、添加残留 `2.tmp`），[校验器](recovery/verify.py) 全部拒绝。
+- 本探针验证了正常关机后跨重启的 LittleFS 持久性、Supervisor 重载激活与持久化前缀元数据恢复；尚未验证写入中强断电（无 `sync`/QEMU 强杀）、无 `O_EXCL` 下的并发建档、真实麦克风或可用空间查询。不得用于已有数据的设备。
+
 ## 首次启动检查（历史记录）
 
 ## 固件和支持依据

@@ -1,0 +1,26 @@
+target=xiaomi-band-11-4.100.179
+result=0
+exec_ok=true
+services test start
+control_open=true
+installed err=0 count=1 scan=00000000 slot0=state:3,class:0,version:1,flags:0
+slot0 id found
+enable result=8
+after-enable err=0 count=1 scan=00000000 slot0=state:5,class:0,version:1,flags:0
+activate result=5
+after-activate err=0 count=1 scan=00000000 slot0=state:9,class:0,version:1,flags:0
+-rw-rw-rw-        176  recovery179.cmi
+-rw-rw-rw-      29352  recovery179.ko
+PASS band 11 179: installer loaded the Supervisor, encrypted CPC2 installed recovery179
+--- BOOT 2 (post-reboot) ---
+target=xiaomi-band-11-4.100.179
+result=0
+exec_ok=true
+services test start
+control_open=true
+installed err=0 count=1 scan=00000000 slot0=state:9,class:0,version:1,flags:0
+slot0 id found
+enable result=8
+after-enable err=0 count=1 scan=00000000 slot0=state:5,class:0,version:1,flags:0
+activate result=5
+after-activate err=0 count=1 scan=00000000 slot0=state:9,class:0,version:1,flags:0
