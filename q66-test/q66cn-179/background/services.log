@@ -1,0 +1,50 @@
+target=xiaomi-band-11-4.100.179
+result=0
+exec_ok=true
+services test start
+control_open=true
+installed err=0 count=1 scan=00000000 slot0=state:3,class:0,version:1,flags:0
+slot0 id found
+enable result=8
+after-enable err=0 count=1 scan=00000000 slot0=state:5,class:0,version:1,flags:0
+activate result=5
+after-activate err=0 count=1 scan=00000000 slot0=state:9,class:0,version:1,flags:0
+========================================
+CANOPUS ALL SERVICES TEST REPORT
+========================================
+[PASS] Hook: Inline function hook & trampoline call
+[PASS] Hook: Pointer slot hook & restore
+[PASS] Hook: Auto-deduced pointer hook & unhook slot cleanup
+[PASS] Hook: boundary check & duplicate hook defense
+[PASS] Hook: registered function redirects mock RAM slot
+[PASS] KV: roundtrip, clear & persistent reboot probe
+sync=ok
+[PASS] FS: open, write, sync, size, seek, tell, read, close
+[PASS] FS: write_all, read_all, stat, exists, rename, mkdir, remove
+[PASS] FS: absolute path, append, protected Canopus state & NOTFOUND code
+[PASS] FS: opendir, readdir, closedir
+[PASS] Mem: alloc 256B, realloc 512B, overflow reject, calloc 64B & free (128K heap)
+[PASS] System: target, module, model, version, uptime, battery, property & reboot ptr
+[PASS] Time: clocks & sleep duration
+time=v2
+[PASS] Timers: callback dispatch, stop & destroy
+[SKIP] Haptics: no vibrator entry point on this target
+[PASS] Display: screen state is 0 or 1
+[PASS] Display: brightness override & readback
+[PASS] Display: resolution
+[PASS] Display: owned wake lock acquire/release
+[PASS] Display: wake screen
+[PASS] Bus: subscribe, publish & synchronous dispatch
+[PASS] Bluetooth: link, adapter state & L2 registration
+[PASS] Log: multi-level logger API calls
+[PASS] Notify: title, icon path refusals & haptic result
+peer=no
+[PASS] Connect: listen, send & remote listening
+[PASS] UI: declarative builder using snapshot test backend
+[PASS] UI pages: entry registered, validated and removed
+[SKIP] QuickApp Features: no QuickApp dispatch on this target
+========================================
+SUMMARY: 26/28 PASSED, FAILS=0, SKIPS=2
+========================================
+TESTS_COMPLETE:26/28 SKIPS=2
+RuntimeError: Unexpected skipped services: ['Haptics: no vibrator entry point on this target', 'QuickApp Features: no QuickApp dispatch on this target']

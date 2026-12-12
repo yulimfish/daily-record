@@ -1,0 +1,11 @@
+schema = 1
+[module]
+id = "timer179"
+version = "1.0.0"
+version_code = 1
+kind = "portable"
+language = "c"
+lifecycle = "removable"
+canopus_abi = "2"
+[build]
+sources = ["timer.c"]
