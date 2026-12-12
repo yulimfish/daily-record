@@ -28,6 +28,16 @@
 - 关机后从 `/canopus/m.pcm179/` 读回 `0.wav` 至 `3.wav` 到本地 `build/pcm179/`。每个文件 262,144 字节，单声道 16 kHz、16 位、131,050 帧。拼接 PCM 后逐帧与从 0 开始、按 65536 回绕的小端计数器比对，524,200 帧全部相同。
 - 这是对模拟器定时调度和文件系统的短时验证。数据可在回调中补生成，不能证明实时采集没有丢帧。没有覆盖真实录音、业务录音器、任意时刻停止、掉电或低空间场景。
 
+## Rust Recorder 跨段与停止封尾
+
+[测试模块](recorder/src/lib.rs) 直接依赖仓库的 `daily-record-core`，使用 `Recorder::with_byte_budget` 接收 20 秒等效的 16 kHz 单声道合成样本。每段先预留 44 字节，封存时按实际帧数回写 WAV 头，再检查文件大小、同步、关闭并改名。末段由 `Recorder::stop()` 封存。
+
+在与 Daily record 同级的 `Canopus` 仓库中运行 `python3 scripts/emu/band11_smoke.py 179 --region cn --module "<Daily record 绝对路径>/q66-test/q66cn-179/recorder" --activate --keep-device`。仅限新建的独立 Mirage 库与空白设备，使用原生 ABI 2 bridge。关机后用 `miragectl fs get` 从 `nand_data` 的 `/canopus/m.recorder179/` 导出所有文件到空目录，再执行 `python3 verify.py <导出目录>`。
+
+- [激活日志](recorder/run.log)。实测用时 20,056 ms。前两段各 262,144 字节、131,050 帧，尾段 115,844 字节、57,900 帧。共 320,000 帧，逐样本与合成序列一致，且与 `done.bin` 中的封存计数相符。原始读回文件仅留在 `build/recorder-readback/`。
+- 分别篡改临时副本中第二段的首个样本、尾段的 WAV 数据长度和完成标记的封存计数，[校验器](recorder/verify.py) 均拒绝。
+- 探针使用固定测试预算，按经过时间补生成输入。未验证麦克风、实时采集连续性、真实容量、目录断电持久性或正式模块接入。不得用于已有数据的设备。
+
 ## 首次启动检查（历史记录）
 
 ## 固件和支持依据

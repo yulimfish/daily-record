@@ -4,11 +4,11 @@
 
 Use Q66CN 4.100.179 exclusively for further testing. The original plan below is historical. Use an isolated Mirage library and synthetic data. Keep production capture and sensitive transfer disabled until the platform requirements in DESIGN.md are met.
 
-- [x] Verify host recording, recovery, consent and transfer logic (44 core, 22 device and 44 plugin tests).
+- [x] Verify host recording, recovery, consent and transfer logic (45 core, 22 device and 44 plugin tests).
 - [x] Install and activate Daily record through CPC2 on Mirage (`12934fc`).
 - [x] Verify short background timer writes across a dark screen and wake (`8070ac6`). The broader service gate still reports two unexpected skips.
 - [x] Check four full synthetic WAV segments using an independent C probe (`d13bdca`).
-- [ ] Exercise the Rust `Recorder` against Canopus storage, including a partial final segment and independent readback.
+- [x] Exercise the Rust `Recorder` against Canopus storage, including a partial final segment and independent readback (`q66-test/q66cn-179/recorder`).
 - [ ] Establish supported audio input, available space, exclusive creation, crash recovery and long-duration background behavior.
 - [ ] Verify authenticated plugin transfer, durable receipts and export. UI work still awaits approval.
 
