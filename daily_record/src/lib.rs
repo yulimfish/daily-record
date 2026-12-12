@@ -8,15 +8,19 @@ use canopus_abi::*;
 use canopus_runtime::*;
 use core::ffi::c_char;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use daily_record_core::segment_index::REASON_NORMAL;
 
 pub mod capture_pipeline;
 pub mod consent;
 pub mod fs_space;
+pub mod heap;
 pub mod mic;
 mod protocol;
 mod endpoint;
 pub mod sender;
+pub mod storage;
 #[cfg(test)] mod sender_tests;
 #[cfg(test)] mod protocol_tests;
 
@@ -25,9 +29,19 @@ static RESIDENT: AtomicBool = AtomicBool::new(false);
 // 0 available, -38 unavailable; failures from listen are retained verbatim.
 static CONNECT_STATUS: AtomicI32 = AtomicI32::new(-38);
 static CALLBACK_BUSY: AtomicBool = AtomicBool::new(false);
-// Canopus delivers Connect callbacks on the serialized module/UI owner.
+static TIMER_ID: AtomicI32 = AtomicI32::new(-1);
+static CHECKPOINT_TICKS: AtomicU32 = AtomicU32::new(0);
+// 0 = clean, 1 = recovered unsealed segment, 2 = closed without tail, 3 = recovery error
+static STARTUP_RECOVERY: AtomicU32 = AtomicU32::new(0);
+// Canopus delivers Connect & timer callbacks on the serialized module/UI owner.
 static mut ENDPOINT: endpoint::Endpoint = endpoint::Endpoint::new();
-static mut MIC: mic::MicCapture = mic::MicCapture::new_q66cn_179();
+static mut PIPELINE: capture_pipeline::CapturePipeline<
+    capture_pipeline::CanopusFsSink<fs_space::Q66cn179SpaceQuery>,
+    mic::Q66cn179FirmwareMic,
+> = capture_pipeline::CapturePipeline::new(
+    mic::MicCapture::new_q66cn_179(),
+    fs_space::DEFAULT_RESERVE_BYTES,
+);
 
 struct UnverifiedBackend;
 impl sender::Backend for UnverifiedBackend {
@@ -84,10 +98,21 @@ pub extern "C" fn canopus_mod_prepare(_ctx: *const ContextV1) -> i32 {
 #[no_mangle]
 pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
     ACTIVE.store(false, Ordering::Release);
+    let tid = TIMER_ID.swap(-1, Ordering::AcqRel);
+    if tid >= 0 && !ctx.is_null() {
+        if let Some(c) = context(ctx) {
+            if unsafe { services_has(ctx, SVC_TIME, 2) } && !c.time.is_null() {
+                unsafe {
+                    ((*c.time).timer_stop)(ctx, tid);
+                    ((*c.time).timer_destroy)(ctx, tid);
+                }
+            }
+        }
+    }
     unsafe {
-        let mic_ctl = &mut *core::ptr::addr_of_mut!(MIC);
-        if mic_ctl.is_running() {
-            let _ = mic_ctl.stop();
+        let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
+        if pipe.is_running() {
+            let _ = pipe.stop_and_finalize(REASON_NORMAL);
         }
     }
     if !ctx.is_null() {
@@ -109,20 +134,89 @@ pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
     deactivate(ctx)
 }
 
+unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void) {
+    if !ACTIVE.load(Ordering::Acquire) || TIMER_ID.load(Ordering::Acquire) != id {
+        return;
+    }
+    let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
+    if !pipe.is_running() {
+        return;
+    }
+    if pipe.poll_drain().is_err() {
+        let _ = pipe.stop_and_finalize(daily_record_core::segment_index::REASON_WRITE_ERROR);
+        if let Some(c) = context(ctx) {
+            if services_has(ctx, SVC_LOG, 1) && !c.log.is_null() {
+                ((*c.log).info)(ctx, b"daily_record: capture stopped on drain/space error\0".as_ptr().cast());
+            }
+        }
+        return;
+    }
+    let ticks = CHECKPOINT_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if ticks % 20 == 0 {
+        let _ = pipe.checkpoint_open();
+    }
+}
+
+/// Starts a recording session on the owner task (ready for UI/control entrypoint).
+pub fn start_recording(ctx: *const ContextV1, session_id: [u8; 16]) -> Result<(), capture_pipeline::PipelineError> {
+    let Some(c) = context(ctx) else {
+        return Err(capture_pipeline::PipelineError::SinkIo);
+    };
+    if !unsafe { services_has(ctx, SVC_FS, 1) } || c.fs.is_null() {
+        return Err(capture_pipeline::PipelineError::SinkIo);
+    }
+    let sink = capture_pipeline::CanopusFsSink::new(
+        ctx,
+        c.fs,
+        fs_space::Q66cn179SpaceQuery::new(),
+        session_id,
+    )
+    .map_err(|_| capture_pipeline::PipelineError::SinkIo)?;
+    CHECKPOINT_TICKS.store(0, Ordering::Release);
+    unsafe { (*core::ptr::addr_of_mut!(PIPELINE)).start(sink) }
+}
+
+/// Cleanly stops an active recording session and seals its final partial segment.
+pub fn stop_recording() -> Result<(), capture_pipeline::PipelineError> {
+    unsafe { (*core::ptr::addr_of_mut!(PIPELINE)).stop_and_finalize(REASON_NORMAL) }
+}
+
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
     if ctx.is_null() { return -22; }
     if ACTIVE.swap(true, Ordering::AcqRel) { return 0; }
     if let Some(c) = context(ctx) {
-        if unsafe { services_has(ctx, SVC_LOG, 1) } && !c.log.is_null() {
-            unsafe { ((*c.log).info)(ctx, b"E_CAPTURE_UNAVAILABLE: capture interface unavailable\0".as_ptr() as *const c_char) };
-            unsafe { ((*c.log).info)(ctx, b"E_BACKGROUND_UNAVAILABLE: background capture unverified\0".as_ptr() as *const c_char) };
+        if unsafe { services_has(ctx, SVC_FS, 1) } && !c.fs.is_null() {
+            let cfs = storage::CanopusFs::new(ctx, c.fs);
+            let rec_code = match storage::recover_pending_session(&cfs) {
+                Ok(storage::StartupRecovery::Clean) => 0,
+                Ok(storage::StartupRecovery::Recovered { .. }) => 1,
+                Ok(storage::StartupRecovery::ClosedWithoutOpenTail) => 2,
+                Err(_) => 3,
+            };
+            STARTUP_RECOVERY.store(rec_code, Ordering::Release);
+        }
+        if unsafe { services_has(ctx, SVC_TIME, 2) } && !c.time.is_null() {
+            let tid = unsafe { ((*c.time).timer_create)(ctx, 50, 1, on_timer, null_mut()) };
+            if tid >= 0 {
+                let bg = unsafe { ((*c.time).timer_set_background)(ctx, tid, 1) };
+                let st = unsafe { ((*c.time).timer_start)(ctx, tid) };
+                if bg == 0 && st == 0 {
+                    TIMER_ID.store(tid, Ordering::Release);
+                } else {
+                    unsafe { ((*c.time).timer_destroy)(ctx, tid) };
+                }
+            }
         }
         let status = if unsafe { services_has(ctx, SVC_CONNECT, 1) } && !c.connect.is_null() {
             unsafe { ((*c.connect).listen)(ctx, Some(on_message), core::ptr::null_mut()) }
         } else { -38 };
         CONNECT_STATUS.store(status, Ordering::Release);
         if unsafe { services_has(ctx, SVC_LOG, 1) } && !c.log.is_null() {
-            let message: &[u8] = if status == 0 { b"E_PEER_UNVERIFIED: sensitive transfer disabled\0" } else { b"E_CONNECT_UNAVAILABLE: plugin transfer unavailable\0" };
+            let message: &[u8] = if status == 0 {
+                b"E_PEER_UNVERIFIED: sensitive transfer disabled\0"
+            } else {
+                b"E_CONNECT_UNAVAILABLE: plugin transfer unavailable\0"
+            };
             unsafe { ((*c.log).info)(ctx, message.as_ptr() as *const c_char) };
         }
     }
@@ -153,11 +247,15 @@ extern "C" fn query(w: *mut StatusWriterV1) -> i32 {
     let Some(w) = (unsafe { w.as_mut() }) else {
         return -1;
     };
+    let st = unsafe { (*core::ptr::addr_of!(PIPELINE)).status() };
     if !unsafe { status_put_u32(w, MAGIC) }
         || !unsafe { status_put_u32(w, ACTIVE.load(Ordering::Acquire) as u32) }
         || !unsafe { status_put_u32(w, RESIDENT.load(Ordering::Acquire) as u32) }
         || !unsafe { status_put_u32(w, CONNECT_STATUS.load(Ordering::Acquire) as u32) }
-        || !unsafe { status_put_u32(w, 0) } { // capture and background unsupported
+        || !unsafe { status_put_u32(w, 1) } // direct mic + statfs pipeline ready
+        || !unsafe { status_put_u32(w, st.running as u32) }
+        || !unsafe { status_put_u32(w, STARTUP_RECOVERY.load(Ordering::Acquire)) }
+        || !unsafe { status_put_u32(w, st.persisted_frames as u32) } {
         return -1;
     }
     status_writer_publish(w);
@@ -195,15 +293,8 @@ pub static canopus_module_descriptor: ModuleDescriptorV1 = ModuleDescriptorV1 {
 };
 
 #[cfg(not(test))]
-struct NoHeap;
-#[cfg(not(test))]
-unsafe impl core::alloc::GlobalAlloc for NoHeap {
-    unsafe fn alloc(&self, _: core::alloc::Layout) -> *mut u8 { core::ptr::null_mut() }
-    unsafe fn dealloc(&self, _: *mut u8, _: core::alloc::Layout) {}
-}
-#[cfg(not(test))]
 #[global_allocator]
-static HEAP: NoHeap = NoHeap;
+static HEAP: heap::StaticPool = heap::StaticPool::new();
 
 #[cfg(not(test))]
 #[panic_handler]

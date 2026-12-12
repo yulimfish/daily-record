@@ -89,6 +89,7 @@ impl<S: Sink> Recorder<S> {
     }
     pub fn written_frames(&self) -> u64 { self.written }
     pub fn persisted_frames(&self) -> u64 { self.persisted }
+    pub fn sink(&self) -> &S { &self.sink }
     pub fn into_inner(self) -> S { self.sink }
     fn seal(&mut self) -> Result<(), Error> {
         self.sink.seal(self.segment, self.first, self.in_segment).map_err(|_| Error::Storage)?;

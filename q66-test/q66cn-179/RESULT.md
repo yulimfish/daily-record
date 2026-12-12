@@ -75,6 +75,15 @@
 - `/data` 实测为 LittleFS（`f_type = 0x5941ff53`、`f_namelen = 255`、`f_bsize = 131072` = 128 KiB 块、`f_blocks = 1024` = 128 MiB 总容量、`f_bfree = f_bavail = 997` ≈ 124.6 MiB 可用）；256 KiB 单段恰好对齐 2 个 LittleFS 块。
 - 已在项目内实现 [daily_record/src/fs_space.rs](../../daily_record/src/fs_space.rs)（带目标与序言校验的真实空间查询与 8 MiB 预留/2 MiB 预警/256 KiB 停录阈值）与 [daily_record/src/capture_pipeline.rs](../../daily_record/src/capture_pipeline.rs)（将 `MicCapture` 的 SPSC 缓冲与 `Recorder` + `CanopusFsSink` + `SpaceQuery` 贯通，含奇字节对齐结转、低空间安全停录与尾段封存）。`daily_record` 主机 32 项单测与 `thumbv8m` 交叉检查全部 0 警告通过。
 
+## 正式 `daily_record` 模块生命周期、索引与恢复全链路接入及 `.179` 实测激活
+
+在 [daily_record](../../daily_record/src/lib.rs) 中完成以下闭环集成（未改上游 Canopus）：
+
+- [daily_record/src/heap.rs](../../daily_record/src/heap.rs)：8 KiB 对齐静态空闲链表分配器 `StaticPool`（供 `SegmentIndex` 在 `no_std` 下短时分配）。
+- [daily_record/src/storage.rs](../../daily_record/src/storage.rs)：实现 Canopus FS v1 上的 `FsIndexIo`（`idx_<seq>.bin` 链式持久化索引 + `opendir`/`readdir` 穷举 `has_after`）、`FsRecoveryIo`（`open.tmp` → `<seg>.tmp` → `<seg>.wav`）、`session.bin` 检查点（80 B 带 `DRS1` 魔数与 SHA-256），以及 `activate` 时自动执行的 `recover_pending_session`（断电/重启后自动用 `recover_pcm` 封存未封尾段并提交 `SegmentIndex`）。
+- [daily_record/src/lib.rs](../../daily_record/src/lib.rs)：接入 `activate` 启动恢复、50 ms 后台定时器（驱动 `CapturePipeline::poll_drain` 与每秒 `checkpoint_open`）、`canopus_mod_stop` 安全停流封尾与 `query` 状态上报；敏感传输入口（`UnverifiedBackend` / `DeviceTransport::generation() -> None`）继续保持 fail-closed。
+- 验证：根 crate 45 项 + `daily_record` 34 项主机单测 + `thumbv8m` 交叉检查全部通过；使用隔离副本在 Mirage Q66CN `4.100.179` 构建并激活完整模块（[激活日志](activation/run.log)），产出 `daily_record.ko`（55,472 B）与 `daily_record.cmi`（176 B），`activate result=5`、槽位 `state:13`（常驻），正常关机。
+
 ## 首次启动检查（历史记录）
 
 ## 固件和支持依据

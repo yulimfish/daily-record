@@ -9,8 +9,8 @@
 - `q66-test/q66cn-179/pcm/` 独立合成探针已按 32,000 B/s 写出 4 个 256 KiB WAV，关机后 524,200 帧读回一致。该探针未接入业务录音器，不能证明音频采集。
 - `q66-test/q66cn-179/recorder/` 已在独立测试模块中接入 Rust `Recorder`，关机后读回两段满文件和一段尾段，320,000 帧逐帧一致。空间预算仅用于测试，正式构建仍拒绝未验证采集和敏感传输。
 - `q66-test/q66cn-179/recovery/` 已在独立测试模块中完成 Mirage `.179` **跨重启**恢复验证：Boot 1 封存 `1.wav`、写出未封尾奇尾 `open.tmp` 并原子落盘带 SHA-256 校验的 `prefix.bin` 后关机；Boot 2 重启后重载 Supervisor 并自动激活模块，读回 `prefix.bin` 并调用 Rust `recover_pcm` 重建 `2.wav`、完成幂等重跑与受损目标拒绝校验。两轮关机读回均通过独立校验，12 项篡改负测全部拒绝。本探针验证了正常关机后的跨重启持久性，未证明写入中强断电。
-- `q66-test/q66cn-179/{mic,statfs}/` 与 `daily_record/src/{mic,fs_space,capture_pipeline}.rs` 已在**本项目内**实现 Q66CN `4.100.179` 固件直调麦克风采集（`nuttx_audio_open/start/stop/close` → `af_stream_*`）、真实 `statfs("/data")` 剩余空间查询（`0x0C33_DB01`，LittleFS 128 KiB 块、128 MiB 分区、997 块可用）及 `MicCapture -> Recorder -> CanopusFsSink` 闭环管道，未改上游 Canopus。Mirage `.179` 实测麦克风开/启/停/关流与 `statfs` 均成功；主机测试现为 45 + 32 + 44 全部通过。
-- 下一步优先推进：在 `daily_record` 内接入模块启停/恢复/多段索引（`SegmentIndex`），以及写入中强断电（`SIGKILL`）验证、UI 线框确认、双端身份与 AstroBox 插件持久化。
+- `daily_record/src/{mic,fs_space,capture_pipeline,storage,heap,lib}.rs` 已在**本项目内**完成 Q66CN `4.100.179` 固件直调麦克风、真实 `statfs("/data")` 空间检查、`CapturePipeline`、8 KiB 静态分配器、Canopus FS `SegmentIndex`（`idx_<seq>.bin`）及 `activate` 开机自动 `recover_pcm` 恢复全链路闭环（未改上游 Canopus）。主机测试 45 + 34 + 44 全部通过；完整 `daily_record.ko`（55,472 B）已在 Mirage `.179` 通过 CPC2 安装与激活（`state:13`）。
+- 下一步优先推进：Mirage `.179` 写入中强断电（`SIGKILL`）恢复测试、确认手表端 UI 线框后接入 `start_recording`/`stop_recording` 控制入口，以及双端身份认证与 AstroBox 插件持久化。
 
 ## 历史交接（以下进度、版本和命令可能过时）
 

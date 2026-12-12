@@ -4,8 +4,9 @@
 
 Use Q66CN 4.100.179 exclusively for further testing. The original plan below is historical. Use an isolated Mirage library and synthetic data. Keep production capture and sensitive transfer disabled until the platform requirements in DESIGN.md are met.
 
-- [x] Verify host recording, recovery, consent, direct-mic, real `statfs` space-query, capture pipeline and transfer logic (45 core, 32 device and 44 plugin tests).
-- [x] Locate and verify Q66CN 4.100.179 direct firmware mic capture (`nuttx_audio_open/start/stop/close` -> `af_stream_*`, `cfg_aud_input_path_cfg` = `(1, 0x00050007)`) and `statfs("/data")` (`0x0C33_DB01`, LittleFS `f_bsize=131072`, 128 MiB partition, 997 blocks free) inside this repo (`daily_record/src/{mic,fs_space,capture_pipeline}.rs`, `q66-test/q66cn-179/{mic,statfs}`).
+- [x] Verify host recording, recovery, consent, direct-mic, real `statfs` space-query, capture pipeline, persistent `SegmentIndex`/startup recovery and transfer logic (45 core, 34 device and 44 plugin tests).
+- [x] Locate and verify Q66CN 4.100.179 direct firmware mic capture (`nuttx_audio_open/start/stop/close` -> `af_stream_*`, `cfg_aud_input_path_cfg` = `(1, 0x00050007)`) and `statfs("/data")` (`0x0C33_DB01`, LittleFS `f_bsize=131072`, 128 MiB partition, 997 blocks free) inside this repo (`daily_record/src/{mic,fs_space,capture_pipeline,storage,heap}.rs`, `q66-test/q66cn-179/{mic,statfs}`).
+- [x] Wire `CapturePipeline`, startup `recover_pcm`, and `SegmentIndex` into `daily_record` lifecycle and verify full `daily_record.ko` (55,472 B) build + CPC2 install + activation (`state:13`) on Mirage `.179`.
 - [x] Install and activate Daily record through CPC2 on Mirage (`12934fc`).
 - [x] Verify short background timer writes across a dark screen and wake (`8070ac6`). The broader service gate still reports two unexpected skips.
 - [x] Check four full synthetic WAV segments using an independent C probe (`d13bdca`).

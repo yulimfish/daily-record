@@ -7,11 +7,15 @@ use daily_record_core::recording::{
     Error as RecordingError, Recorder, Sink, DEFAULT_SEGMENT_BUDGET_BYTES,
 };
 use daily_record_core::recovery::pcm16_header;
+use daily_record_core::segment_index::{self, Cursor, REASON_NORMAL};
 
 use crate::fs_space::{Q66cn179SpaceQuery, SpaceQuery, LOW_SPACE_WARN_BYTES};
 use crate::mic::{FirmwareMicOps, MicCapture, MicError, Q66cn179FirmwareMic, CHANNELS, SAMPLE_RATE_HZ};
+use crate::storage::{
+    checkpoint_session, finalize_session, record_sealed_segment, CanopusFs, FsIndexIo, FsOps,
+    SessionMeta, OPEN_TMP,
+};
 
-const TEMP_PATH: &[u8] = b"open.tmp\0";
 const WAV_HEADER_BYTES: u64 = 44;
 const BYTES_PER_FRAME: usize = 2;
 
@@ -63,17 +67,66 @@ pub fn format_segment_name(segment: u32, out: &mut [u8; 24]) -> usize {
     pos
 }
 
-/// Canopus FS v1 `Sink` backed by real `SpaceQuery` (`statfs("/data")`).
+/// Canopus FS v1 `Sink` backed by real `SpaceQuery` (`statfs("/data")`) and `SegmentIndex`.
 pub struct CanopusFsSink<Q: SpaceQuery = Q66cn179SpaceQuery> {
     ctx: *const ContextV1,
     fs: *const CanopusFsObj,
     space: Q,
     fd: i32,
+    header_written: bool,
+    session_id: [u8; 16],
+    cursor: Cursor,
+    active_segment: u32,
+    first_frame: u64,
+    pcm_written: u64,
 }
 
 impl<Q: SpaceQuery> CanopusFsSink<Q> {
-    pub fn new(ctx: *const ContextV1, fs: *const CanopusFsObj, space: Q) -> Self {
-        Self { ctx, fs, space, fd: -1 }
+    pub fn new(ctx: *const ContextV1, fs: *const CanopusFsObj, space: Q, session_id: [u8; 16]) -> Result<Self, ()> {
+        let cfs = CanopusFs::new(ctx, fs);
+        let mut idx_io = FsIndexIo::new(&cfs);
+        let cursor = segment_index::scan(&mut idx_io, session_id, |_, _| {}).map_err(|_| ())?;
+        Ok(Self {
+            ctx,
+            fs,
+            space,
+            fd: -1,
+            header_written: false,
+            session_id,
+            cursor,
+            active_segment: 0,
+            first_frame: 0,
+            pcm_written: 0,
+        })
+    }
+
+    pub fn checkpoint(&self) -> Result<(), ()> {
+        if self.fd < 0 || self.active_segment == 0 {
+            return Ok(());
+        }
+        let cfs = CanopusFs::new(self.ctx, self.fs);
+        cfs.sync(self.fd)?;
+        checkpoint_session(
+            &cfs,
+            &SessionMeta {
+                session_id: self.session_id,
+                active_segment: self.active_segment,
+                first_frame: self.first_frame,
+                verified_pcm_len: self.pcm_written,
+                sample_rate: u32::from(SAMPLE_RATE_HZ),
+                channels: CHANNELS,
+            },
+        )
+        .map_err(|_| ())
+    }
+
+    pub fn finalize(&mut self, reason: u8) -> Result<(), ()> {
+        let cfs = CanopusFs::new(self.ctx, self.fs);
+        finalize_session(&cfs, &mut self.cursor, reason).map_err(|_| ())
+    }
+
+    pub fn cursor(&self) -> &Cursor {
+        &self.cursor
     }
 
     fn write_all_fd(&mut self, mut bytes: &[u8]) -> Result<(), ()> {
@@ -106,21 +159,28 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
         Ok(self.space.query_data_space().map(|r| r.avail_bytes))
     }
 
-    fn begin(&mut self, _segment: u32, _first_frame: u64) -> Result<(), ()> {
+    fn begin(&mut self, segment: u32, first_frame: u64) -> Result<(), ()> {
         if self.fd >= 0 {
             return Err(());
         }
         unsafe {
             let fs = &*self.fs;
-            if (fs.exists)(self.ctx, TEMP_PATH.as_ptr().cast()) != 0 {
+            if (fs.exists)(self.ctx, OPEN_TMP.as_ptr().cast()) != 0 {
                 return Err(());
             }
-            self.fd = (fs.open)(self.ctx, TEMP_PATH.as_ptr().cast(), FS_CREATE | FS_WRITE);
+            self.fd = (fs.open)(self.ctx, OPEN_TMP.as_ptr().cast(), FS_CREATE | FS_WRITE);
         }
         if self.fd < 0 {
             return Err(());
         }
-        self.write_all_fd(&[0u8; 44])
+        self.header_written = false;
+        self.active_segment = segment;
+        self.first_frame = first_frame;
+        self.pcm_written = 0;
+        self.write_all_fd(&[0u8; 44])?;
+        self.header_written = true;
+        let _ = self.checkpoint();
+        Ok(())
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<usize, ()> {
@@ -130,10 +190,14 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
         let n = unsafe {
             ((*self.fs).write)(self.ctx, self.fd, bytes.as_ptr().cast(), bytes.len() as u32)
         };
-        usize::try_from(n).map_err(|_| ())
+        let written = usize::try_from(n).map_err(|_| ())?;
+        if self.header_written {
+            self.pcm_written = self.pcm_written.saturating_add(written as u64);
+        }
+        Ok(written)
     }
 
-    fn seal(&mut self, segment: u32, _first_frame: u64, frames: u64) -> Result<(), ()> {
+    fn seal(&mut self, segment: u32, first_frame: u64, frames: u64) -> Result<(), ()> {
         if self.fd < 0 {
             return Err(());
         }
@@ -142,6 +206,7 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
         format_segment_name(segment, &mut name_buf);
         let expected_size = i64::try_from(WAV_HEADER_BYTES + frames * BYTES_PER_FRAME as u64)
             .map_err(|_| ())?;
+        self.header_written = false;
         unsafe {
             let fs = &*self.fs;
             if (fs.seek)(self.ctx, self.fd, 0, FS_SEEK_SET) != 0 {
@@ -154,12 +219,23 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
             let fd = core::mem::replace(&mut self.fd, -1);
             if (fs.close)(self.ctx, fd) != 0
                 || (fs.exists)(self.ctx, name_buf.as_ptr().cast()) != 0
-                || (fs.rename)(self.ctx, TEMP_PATH.as_ptr().cast(), name_buf.as_ptr().cast()) != 0
+                || (fs.rename)(self.ctx, OPEN_TMP.as_ptr().cast(), name_buf.as_ptr().cast()) != 0
             {
                 return Err(());
             }
         }
-        Ok(())
+        let cfs = CanopusFs::new(self.ctx, self.fs);
+        record_sealed_segment(
+            &cfs,
+            &mut self.cursor,
+            segment,
+            first_frame,
+            frames,
+            u32::from(SAMPLE_RATE_HZ),
+            CHANNELS,
+            REASON_NORMAL,
+        )
+        .map_err(|_| ())
     }
 }
 
@@ -342,6 +418,10 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         Ok(Some(rec))
     }
 
+    pub fn recorder(&self) -> Option<&Recorder<S>> {
+        self.recorder.as_ref()
+    }
+
     /// `(buffered_bytes, capacity_bytes)` for `sender::Backend::capture_buffer_usage()`.
     pub fn buffer_usage(&self) -> (u32, u32) {
         let st = self.mic.stats();
@@ -362,6 +442,23 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
             buffered_bytes: mst.buffered_bytes,
             dropped_bytes: mst.dropped_bytes,
         }
+    }
+}
+
+impl<Q: SpaceQuery, O: FirmwareMicOps> CapturePipeline<CanopusFsSink<Q>, O> {
+    pub fn checkpoint_open(&self) -> Result<(), PipelineError> {
+        let Some(rec) = self.recorder.as_ref() else {
+            return Ok(());
+        };
+        rec.sink().checkpoint().map_err(|_| PipelineError::SinkIo)
+    }
+
+    pub fn stop_and_finalize(&mut self, reason: u8) -> Result<(), PipelineError> {
+        let Some(rec) = self.stop()? else {
+            return Ok(());
+        };
+        let mut sink = rec.into_inner();
+        sink.finalize(reason).map_err(|_| PipelineError::SinkIo)
     }
 }
 
