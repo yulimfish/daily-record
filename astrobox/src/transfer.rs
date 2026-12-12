@@ -1590,6 +1590,13 @@ impl Transfer {
         if transfer == 0 { return Err("transfer"); }
         Ok(Self { root, id, transfer, request: 1, phase: Phase::Hello, pending: None, retries: 0, cursor: 0, found: false, resume: false, entry: None, data: Vec::new(), total: 0, hash: None, token: None, manifest: None, index: 0, offset: 0, segment: None, sealed: Vec::new(), saved: false })
     }
+    #[allow(dead_code)]
+    pub(crate) fn new_listed(root: PathBuf, id: [u8;16], transfer: u64, request: u32, session: [u8;16], seq: u64) -> Result<Self, &'static str> {
+        if transfer == 0 || request == 0 || seq == 0 { return Err("transfer"); }
+        Ok(Self { root, id, transfer, request, phase: Phase::Select, pending: None, retries: 0, cursor: 0, found: true, resume: true, entry: Some((session, seq)), data: Vec::new(), total: 0, hash: None, token: None, manifest: None, index: 0, offset: 0, segment: None, sealed: Vec::new(), saved: false })
+    }
+    #[allow(dead_code)]
+    pub(crate) fn next_request_id(&self) -> u32 { self.request }
     #[cfg(test)]
     fn test_new(root: PathBuf, id: [u8;16], transfer: u64) -> Result<Self, &'static str> {
         Self::new_session(root, id, transfer)

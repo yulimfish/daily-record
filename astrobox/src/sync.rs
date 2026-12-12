@@ -67,6 +67,8 @@ pub struct SyncState {
     pub current_bytes_total: u32,
     list_session: Option<ListSession>,
     active_transfer: Option<ActiveTransfer>,
+    active_transfer_id: u64,
+    active_request: u32,
     queue: Vec<control::Entry>,
     timer_gen: u64,
 }
@@ -87,6 +89,8 @@ impl SyncState {
             current_bytes_total: 0,
             list_session: None,
             active_transfer: None,
+            active_transfer_id: 0,
+            active_request: 1,
             queue: Vec::new(),
             timer_gen: 0,
         }
@@ -348,6 +352,8 @@ pub async fn on_message(addr: &str, module: &str, payload: Payload) {
                     } else {
                         let mut listed = ls.entries.clone();
                         listed.sort_by_key(|e| (e.session, e.seq));
+                        s.active_transfer_id = ls.transfer_id;
+                        s.active_request = ls.request;
                         s.list_session = None;
                         s.watch_entries = listed.clone();
                         s.queue = listed
@@ -395,6 +401,7 @@ pub async fn on_message(addr: &str, module: &str, payload: Payload) {
                                 s.last_error = Some(format!("Read cached WAV failed: {e}"));
                             }
                         }
+                        s.active_request = at.transfer.next_request_id();
                         s.active_transfer = None;
                         return NextAction::StartNextTransfer;
                     }
@@ -463,7 +470,9 @@ async fn start_next_transfer() {
         let entry = s.queue.remove(0);
         let root = PathBuf::from("segments");
         let _ = std::fs::create_dir_all(&root);
-        let mut transfer = match Transfer::new_session(root, entry.id, rand_u64()) {
+        let xfer_id = if s.active_transfer_id != 0 { s.active_transfer_id } else { rand_u64() };
+        let req_id = if s.active_request != 0 { s.active_request } else { 1 };
+        let mut transfer = match Transfer::new_listed(root, entry.id, xfer_id, req_id, entry.session, entry.seq) {
             Ok(t) => t,
             Err(e) => {
                 s.syncing = false;
