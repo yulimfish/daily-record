@@ -31,3 +31,10 @@ canopus-target-generated = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rus
 
 # A standalone crate, also when it lives inside a Canopus checkout.
 [workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"

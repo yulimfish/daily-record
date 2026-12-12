@@ -264,10 +264,9 @@ pub fn format_hooks_line<'a>(snap: &UiSnapshot, buf: &'a mut [u8; 48]) -> &'a st
 mod device_ui {
     use super::*;
     use aeris_ui::device::{
-        assets, cards,
-        header::{HeaderBar, HeaderOptions, HeaderStyle},
+        cards,
         lv::{self, Font, Obj},
-        page::{self, ButtonOptions, ButtonStyle},
+        page,
         router::firmware_back,
     };
     use aeris_ui::geometry::Rect;
@@ -276,7 +275,8 @@ mod device_ui {
     use canopus_runtime::launcher;
     use canopus_target_private::{
         activity_finish, firmware_page_descriptor, lvx_label_set_text,
-        lvx_label_set_text_align_center, lvx_object_align, lvx_object_clear_flag,
+        lvx_label_set_text_align_center, lvx_object_add_flag, lvx_object_align,
+        lvx_object_clear_flag, lvx_object_remove_style_all, lvx_object_set_size,
         lvx_timer_create, lvx_timer_delete,
     };
     use core::ffi::c_void;
@@ -466,6 +466,16 @@ mod device_ui {
         0
     }
 
+    unsafe fn style_box(obj: Obj, w: i32, h: i32, color: u32, opa: u32, radius: u32) {
+        unsafe {
+            lvx_object_remove_style_all(obj);
+            lvx_object_set_size(obj, w, h);
+        }
+        lv::style(obj, 28, color); // LV_STYLE_BG_COLOR = 28
+        lv::style(obj, lv::BG_OPA, opa);
+        lv::style(obj, 12, radius); // LVGL v9 LV_STYLE_RADIUS = 12
+    }
+
     extern "C" fn page_on_create(
         _page: *mut firmware_page_descriptor,
         root: *mut c_void,
@@ -477,7 +487,6 @@ mod device_ui {
         let ctx = CONTEXT.load(Ordering::Acquire);
         if !ctx.is_null() {
             unsafe { aeris_ui::device::set_context(ctx.cast()) };
-            let _ = assets::ensure();
         }
 
         let snap = snapshot();
@@ -491,54 +500,92 @@ mod device_ui {
             if screen.is_null() {
                 return -1;
             }
-            let header = HeaderBar::new(
-                screen,
-                "Daily Rec",
-                None,
-                HeaderOptions {
-                    style: HeaderStyle::Navigation,
-                    large_title: false,
-                    on_left: Some(on_back_click),
-                    on_right: None,
-                },
-            );
             let viewport = aeris_ui::device::display_profile().viewport;
-            let scroll = page::scroll_with_bars(
-                screen,
-                viewport,
-                header.as_ref().map(|bar| bar as &dyn page::PageBar),
-                None,
-            );
+            let bounds = viewport.bounds();
+            style_box(screen, bounds.w, bounds.h, Color::Background.resolve(), 255, 0);
+            lvx_object_align(screen, 1, 0, 0);
+
+            // Top title bar (212 x 68)
+            let top_bar = lv::background(screen, bounds.w, 68, Color::Background.resolve(), 0);
+            if !top_bar.is_null() {
+                style_box(top_bar, bounds.w, 68, Color::Background.resolve(), 255, 0);
+                lvx_object_align(top_bar, 1, 0, 0);
+                lvx_object_clear_flag(top_bar, lv::CLICKABLE | lv::SCROLLABLE);
+                let _title = cards::text_font(
+                    top_bar,
+                    "Daily Record",
+                    16,
+                    22,
+                    bounds.w - 32,
+                    32,
+                    Color::PrimaryText.resolve(),
+                    Font::Medium28,
+                    26,
+                );
+            }
+
+            let scroll = page::scroll_in(screen, Rect::new(0, 68, bounds.w, bounds.h - 68));
             if scroll.is_null() {
                 return -1;
             }
+            style_box(scroll, bounds.w, bounds.h - 68, 0, 0, 0);
+            lvx_object_align(scroll, 1, 0, 68);
 
-            // Status summary banner at top of scroll container (204 px wide on 212 px Q66).
-            let kind = match snap.recording {
-                RecordingUiState::Error => cards::StatusKind::Error,
-                RecordingUiState::InterruptedRecovery => cards::StatusKind::Warning,
-                _ => cards::StatusKind::Success,
+            // Status summary banner at top of scroll container (204 x 96 on 212 px Q66).
+            let banner_color = match snap.recording {
+                RecordingUiState::Error => Color::Error.resolve(),
+                RecordingUiState::InterruptedRecovery => Color::Warning.resolve(),
+                RecordingUiState::Recording => Color::Accent.resolve(),
+                _ => Color::Success.resolve(),
             };
-            let _banner = cards::status_card_with_options(
-                scroll,
-                0,
-                "Daily Record",
-                snap.recording.as_str(),
-                cards::StatusCardOptions {
-                    kind,
-                    show_subtitle: true,
-                    show_disclosure_indicator: false,
-                },
-            );
+            let banner = lv::background(scroll, 204, 96, 0x1C1C1E, 26);
+            if !banner.is_null() {
+                style_box(banner, 204, 96, 0x1C1C1E, 255, 26);
+                lvx_object_align(banner, 1, 4, 4);
+                lvx_object_clear_flag(banner, lv::CLICKABLE | lv::SCROLLABLE);
+                let dot = lv::background(banner, 14, 14, banner_color, 7);
+                if !dot.is_null() {
+                    style_box(dot, 14, 14, banner_color, 255, 7);
+                    lvx_object_align(dot, 1, 14, 18);
+                    lvx_object_clear_flag(dot, lv::CLICKABLE | lv::SCROLLABLE);
+                }
+                let _banner_title = cards::text_font(
+                    banner,
+                    "Recorder",
+                    36,
+                    12,
+                    154,
+                    28,
+                    Color::PrimaryText.resolve(),
+                    Font::Medium24,
+                    24,
+                );
+                let _banner_sub = cards::text_font(
+                    banner,
+                    if snap.startup_recovery != 0 {
+                        "Recovered tail"
+                    } else {
+                        "Q66CN 16kHz"
+                    },
+                    14,
+                    50,
+                    176,
+                    24,
+                    Color::SecondaryText.resolve_or(0xAAAAAA),
+                    Font::Small24,
+                    20,
+                );
+            }
 
-            // Live metrics & status card (204 x 120, single-column).
-            let card = lv::background(scroll, 204, 120, 0x1C1C1E, 26);
+            // Live metrics & status card (204 x 124, single-column).
+            let card = lv::background(scroll, 204, 124, 0x1C1C1E, 26);
             let mut state_label = core::ptr::null_mut();
             let mut stats_label = core::ptr::null_mut();
             let mut space_label = core::ptr::null_mut();
             let mut hooks_label = core::ptr::null_mut();
             if !card.is_null() {
-                lvx_object_align(card, 1, 4, 136);
+                style_box(card, 204, 124, 0x1C1C1E, 255, 26);
+                lvx_object_align(card, 1, 4, 108);
                 lvx_object_clear_flag(card, lv::CLICKABLE | lv::SCROLLABLE);
                 state_label = cards::text_font(
                     card,
@@ -591,27 +638,21 @@ mod device_ui {
             } else {
                 "Record"
             };
-            let action_btn = page::button_with_options(
-                scroll,
-                Rect::new(4, 266, 204, 82),
-                "",
-                on_toggle_click,
-                0,
-                ButtonOptions {
-                    style: ButtonStyle::Primary,
-                    dimmed: false,
-                },
-            );
+            let action_btn = lv::background(scroll, 204, 72, Color::Accent.resolve(), 36);
             let mut action_label = core::ptr::null_mut();
             if !action_btn.is_null() {
+                style_box(action_btn, 204, 72, Color::Accent.resolve(), 255, 36);
+                lvx_object_align(action_btn, 1, 4, 242);
+                lvx_object_add_flag(action_btn, lv::CLICKABLE);
+                lv::bind(action_btn, on_toggle_click, 0);
                 action_label = cards::text_font(
                     action_btn,
                     initial_btn_text,
                     12,
-                    25,
-                    174,
+                    20,
+                    180,
                     32,
-                    0xD7E8FF,
+                    0xFFFFFF,
                     Font::Medium24,
                     24,
                 );
