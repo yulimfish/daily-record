@@ -1,0 +1,10 @@
+Mirage checkout: /Volumes/Yulimfish/Mirage
+Canopus library: /Volumes/Yulimfish/Projects/Daily record/q66-test/q66cn-179/library
+OK miragectl: /Volumes/Yulimfish/Mirage/Packages/MirageKit/.build/debug/miragectl
+MISSING AstroBox smoke bridge: /Volumes/Yulimfish/Mirage/AstroBoxBridge/target/smoke
+MISSING Facetory: /Volumes/Yulimfish/Projects/Facetory/rust/target/debug/examples/package_lua_watchface
+MISSING Canopus: /Volumes/Yulimfish/Projects/Canopus/target/debug/canopus
+* MIRAGE_QEMU: /Volumes/Yulimfish/Mirage/External/qemu-miwear/build/qemu-system-arm
+  Bundled with Mirage: /Volumes/Yulimfish/Mirage/Packages/MirageKit/.build/debug/Helpers/qemu/bin/qemu-system-arm
+QEMU emulator version 11.1.2
+boards: p67, q66, n66, o66, n67, p65, q65, q63, q64gl

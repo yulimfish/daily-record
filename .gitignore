@@ -1,0 +1,14 @@
+# Build artifacts & isolated toolchains
+/target/
+/build/
+/daily_record/build/
+
+# Mirage firmware libraries & temporary runtime files
+/q66-test/library/
+/q66-test/tmp/
+/q66-test/q66cn-179/library/
+/q66-test/q66cn-179/tmp/
+
+# OS metadata
+.DS_Store
+**/.DS_Store

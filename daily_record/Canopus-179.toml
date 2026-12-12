@@ -1,0 +1,16 @@
+schema = 1
+
+[module]
+id = "daily_record"
+version = "0.1.0"
+version_code = 1
+kind = "target"
+language = "rust"
+lifecycle = "resident-after-activation"
+canopus_abi = "2"
+
+[build]
+sources = ["Cargo.toml"]
+
+[targets]
+include = ["xiaomi-band-11-4.100.179"]

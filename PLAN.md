@@ -1,0 +1,56 @@
+# Daily record Implementation Plan
+
+**Goal:** Implement the reviewed Daily record design within this directory, preserving fail-closed platform boundaries.
+
+**Architecture:** Separate host-testable recording/storage and protocol logic from the Canopus and AstroBox adapters. Synthetic data and simulated authentication are confined to tests.
+
+**Tech Stack:** Rust, Canopus ABI 2, AstroBox API level 4, wasm32-wasip2.
+
+**Spec:** `DESIGN.md`.
+
+## Constraints
+
+- Target only Q66CN 4.100.139. Do not modify reference repositories, firmware, or existing images; do not use real devices or personal audio.
+- No real recording without a supported capture interface and background guarantee. No sensitive transfer without verified peer identity, routing, encryption and storage guarantees.
+- Do not publish, stage or commit. UI changes await appropriate approval. Independent audit is assigned externally.
+
+## Checkpoints
+
+- [ ] Build testable protocol framing and canonical control data, verify six fixed vectors, malformed frames and both endpoint implementations.
+- [ ] Implement session and segmented storage with bounded writes, recoverable metadata, fault injection and synthetic continuity tests.
+- [ ] Implement fail-closed authorization and transfer state machines, resumable reception, safe export and failure retention tests.
+- [ ] Build real ABI 2 Canopus module and AstroBox v4 plugin, package both and run targeted host tests.
+- [ ] Attempt only officially supported isolated CN simulator module verification; record actual results and limitations, stop any processes started.
+
+Review focus: old callbacks after cancellation; corrupt or partial files; replay across connection generations; no disclosure when peer verification is missing; atomic publication and preservation of unrelated data.
+
+## Current checkpoint
+
+- `cargo test --offline`: 9 host tests passed; only wire framing, partial session state and a fail-closed probe handler are covered. The six documented samples were checked in one implementation, not across two endpoints.
+- `build/canopus-cli/debug/canopus` built using project-local Cargo cache. Isolated Rust toolchain includes `thumbv8m.main-none-eabi`; `rustup toolchain install` reported a post-install error because rustup itself is outside the isolated Cargo home, although `rustup target list --installed --toolchain stable` confirmed the target.
+- `daily_record/build/xiaomi-band-11-4.100.139/daily_record.elf` is a verified *unmodified template scaffold*, not the Daily record implementation; its lifecycle and functionality do not yet satisfy the spec. It must not be treated as a usable module.
+- `build/astrobox/wasm32-wasip2/release/astrobox_plugin_daily_record.wasm` is a compiled v4 adapter scaffold with no product functionality, not a packaged plugin.
+- `scripts/emu/band11_smoke.py` supports .155/.179 TC only and does not support CN .139. It also builds and writes reference paths, contrary to this task's boundary. Do not run it as a CN test.
+- At that earlier checkpoint, no synthetic recording or recovery test had been performed. See the recording checkpoint below for later evidence; actual capture, authorized transfer, cross-endpoint interoperability, export, module loading and UI remain unverified.
+
+## Recording and recovery work
+
+Scope: `src/session.rs`, new storage module and corresponding host tests only. The owner of the device module must provide the actual Canopus filesystem and capture adapters; this work cannot claim platform durability.
+
+Latest direction overrides the original five-minute recommendation: no duration-based session limit; use a configurable sealed-file byte budget, provisionally 64 KiB including the 44-byte WAV header, round down at PCM frame boundaries, and reserve additional close/metadata space. Keep original recordings by default; sync early only after valid authorization and durable-copy guarantees, and retry oldest first when reconnected. UI decisions are not confirmed.
+
+1. Test and implement bounded PCM segmentation, stable frame sequence, stop/drain, and rejection of stale callbacks.
+2. Test and implement explicit filesystem abstraction, short-write accounting, capacity reservation and fail-closed error handling.
+3. Test and implement segment sealing, checksum metadata and restart recovery with fault injection and retention of prior committed files.
+4. Run isolated host tests and report exactly which durability and integration requirements remain unproven. No commits; independent audit is delegated by the coordinator.
+
+### Recording checkpoint
+
+- `src/recording.rs`: PCM segmentation and short-write accounting over `Sink`, plus a byte-bounded callback-copy queue that drains on stop and retains already accepted data on overflow. `Recorder::with_byte_budget` takes the total-file budget, per-frame bytes, container overhead and reserve. The adapter must serialize calls, close capture before stop, and provide real capacity, exclusive files and durable seal. `persisted_frames` advances only after `seal` returns success.
+- `src/recovery.rs`: known, verified raw PCM prefix to a separate WAV, short writes, SHA-256 readback, repeat recovery against an existing verified matching output, and preserved source. Caller must prove no writer exists and provide a durably verified source prefix; file length alone is not proof.
+- `src/journal.rs`: checksummed two-generation internal journal, segment length/hash verification, frame/gap validation, readback and identified-orphan adoption. The internal journal is not the v1 CBOR export manifest; the backend must provide durable writes, exclusive session scope, segment enumeration and validated WAV headers.
+- `src/session.rs`: distinguishes received from persisted frames, requires drain before normal close, and reports unpersisted frames on interruption. Capture closure remains a platform adapter responsibility.
+- Tests cover 16 minutes of synthetic 16 kHz PCM using 64 KiB total-file budgets, short writes, simulated interrupted journal commit, capacity rejection, verified recovery retry and real host files. The in-memory integration adapter is test-only, not a Canopus backend. Host file tests do not prove power-loss durability on the watch.
+- Remaining before marking the design checkpoint complete: production storage/capture adapter, proven durable prefixes and capacity, pre-opening the next segment, automatic orphan enumeration and format validation, full crash-point/repeated recovery matrix, v1 CBOR export manifest, target device integration and independent audit. Commit remains unauthorized and absent.
+- `src/segment_index.rs` adds a separate hash-chained, append-only record index; scanning emits records oldest first with bounded per-record memory and detects holes. Tests exercise 5000 segments and a publish interruption. The old double-slot full-session journal is still capped at 4096 entries and **must not** be used as the long-session index. The new index is not yet wired to a device backend, cannot yet represent gaps/end reasons, and its durability depends on the backend contract. No source deletion or automatic reclamation is implemented.
+- Verification: isolated `cargo test --offline` passed 37 tests, including 16 minutes / 470 64-KiB-budget synthetic segments, a 5000-segment accumulated backlog, full-file recovery and fault cases; isolated `cargo check --offline --target thumbv8m.main-none-eabi` passed. These prove host/core behavior, not capture, pairing, a physical power cut, or a persistent Canopus filesystem.

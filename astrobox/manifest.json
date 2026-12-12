@@ -1,0 +1,12 @@
+{
+  "name": "Daily record (incomplete)",
+  "version": "0.1.0",
+  "description": "Development scaffold; recording and transfer are unavailable.",
+  "author": "Daily record",
+  "website": "",
+  "entry": "astrobox_plugin_daily_record.wasm",
+  "wasi_version": 3,
+  "api_level": 4,
+  "permissions": ["device", "canopusconnect.send", "canopusconnect.listen"],
+  "additional_files": []
+}
