@@ -8,15 +8,26 @@ crate-type = ["staticlib"]
 
 [features]
 default = []
-device = []
+device = [
+    "dep:canopus-target-private",
+    "aeris-ui/band-11-179",
+]
 
 [dependencies]
+aeris-ui = { path = "/Volumes/Yulimfish/Projects/Daily record/build/Aeris-UI/crates/aeris-ui", default-features = false }
 canopus-abi = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-abi" }
 canopus-runtime = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-runtime" }
+canopus-target-private = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-target-private", optional = true, default-features = false }
 daily-record-core = { path = ".." }
 sha2 = { version = "0.10.9", default-features = false }
 
 [dev-dependencies]
+
+[patch."https://github.com/AstralSightStudios/Canopus.git"]
+canopus-abi = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-abi" }
+canopus-runtime = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-runtime" }
+canopus-target-private = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-target-private" }
+canopus-target-generated = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-target-generated" }
 
 # A standalone crate, also when it lives inside a Canopus checkout.
 [workspace]
