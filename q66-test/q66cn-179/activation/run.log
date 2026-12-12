@@ -1,0 +1,14 @@
+target=xiaomi-band-11-4.100.179
+result=0
+exec_ok=true
+services test start
+control_open=true
+installed err=0 count=1 scan=00000000 slot0=state:3,class:1,version:1,flags:0
+slot0 id found
+enable result=8
+after-enable err=0 count=1 scan=00000000 slot0=state:5,class:1,version:1,flags:0
+activate result=5
+after-activate err=0 count=1 scan=00000000 slot0=state:13,class:1,version:1,flags:0
+-rw-rw-rw-        176  daily_record.cmi
+-rw-rw-rw-      13548  daily_record.ko
+PASS band 11 179: installer loaded the Supervisor, encrypted CPC2 installed daily_record
