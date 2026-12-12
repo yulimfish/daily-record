@@ -17,6 +17,7 @@ device = []
 [dependencies]
 canopus-abi = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-abi" }
 canopus-runtime = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-runtime" }
+daily-record-core = { path = ".." }
 
 [dev-dependencies]
 sha2 = "0.10.9"

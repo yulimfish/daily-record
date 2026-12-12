@@ -67,6 +67,14 @@
 - `cb_count=0`（预期结果：Mirage `best1503` 模拟器未驱动 CODEC RX DMA 请求线 `0x32`，因此模拟器内不会触发 DMA 半缓冲回调；真机音频帧波形与功耗仍待真机验证）。
 - 已在项目内实现 [daily_record/src/mic.rs](../../daily_record/src/mic.rs)（带目标检查、4 函数 Thumb-2 入口序言与 `cfg_aud_input_path_cfg` 运行时指纹校验、16 KiB 无锁 SPSC 环形缓冲与停录后过期回调丢弃），主机 26 项单测与 `thumbv8m` 交叉检查全部通过，未改动任何上游 Canopus 文件。
 
+## 固件直调 `statfs("/data")` 剩余空间查询与录音闭环（项目内实现）
+
+从 Q66CN `4.100.179` 固件定位到 NuttX `statfs`（`0x0C33_DB00`，Thumb 入口 `0x0C33_DB01`，序言 `0x41F0_E92D`，`sizeof(struct statfs) == 64`）。在独立 Mirage `.179` 设备运行 [statfs179 探针](statfs/src/lib.rs)（[运行日志](statfs/run.log)）读回 `/canopus/m.statfs179/statfs_result.bin`：
+
+- `prologue = 0x41f0e92d`、`ret_before = 0`、`ret_after = 0`。
+- `/data` 实测为 LittleFS（`f_type = 0x5941ff53`、`f_namelen = 255`、`f_bsize = 131072` = 128 KiB 块、`f_blocks = 1024` = 128 MiB 总容量、`f_bfree = f_bavail = 997` ≈ 124.6 MiB 可用）；256 KiB 单段恰好对齐 2 个 LittleFS 块。
+- 已在项目内实现 [daily_record/src/fs_space.rs](../../daily_record/src/fs_space.rs)（带目标与序言校验的真实空间查询与 8 MiB 预留/2 MiB 预警/256 KiB 停录阈值）与 [daily_record/src/capture_pipeline.rs](../../daily_record/src/capture_pipeline.rs)（将 `MicCapture` 的 SPSC 缓冲与 `Recorder` + `CanopusFsSink` + `SpaceQuery` 贯通，含奇字节对齐结转、低空间安全停录与尾段封存）。`daily_record` 主机 32 项单测与 `thumbv8m` 交叉检查全部 0 警告通过。
+
 ## 首次启动检查（历史记录）
 
 ## 固件和支持依据

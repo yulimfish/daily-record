@@ -386,11 +386,16 @@ impl<O: FirmwareMicOps> MicCapture<O> {
 }
 
 #[cfg(test)]
+pub(crate) static MIC_GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use core::sync::atomic::AtomicUsize;
 
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn lock_mic() -> std::sync::MutexGuard<'static, ()> {
+        MIC_GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     struct MockOps {
         verify: Result<(), MicError>,
@@ -465,7 +470,7 @@ mod tests {
 
     #[test]
     fn lifecycle_callback_drain_and_stale_callback_rejection() {
-        let _g = TEST_LOCK.lock().unwrap();
+        let _g = lock_mic();
         let mut mic = MicCapture::with_ops(MockOps::ok());
         assert_eq!(mic.start(), Ok(()));
         assert!(mic.is_running());
@@ -500,7 +505,7 @@ mod tests {
 
     #[test]
     fn start_failure_closes_handle_and_firmware_mismatch_fails_closed() {
-        let _g = TEST_LOCK.lock().unwrap();
+        let _g = lock_mic();
         let mut bad_fw = MockOps::ok();
         bad_fw.verify = Err(MicError::FirmwareMismatch);
         let mut mic = MicCapture::with_ops(bad_fw);
@@ -518,7 +523,7 @@ mod tests {
 
     #[test]
     fn host_q66cn_179_backend_fails_closed() {
-        let _g = TEST_LOCK.lock().unwrap();
+        let _g = lock_mic();
         let mut mic = MicCapture::new_q66cn_179();
         assert_eq!(mic.start(), Err(MicError::UnsupportedTarget));
     }

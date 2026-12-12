@@ -10,7 +10,9 @@ use core::ffi::c_char;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
+pub mod capture_pipeline;
 pub mod consent;
+pub mod fs_space;
 pub mod mic;
 mod protocol;
 mod endpoint;
@@ -191,6 +193,17 @@ pub static canopus_module_descriptor: ModuleDescriptorV1 = ModuleDescriptorV1 {
     publish_native_app: None,
     publish_native_app_stage: None,
 };
+
+#[cfg(not(test))]
+struct NoHeap;
+#[cfg(not(test))]
+unsafe impl core::alloc::GlobalAlloc for NoHeap {
+    unsafe fn alloc(&self, _: core::alloc::Layout) -> *mut u8 { core::ptr::null_mut() }
+    unsafe fn dealloc(&self, _: *mut u8, _: core::alloc::Layout) {}
+}
+#[cfg(not(test))]
+#[global_allocator]
+static HEAP: NoHeap = NoHeap;
 
 #[cfg(not(test))]
 #[panic_handler]
