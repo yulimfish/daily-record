@@ -34,6 +34,18 @@ impl RecoveryIo for Disk {
 }
 
 #[test]
+fn pcm_header_uses_actual_tail_frames_and_rejects_unrepresentable_sizes() {
+    use daily_record_core::recovery::{pcm16_header, RecoveryError};
+    let h = pcm16_header(16_000, 1, 27_150).unwrap();
+    assert_eq!(&h[4..8], &54_336u32.to_le_bytes());
+    assert_eq!(&h[40..], &54_300u32.to_le_bytes());
+    assert_eq!(pcm16_header(16_000, 2, 1_073_741_815), Err(RecoveryError::TooLarge));
+    assert_eq!(pcm16_header(16_000, 1, u64::MAX), Err(RecoveryError::TooLarge));
+    assert_eq!(pcm16_header(16_000, 1, 0), Err(RecoveryError::InvalidFormat));
+    assert_eq!(pcm16_header(u32::MAX, 2, 1), Err(RecoveryError::InvalidFormat));
+}
+
+#[test]
 fn corrupted_readback_is_not_published() {
     let mut disk = Disk { source: vec![1, 2, 3, 4], max_write: 2, corrupt_readback: true, ..Default::default() };
     assert_eq!(recover_pcm(&mut disk, 16_000, 1), Err(RecoveryError::Verification));

@@ -36,15 +36,18 @@ fn write_all<T: RecoveryIo>(io: &mut T, mut bytes: &[u8]) -> Result<(), Recovery
     Ok(())
 }
 
-/// Convert little-endian signed 16-bit PCM. The caller must confirm format and
-/// acquire exclusive recovery ownership before invoking this function.
-pub fn recover_pcm<T: RecoveryIo>(io: &mut T, rate: u32, channels: u16) -> Result<Recovered, RecoveryError> {
+fn pcm16_format(rate: u32, channels: u16) -> Result<(u16, u32), RecoveryError> {
     if rate == 0 || channels == 0 { return Err(RecoveryError::InvalidFormat); }
     let block = channels.checked_mul(2).ok_or(RecoveryError::InvalidFormat)?;
     let byte_rate = rate.checked_mul(block as u32).ok_or(RecoveryError::InvalidFormat)?;
-    let source = io.source_len().map_err(|_| RecoveryError::Storage)?;
-    let size = source - source % u64::from(block);
-    if size == 0 { return Err(RecoveryError::InvalidFormat); }
+    Ok((block, byte_rate))
+}
+
+/// Canonical WAV header for a nonempty segment of interleaved PCM16 frames.
+pub fn pcm16_header(rate: u32, channels: u16, frames: u64) -> Result<[u8; 44], RecoveryError> {
+    let (block, byte_rate) = pcm16_format(rate, channels)?;
+    if frames == 0 { return Err(RecoveryError::InvalidFormat); }
+    let size = frames.checked_mul(u64::from(block)).ok_or(RecoveryError::TooLarge)?;
     if size > (u32::MAX - 36) as u64 { return Err(RecoveryError::TooLarge); }
     let size32 = size as u32;
     let mut h = [0u8; 44];
@@ -54,6 +57,16 @@ pub fn recover_pcm<T: RecoveryIo>(io: &mut T, rate: u32, channels: u16) -> Resul
     h[24..28].copy_from_slice(&rate.to_le_bytes()); h[28..32].copy_from_slice(&byte_rate.to_le_bytes());
     h[32..34].copy_from_slice(&block.to_le_bytes()); h[34..36].copy_from_slice(&16u16.to_le_bytes());
     h[36..40].copy_from_slice(b"data"); h[40..44].copy_from_slice(&size32.to_le_bytes());
+    Ok(h)
+}
+
+/// Convert little-endian signed 16-bit PCM. The caller must confirm format and
+/// acquire exclusive recovery ownership before invoking this function.
+pub fn recover_pcm<T: RecoveryIo>(io: &mut T, rate: u32, channels: u16) -> Result<Recovered, RecoveryError> {
+    let (block, _) = pcm16_format(rate, channels)?;
+    let source = io.source_len().map_err(|_| RecoveryError::Storage)?;
+    let size = source - source % u64::from(block);
+    let h = pcm16_header(rate, channels, size / u64::from(block))?;
     let mut buffer = [0u8; 4096];
     let mut hash = Sha256::new(); hash.update(h);
     let mut offset = 0u64;
