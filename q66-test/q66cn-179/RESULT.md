@@ -84,6 +84,13 @@
 - [daily_record/src/lib.rs](../../daily_record/src/lib.rs)：接入 `activate` 启动恢复、50 ms 后台定时器（驱动 `CapturePipeline::poll_drain` 与每秒 `checkpoint_open`）、`canopus_mod_stop` 安全停流封尾与 `query` 状态上报；敏感传输入口（`UnverifiedBackend` / `DeviceTransport::generation() -> None`）继续保持 fail-closed。
 - 验证：根 crate 45 项 + `daily_record` 34 项主机单测 + `thumbv8m` 交叉检查全部通过；使用隔离副本在 Mirage Q66CN `4.100.179` 构建并激活完整模块（[激活日志](activation/run.log)），产出 `daily_record.ko`（55,472 B）与 `daily_record.cmi`（176 B），`activate result=5`、槽位 `state:13`（常驻），正常关机。
 
+## Mirage 模拟麦克风（`bes_codec`）与 `SIGKILL` 强断电全链路端到端验收
+
+- **Mirage 模拟麦克风**：在 `AstralSightStudios/qemu-miwear`（`d1f71f2eb2`）与 `AstralSightStudios/Mirage`（`8721f9b`）中以 `Yulimfish` 身份新增 `bes_codec`（`@0x40300000`），按 `CODEC+0x00` 位 2 与 `CODEC+0x80` 位 1..4 使能后以 16 kHz / 10 ms 节拍驱动 `DMA0` 请求线 0。`mic179` 探针复测确认 `open_ok=1`、`start_ret=0`、`cb_count=21`、`cb_bytes=13440`、`cb_last_len=640`（[运行日志](mic/run.log)）。
+- **端到端 `SIGKILL` 强断电与无损采集验证**：[e2e179](e2e/src/lib.rs) 直接链接正式 `daily_record` crate（`MicCapture` + `CapturePipeline` + `CanopusFsSink` + `Q66cn179SpaceQuery` + `recover_pending_session` + `SegmentIndex`）在 Mirage `.179` 完成 3 次启动闭环（[运行日志](e2e/run.log)）：
+  - Boot 1 安装并启用模块；Boot 2 自动激活并经模拟麦克风 DMA 连续采集、封存满段后，**直接向 QEMU 发送 `SIGKILL` 强断电**；Boot 3 重启后自动触发 `recover_pending_session` 恢复未封尾段并提交 `SegmentIndex`。
+  - 导出 `/canopus/m.e2e179/` 经 [verify.py](e2e/verify.py) 逐样本校验通过：6 个满 256 KiB 段（`1.wav`–`6.wav`，各 131,050 帧）+ 断电恢复的 `7.wav`（30,340 帧），**总计 816,640 帧（约 51 秒）16 kHz PCM16 零丢帧连续一致**；`idx_1.bin`–`idx_8.bin`（含 `End { REASON_INTERRUPTED }`）全部通过 `DRI2` SHA-256 链校验；`statfs` 实测可用 `125,184 KiB`；无残留 `open.tmp`/`session.bin`。
+
 ## 首次启动检查（历史记录）
 
 ## 固件和支持依据

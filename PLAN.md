@@ -12,8 +12,9 @@ Use Q66CN 4.100.179 exclusively for further testing. The original plan below is 
 - [x] Check four full synthetic WAV segments using an independent C probe (`d13bdca`).
 - [x] Exercise the Rust `Recorder` against Canopus storage, including a partial final segment and independent readback (`q66-test/q66cn-179/recorder`).
 - [x] Exercise `daily_record_core::recovery::recover_pcm` across a real Mirage `.179` reboot (Boot 1 records `1.wav`, unsealed `open.tmp` with odd trailing byte, and SHA-256-checked `prefix.bin`; Boot 2 reloads Supervisor, reads `prefix.bin`, recovers `2.wav` via SHA-256 readback, verifies idempotent repeat recovery and corrupt-destination rejection; `q66-test/q66cn-179/recovery`). Real abrupt mid-write power-loss remains unproven.
-- [ ] Establish supported audio input, available space, exclusive creation, abrupt mid-write power-loss recovery and long-duration background behavior.
-- [ ] Verify authenticated plugin transfer, durable receipts and export. UI work still awaits approval.
+- [x] Add simulated BES CODEC RX mic (`bes_codec` @ `0x40300000` -> `DMA0` req 0) to Mirage `qemu-miwear` (`d1f71f2eb2`) / `Mirage` (`8721f9b`) under `Yulimfish` identity; verified live 640 B / 20 ms DMA callbacks (`cb_count=21`, `cb_bytes=13440`).
+- [x] Verify end-to-end live simulated-mic capture + 256 KiB sealing + `SegmentIndex` + abrupt `SIGKILL` power-loss recovery in Mirage `.179` (`q66-test/q66cn-179/e2e`): 6 full WAVs + recovered `7.wav` = 816,640 continuous lossless frames, 8 `DRI2` index records, `statfs` 125,184 KiB free.
+- [ ] Verify authenticated plugin transfer, durable receipts and export (pending upstream peer attestation & AstroBox storage contract). UI work still awaits approval.
 
 See [the .179 results](q66-test/q66cn-179/RESULT.md) for evidence and limitations.
 

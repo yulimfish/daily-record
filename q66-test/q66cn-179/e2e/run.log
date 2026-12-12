@@ -1,0 +1,19 @@
+device: daily-cn179-e2e-8102b85e
+=== BOOT 1 (install/enable) ===
+target=xiaomi-band-11-4.100.179
+result=0
+exec_ok=true
+installed err=0 count=1 scan=00000000 slot0=state:3,class:0,version:1,flags:0
+enable result=8
+after-enable err=0 count=1 scan=00000000 slot0=state:5,class:0,version:1,flags:0
+activate result=5
+after-activate err=0 count=1 scan=00000000 slot0=state:9,class:0,version:1,flags:0
+-rw-rw-rw-        176  e2e179.cmi
+-rw-rw-rw-      75260  e2e179.ko
+PASS band 11 179: installer loaded the Supervisor, encrypted CPC2 installed e2e179
+
+=== BOOT 2 (live mic capture -> SIGKILL) ===
+Sending SIGKILL to QEMU pid 64381
+
+=== BOOT 3 (post-SIGKILL recovery) ===
+VERIFIED E2E: 6 full 256 KiB WAVs + post-SIGKILL recovered 7.wav (30340 frames, discarded 0 B), total 816640 continuous lossless PCM16 frames, SegmentIndex (8 chained DRI2 records, end_reason=1), statfs avail=125184 KiB
