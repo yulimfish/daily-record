@@ -1,5 +1,21 @@
 # Daily record Implementation Plan
 
+## Current status — 2026-12-12
+
+Use Q66CN 4.100.179 exclusively for further testing. The original plan below is historical. Use an isolated Mirage library and synthetic data. Keep production capture and sensitive transfer disabled until the platform requirements in DESIGN.md are met.
+
+- [x] Verify host recording, recovery, consent and transfer logic (44 core, 22 device and 44 plugin tests).
+- [x] Install and activate Daily record through CPC2 on Mirage (`12934fc`).
+- [x] Verify short background timer writes across a dark screen and wake (`8070ac6`). The broader service gate still reports two unexpected skips.
+- [x] Check four full synthetic WAV segments using an independent C probe (`d13bdca`).
+- [ ] Exercise the Rust `Recorder` against Canopus storage, including a partial final segment and independent readback.
+- [ ] Establish supported audio input, available space, exclusive creation, crash recovery and long-duration background behavior.
+- [ ] Verify authenticated plugin transfer, durable receipts and export. UI work still awaits approval.
+
+See [the .179 results](q66-test/q66cn-179/RESULT.md) for evidence and limitations.
+
+## Original planning notes (superseded where they conflict with current status)
+
 **Goal:** Implement the reviewed Daily record design within this directory, preserving fail-closed platform boundaries.
 
 **Architecture:** Separate host-testable recording/storage and protocol logic from the Canopus and AstroBox adapters. Synthetic data and simulated authentication are confined to tests.

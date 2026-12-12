@@ -1,6 +1,34 @@
 # Q66CN 4.100.179 隔离准备与启动检查
 
-2026-12-12。范围仅限本目录；没有修改此前 .139 库或证据。未安装或运行 Daily record、Canopus 模块或 Connect 测试。
+2026-12-12。首次启动检查之后，在独立的 Q66CN 4.100.179 Mirage 库完成了 Daily record 安装与激活验证。后续测试仅使用 .179。
+
+## 模块安装与激活复测
+
+使用个人 fork `yulimfish/Canopus` 的 `feat/mirage-q66cn-179` 分支、Mirage 原生 bridge（隔离副本对齐 ABI 2.0）、Facetory `package_lua_watchface`，并将 `daily_record/Canopus-179.toml` 作为测试副本的 `Canopus.toml`。运行 `band11_smoke.py 179 --region cn --module <测试副本> --activate`，校验 CN 固件 ID 和 AP 摘要后创建独立设备。
+
+- 旧安装点击坐标和配对残留页面曾导致投递超时。返回表盘后点击安装行，安装期间保持页面唤醒。旧设备查询只读取 120 字节，改为读取完整的 124 字节后取得状态。
+- [安装中](activation/installer-before.png) · [安装完成](activation/installer-after.png) · [运行日志](activation/run.log)。Supervisor 返回 `result=0`。CPC2 投递后 inbox 内有 `daily_record.cmi` 和 `daily_record.ko`。唯一槽位依次为 `3`（已安装）、`5`（已启用）、`13`（启动后驻留）。测试设备已关机。
+- 启用返回 `8`（要求重启），随后显式激活返回 `5`（完成），同一轮已观察到驻留。未测试重启后的加载。
+- 本次仅验证模拟器中的模块生命周期。安装期间的唤醒操作不能证明自然熄屏持续执行。尚未验证插件 CanopusConnect 握手、录音、导出或真机行为。
+
+## 自然黑屏与文件写入（隔离探针）
+
+在独立设备上用 [timer179](background/timer.c) 代替业务模块运行 `179 --region cn --module <探针目录> --activate`。Time v2 每秒回调一次，向模块私有文件追加 16 字节（序号、单调毫秒、最后一次屏幕事件、即时亮屏标志），调用 `sync` 和 `close`。安装完成后未申请亮屏锁。关机后从 `/canopus/m.timer179/ticks.bin` 按四个小端 uint32 读取。
+
+- [第一轮](background/first-run.csv) 45 条，35 条即时亮屏标志为 0，最大间隔 1016 ms。
+- [第二轮](background/ticks.csv) 在投递后等待期间增加 [22 秒](background/idle22.png)、[34 秒](background/idle34.png) 截图，均全黑。随后点击屏幕中央，[37 秒](background/wake37.png) 画面恢复。共 42 条连续记录，最大间隔 1013 ms。第 11–34 条即时亮屏标志为 0，第 35–39 条为 1，第 40–42 条再次为 0。见[激活日志](background/run.log)。
+- 屏幕事件最后值始终为 2。Canopus `svc_background_pump` 只分发后台定时器，不轮询屏幕事件。单独使用 `is_screen_on()` 也无法区分常显和熄屏。截图仅确认采样时刻画面全黑。本次没有验证音频采样、断电恢复、深度休眠或长时持续执行。
+- [服务诊断](background/services.log) 使用仅保留 .179 的 `all-services-test` 隔离副本，增加了同步返回值、Time v2 和远端监听状态的报告，不改变断言。`sync=ok`、`time=v2`、`peer=no`。26 项通过、0 项失败、2 项跳过。振动入口缺失及 QuickApp 分发缺失与脚本允许的跳过清单不一致，命令退出 1。未验证插件端收发。
+
+## 合成 PCM 写入与封存
+
+单独的 [pcm179 探针](pcm/probe.c) 在新建的 .179 隔离设备上运行。它每 250 ms 按实际经过时间补齐递增的合成 PCM 样本，每秒 32,000 字节。每段预先写入已知长度的 WAV 头，填满后同步、关闭并改名。仅供空测试目录单次运行，不包含在 Daily record 正式包中。
+
+- [运行日志](pcm/run.log) 和[回调记录](pcm/trace.csv) 显示 128 次回调，末次结束于 32,791 ms。89 次即时亮屏标志为 0，包括后 3 次封存。回调内测得最大耗时 14 ms。此轮未单独截图，标志为 0 可能包含常显。
+- 关机后从 `/canopus/m.pcm179/` 读回 `0.wav` 至 `3.wav` 到本地 `build/pcm179/`。每个文件 262,144 字节，单声道 16 kHz、16 位、131,050 帧。拼接 PCM 后逐帧与从 0 开始、按 65536 回绕的小端计数器比对，524,200 帧全部相同。
+- 这是对模拟器定时调度和文件系统的短时验证。数据可在回调中补生成，不能证明实时采集没有丢帧。没有覆盖真实录音、业务录音器、任意时刻停止、掉电或低空间场景。
+
+## 首次启动检查（历史记录）
 
 ## 固件和支持依据
 
