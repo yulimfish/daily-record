@@ -1345,3 +1345,215 @@ fn production_backend_never_authorizes_through_callback() {
     e.on_message(&mut b, &mut w, None, 2, &req[..list]);
     assert_eq!(&w.sent.last().unwrap()[32..], &[0x82, 2, 2]);
 }
+
+#[test]
+fn fs_backend_reads_dri2_and_streams_sealed_wav_when_export_enabled() {
+    use core::cell::RefCell;
+    use crate::storage::{FsIndexIo, FsOps};
+    use daily_record_core::segment_index::{append_segment, scan, SegmentRecord, REASON_NORMAL};
+    use sha2::{Digest, Sha256};
+
+    struct TestFs {
+        files: RefCell<std::collections::BTreeMap<std::vec::Vec<u8>, std::vec::Vec<u8>>>,
+        fds: RefCell<std::collections::BTreeMap<i32, (std::vec::Vec<u8>, usize)>>,
+        next_fd: RefCell<i32>,
+    }
+    impl TestFs {
+        fn new() -> Self {
+            Self {
+                files: RefCell::new(std::collections::BTreeMap::new()),
+                fds: RefCell::new(std::collections::BTreeMap::new()),
+                next_fd: RefCell::new(1),
+            }
+        }
+        fn key(path: &[u8]) -> std::vec::Vec<u8> {
+            let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+            path[..end].to_vec()
+        }
+    }
+    impl FsOps for TestFs {
+        fn exists(&self, path: &[u8]) -> bool {
+            self.files.borrow().contains_key(&Self::key(path))
+        }
+        fn open(&self, path: &[u8], flags: u32) -> Result<i32, ()> {
+            let k = Self::key(path);
+            let mut files = self.files.borrow_mut();
+            if flags & canopus_abi::FS_CREATE != 0 {
+                files.entry(k.clone()).or_default();
+            } else if !files.contains_key(&k) {
+                return Err(());
+            }
+            let mut nfd = self.next_fd.borrow_mut();
+            let fd = *nfd;
+            *nfd += 1;
+            self.fds.borrow_mut().insert(fd, (k, 0));
+            Ok(fd)
+        }
+        fn read(&self, fd: i32, out: &mut [u8]) -> Result<usize, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (k, pos) = fds.get_mut(&fd).ok_or(())?;
+            let files = self.files.borrow();
+            let data = files.get(k).ok_or(())?;
+            let avail = data.len().saturating_sub(*pos);
+            let n = core::cmp::min(out.len(), avail);
+            out[..n].copy_from_slice(&data[*pos..*pos + n]);
+            *pos += n;
+            Ok(n)
+        }
+        fn write(&self, fd: i32, data: &[u8]) -> Result<usize, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (k, pos) = fds.get_mut(&fd).ok_or(())?;
+            let mut files = self.files.borrow_mut();
+            let buf = files.get_mut(k).ok_or(())?;
+            if *pos + data.len() > buf.len() {
+                buf.resize(*pos + data.len(), 0);
+            }
+            buf[*pos..*pos + data.len()].copy_from_slice(data);
+            *pos += data.len();
+            Ok(data.len())
+        }
+        fn seek(&self, fd: i32, offset: u64) -> Result<u64, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (_, pos) = fds.get_mut(&fd).ok_or(())?;
+            *pos = offset as usize;
+            Ok(offset)
+        }
+        fn size(&self, fd: i32) -> Result<u64, ()> {
+            let fds = self.fds.borrow();
+            let (k, _) = fds.get(&fd).ok_or(())?;
+            Ok(self.files.borrow().get(k).ok_or(())?.len() as u64)
+        }
+        fn sync(&self, _fd: i32) -> Result<(), ()> { Ok(()) }
+        fn close(&self, fd: i32) -> Result<(), ()> {
+            self.fds.borrow_mut().remove(&fd);
+            Ok(())
+        }
+        fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), ()> {
+            let mut files = self.files.borrow_mut();
+            let data = files.remove(&Self::key(old)).ok_or(())?;
+            files.insert(Self::key(new), data);
+            Ok(())
+        }
+        fn remove(&self, path: &[u8]) -> Result<(), ()> {
+            self.files.borrow_mut().remove(&Self::key(path));
+            Ok(())
+        }
+        fn has_index_after(&self, seq: u64) -> Result<bool, ()> {
+            let files = self.files.borrow();
+            Ok(files.keys().any(|k| {
+                crate::storage::parse_index_filename(k).is_some_and(|s| s > seq)
+            }))
+        }
+    }
+
+    let fs = TestFs::new();
+    let mut wav1 = std::vec![0u8; 44 + 64];
+    wav1[0..4].copy_from_slice(b"RIFF");
+    wav1[8..12].copy_from_slice(b"WAVE");
+    for (i, b) in wav1[44..].iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(3);
+    }
+    let hash1: [u8; 32] = Sha256::digest(&wav1).into();
+    fs.files.borrow_mut().insert(b"1.wav".to_vec(), wav1.clone());
+
+    let session = [0xAA; 16];
+    let mut io = FsIndexIo::new(&fs);
+    let mut cursor = scan(&mut io, session, |_, _| {}).unwrap();
+    append_segment(
+        &mut io,
+        &mut cursor,
+        &SegmentRecord {
+            first_frame: 0,
+            frames: 32,
+            sample_rate: 16_000,
+            channels: 1,
+            bytes: wav1.len() as u64,
+            sha256: hash1,
+            reason: REASON_NORMAL,
+        },
+    )
+    .unwrap();
+
+    let mut store = crate::sender::SnapshotStore::new();
+    let mut endpoint = crate::endpoint::Endpoint::new();
+    let mut w = Wire { listening: true, generation: 7, sent: Vec::new(), checks: 0, drop_on: 0, result: 0 };
+    let mut req = [0u8; 480];
+
+    // 1. Export disabled -> fail-closed on LIST
+    let mut disabled = crate::sender::FsBackend::new(&mut store, &fs, false, 7, 1000, None, (0, 0));
+    let hello = protocol::encode(1, 99, 1, 0, 0, &[0x83, 1, 0x19, 1, 0xc0, 1], &mut req).unwrap();
+    endpoint.on_message(&mut disabled, &mut w, Some(7), 2, &req[..hello]);
+    assert_eq!(&w.sent.last().unwrap()[32..], &[0x84, 1, 0x19, 1, 0xc0, 1, 0xf4]);
+    let list = protocol::encode(2, 99, 2, 0, 0, &[0x81, 0], &mut req).unwrap();
+    endpoint.on_message(&mut disabled, &mut w, Some(7), 2, &req[..list]);
+    assert_eq!(&w.sent.last().unwrap()[32..], &[0x82, 2, 2]);
+
+    // 2. Export enabled -> HELLO, LIST, SELECT, READ, COMMIT
+    endpoint.disconnected(&mut disabled);
+    let peer = crate::consent::Identity { device: [1; 16], plugin: [2; 16], pairing_generation: 8 };
+    let mut enabled = crate::sender::FsBackend::new(&mut store, &fs, true, 8, 1000, Some(peer), (0, 0));
+    w.generation = 8;
+
+    let hello = protocol::encode(1, 100, 1, 0, 0, &[0x83, 1, 0x19, 1, 0xc0, 1], &mut req).unwrap();
+    endpoint.on_message(&mut enabled, &mut w, Some(8), 2, &req[..hello]);
+    assert_eq!(&w.sent.last().unwrap()[32..], &[0x84, 1, 0x19, 1, 0xc0, 1, 0xf5]);
+
+    let list = protocol::encode(2, 100, 2, 0, 0, &[0x81, 0], &mut req).unwrap();
+    endpoint.on_message(&mut enabled, &mut w, Some(8), 2, &req[..list]);
+    let page = protocol::decode_response(w.sent.last().unwrap()).unwrap();
+    assert_eq!(page.op, 130);
+
+    // Extract id from PAGE response: [0, [ [id(16), ...] ]] -> first 0x50 (16-byte bstr)
+    let id_pos = page.payload.windows(1).position(|w| w[0] == 0x50).unwrap();
+    let mut seg_id = [0u8; 16];
+    seg_id.copy_from_slice(&page.payload[id_pos + 1..id_pos + 17]);
+
+    let mut sel_pl = [0u8; 19];
+    sel_pl[0] = 0x82;
+    sel_pl[1] = 0x50;
+    sel_pl[2..18].copy_from_slice(&seg_id);
+    sel_pl[18] = 0xf6;
+    let sel = protocol::encode(3, 100, 3, 0, 0, &sel_pl, &mut req).unwrap();
+    endpoint.on_message(&mut enabled, &mut w, Some(8), 2, &req[..sel]);
+    let man = protocol::decode_response(w.sent.last().unwrap()).unwrap();
+    assert_eq!(man.op, 131);
+    // [token(16), hash(32), total, part]
+    assert_eq!(man.payload[1], 0x50);
+    let mut token = [0u8; 16];
+    token.copy_from_slice(&man.payload[2..18]);
+    assert_eq!(man.payload[18], 0x58);
+    assert_eq!(man.payload[19], 32);
+    let mut mhash = [0u8; 32];
+    mhash.copy_from_slice(&man.payload[20..52]);
+
+    // READ full wav1 in one 108-byte chunk
+    let mut read_pl = [0u8; 55];
+    read_pl[0] = 0x83;
+    read_pl[1] = 0x50;
+    read_pl[2..18].copy_from_slice(&token);
+    read_pl[18] = 0x58;
+    read_pl[19] = 32;
+    read_pl[20..52].copy_from_slice(&mhash);
+    read_pl[52] = 0x18;
+    read_pl[53] = wav1.len() as u8;
+    let read = protocol::encode(4, 100, 4, 1, 0, &read_pl[..54], &mut req).unwrap();
+    endpoint.on_message(&mut enabled, &mut w, Some(8), 2, &req[..read]);
+    let data = protocol::decode_response(w.sent.last().unwrap()).unwrap();
+    assert_eq!(data.op, 132);
+    assert_eq!(data.payload, wav1.as_slice());
+
+    // COMMIT
+    let mut com_pl = [0u8; 69];
+    com_pl[0] = 0x83;
+    com_pl[1] = 0x50;
+    com_pl[2..18].copy_from_slice(&token);
+    com_pl[18] = 0x50;
+    com_pl[19..35].copy_from_slice(&seg_id);
+    com_pl[35] = 0x58;
+    com_pl[36] = 32;
+    com_pl[37..69].copy_from_slice(&mhash);
+    let com = protocol::encode(5, 100, 5, 0, 0, &com_pl, &mut req).unwrap();
+    endpoint.on_message(&mut enabled, &mut w, Some(8), 2, &req[..com]);
+    let rec = protocol::decode_response(w.sent.last().unwrap()).unwrap();
+    assert_eq!(rec.op, 133);
+}

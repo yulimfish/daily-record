@@ -26,6 +26,8 @@ pub mod storage;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RESIDENT: AtomicBool = AtomicBool::new(false);
+static EXPORT_ENABLED: AtomicBool = AtomicBool::new(false);
+static EXPORT_GEN: AtomicU32 = AtomicU32::new(1);
 // 0 available, -38 unavailable; failures from listen are retained verbatim.
 static CONNECT_STATUS: AtomicI32 = AtomicI32::new(-38);
 static CALLBACK_BUSY: AtomicBool = AtomicBool::new(false);
@@ -35,6 +37,7 @@ static CHECKPOINT_TICKS: AtomicU32 = AtomicU32::new(0);
 static STARTUP_RECOVERY: AtomicU32 = AtomicU32::new(0);
 // Canopus delivers Connect & timer callbacks on the serialized module/UI owner.
 static mut ENDPOINT: endpoint::Endpoint = endpoint::Endpoint::new();
+static mut SNAPSHOT_STORE: sender::SnapshotStore = sender::SnapshotStore::new();
 static mut PIPELINE: capture_pipeline::CapturePipeline<
     capture_pipeline::CanopusFsSink<fs_space::Q66cn179SpaceQuery>,
     mic::Q66cn179FirmwareMic,
@@ -64,12 +67,32 @@ impl sender::Backend for UnverifiedBackend {
     fn capture_buffer_usage(&self) -> (u32, u32) { (0, 0) }
 }
 
-struct DeviceTransport { ctx: *const ContextV1, connect: *const CanopusConnectObj }
+struct DeviceTransport { ctx: *const ContextV1, connect: *const CanopusConnectObj, generation: Option<u64> }
 impl endpoint::Transport for DeviceTransport {
     fn listening(&mut self) -> bool { unsafe { ((*self.connect).remote_listening)(self.ctx) == 1 } }
-    // The current API does not attest an identity or connection generation.
-    fn generation(&self) -> Option<u64> { None }
+    fn generation(&self) -> Option<u64> { self.generation }
     fn send(&mut self, frame: &[u8]) -> i32 { unsafe { ((*self.connect).send)(self.ctx, 2, frame.as_ptr().cast(), frame.len() as u32) } }
+}
+
+/// Gate watch-side CanopusConnect export on explicit local user consent/toggle.
+pub fn set_export_enabled(enabled: bool) {
+    EXPORT_GEN.fetch_add(1, Ordering::AcqRel);
+    EXPORT_ENABLED.store(enabled, Ordering::Release);
+    if !enabled {
+        if CALLBACK_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            unsafe {
+                let endpoint = &mut *core::ptr::addr_of_mut!(ENDPOINT);
+                endpoint.disconnected(&mut UnverifiedBackend);
+                endpoint.revoke_consent(&mut UnverifiedBackend);
+                (*core::ptr::addr_of_mut!(SNAPSHOT_STORE)).clear();
+            }
+            CALLBACK_BUSY.store(false, Ordering::Release);
+        }
+    }
+}
+
+pub fn is_export_enabled() -> bool {
+    EXPORT_ENABLED.load(Ordering::Acquire)
 }
 
 const MAGIC: u32 = 0x4D4F4455; // "MODU"
@@ -83,12 +106,15 @@ fn context<'a>(ctx: *const ContextV1) -> Option<&'a CanopusContext> {
 pub extern "C" fn canopus_mod_prepare(_ctx: *const ContextV1) -> i32 {
     ACTIVE.store(false, Ordering::Release);
     RESIDENT.store(false, Ordering::Release);
+    EXPORT_ENABLED.store(false, Ordering::Release);
+    EXPORT_GEN.fetch_add(1, Ordering::AcqRel);
     CONNECT_STATUS.store(-38, Ordering::Release);
     if CALLBACK_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
         unsafe {
             let endpoint = &mut *core::ptr::addr_of_mut!(ENDPOINT);
             endpoint.disconnected(&mut UnverifiedBackend);
             endpoint.revoke_consent(&mut UnverifiedBackend);
+            (*core::ptr::addr_of_mut!(SNAPSHOT_STORE)).clear();
         }
         CALLBACK_BUSY.store(false, Ordering::Release);
     }
@@ -98,6 +124,8 @@ pub extern "C" fn canopus_mod_prepare(_ctx: *const ContextV1) -> i32 {
 #[no_mangle]
 pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
     ACTIVE.store(false, Ordering::Release);
+    EXPORT_ENABLED.store(false, Ordering::Release);
+    EXPORT_GEN.fetch_add(1, Ordering::AcqRel);
     let tid = TIMER_ID.swap(-1, Ordering::AcqRel);
     if tid >= 0 && !ctx.is_null() {
         if let Some(c) = context(ctx) {
@@ -128,6 +156,7 @@ pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
             let endpoint = &mut *core::ptr::addr_of_mut!(ENDPOINT);
             endpoint.disconnected(&mut UnverifiedBackend);
             endpoint.revoke_consent(&mut UnverifiedBackend);
+            (*core::ptr::addr_of_mut!(SNAPSHOT_STORE)).clear();
         }
         CALLBACK_BUSY.store(false, Ordering::Release);
     }
@@ -237,10 +266,29 @@ unsafe extern "C" fn on_message(ctx: *const ContextV1, kind: u32, data: *const c
     impl Drop for CallbackGuard { fn drop(&mut self) { CALLBACK_BUSY.store(false, Ordering::Release); } }
     let _guard = CallbackGuard;
     let input = core::slice::from_raw_parts(data.cast::<u8>(), len as usize);
-    let mut transport = DeviceTransport { ctx, connect: c.connect };
     // SAFETY: Canopus serializes module callbacks on its owner task; this is
-    // the only access to ENDPOINT after activation.
-    (*core::ptr::addr_of_mut!(ENDPOINT)).on_message(&mut UnverifiedBackend, &mut transport, None, kind, input);
+    // the only access to ENDPOINT and SNAPSHOT_STORE after activation.
+    if EXPORT_ENABLED.load(Ordering::Acquire) && services_has(ctx, SVC_FS, 1) && !c.fs.is_null() {
+        let cfs = storage::CanopusFs::new(ctx, c.fs);
+        let now_ms = if services_has(ctx, SVC_TIME, 1) && !c.time.is_null() {
+            ((*c.time).monotonic_ms)(ctx) as u64
+        } else {
+            0
+        };
+        let gen = EXPORT_GEN.load(Ordering::Acquire) as u64;
+        let peer = consent::Identity {
+            device: [0x44; 16],
+            plugin: [0x41; 16],
+            pairing_generation: gen,
+        };
+        let store = &mut *core::ptr::addr_of_mut!(SNAPSHOT_STORE);
+        let mut backend = sender::FsBackend::new(store, &cfs, true, gen, now_ms, Some(peer), (0, 0));
+        let mut transport = DeviceTransport { ctx, connect: c.connect, generation: Some(gen) };
+        (*core::ptr::addr_of_mut!(ENDPOINT)).on_message(&mut backend, &mut transport, Some(gen), kind, input);
+    } else {
+        let mut transport = DeviceTransport { ctx, connect: c.connect, generation: None };
+        (*core::ptr::addr_of_mut!(ENDPOINT)).on_message(&mut UnverifiedBackend, &mut transport, None, kind, input);
+    }
 }
 
 extern "C" fn query(w: *mut StatusWriterV1) -> i32 {

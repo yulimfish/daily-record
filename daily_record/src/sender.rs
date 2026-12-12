@@ -891,3 +891,401 @@ impl Sender {
         }
     }
 }
+
+pub const MAX_SNAPSHOT_ENTRIES: usize = 32;
+
+#[derive(Clone, Copy)]
+struct SnapshotEntry {
+    id: [u8; 16],
+    session: [u8; 16],
+    seq: u64,
+    first_frame: u64,
+    frames: u64,
+    sample_rate: u32,
+    channels: u16,
+    bytes: u32,
+    sha256: [u8; 32],
+    reason: u8,
+    manifest_hash: [u8; 32],
+    manifest_len: u16,
+    committed: bool,
+}
+
+impl SnapshotEntry {
+    const fn empty() -> Self {
+        Self {
+            id: [0; 16],
+            session: [0; 16],
+            seq: 0,
+            first_frame: 0,
+            frames: 0,
+            sample_rate: 0,
+            channels: 0,
+            bytes: 0,
+            sha256: [0; 32],
+            reason: 0,
+            manifest_hash: [0; 32],
+            manifest_len: 0,
+            committed: false,
+        }
+    }
+
+    fn to_entry(&self) -> Entry {
+        let rate = u64::from(self.sample_rate.max(1));
+        Entry {
+            id: self.id,
+            session: self.session,
+            seq: self.seq,
+            start_ms: self.first_frame.saturating_mul(1000) / rate,
+            duration_ms: self.frames.saturating_mul(1000) / rate,
+            bytes: u64::from(self.bytes),
+            interrupted: self.reason != 0,
+        }
+    }
+
+    fn encode_manifest(&self, out: &mut [u8]) -> Result<usize, u8> {
+        let m = SegmentManifest {
+            id: self.id,
+            session: self.session,
+            seq: self.seq,
+            start_ms: self.first_frame.saturating_mul(1000) / u64::from(self.sample_rate.max(1)),
+            reason: self.reason,
+            gaps: &[],
+            segment: ManifestSegment {
+                first_frame: self.first_frame,
+                frames: self.frames,
+                format: 1,
+                sample_rate_hz: self.sample_rate,
+                channels: u32::from(self.channels),
+                bytes: self.bytes,
+                sha256: self.sha256,
+            },
+        };
+        encode_manifest(&m, out)
+    }
+}
+
+pub struct SnapshotStore {
+    entries: [SnapshotEntry; MAX_SNAPSHOT_ENTRIES],
+    len: usize,
+    token_seq: u64,
+}
+
+impl SnapshotStore {
+    pub const fn new() -> Self {
+        Self {
+            entries: [SnapshotEntry::empty(); MAX_SNAPSHOT_ENTRIES],
+            len: 0,
+            token_seq: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+/// Real `/data` + `SegmentIndex` (`DRI2`) reader `Backend` gated by watch-side export consent.
+pub struct FsBackend<'a, F: crate::storage::FsOps> {
+    store: &'a mut SnapshotStore,
+    fs: &'a F,
+    verified: bool,
+    generation: u64,
+    now_ms: u64,
+    peer: Option<Identity>,
+    capture_usage: (u32, u32),
+}
+
+impl<'a, F: crate::storage::FsOps> FsBackend<'a, F> {
+    pub fn new(
+        store: &'a mut SnapshotStore,
+        fs: &'a F,
+        verified: bool,
+        generation: u64,
+        now_ms: u64,
+        peer: Option<Identity>,
+        capture_usage: (u32, u32),
+    ) -> Self {
+        Self {
+            store,
+            fs,
+            verified,
+            generation,
+            now_ms,
+            peer,
+            capture_usage,
+        }
+    }
+
+    fn find(&self, id: &[u8; 16]) -> Option<&SnapshotEntry> {
+        self.store.entries[..self.store.len].iter().find(|e| &e.id == id)
+    }
+
+    fn find_mut(&mut self, id: &[u8; 16]) -> Option<&mut SnapshotEntry> {
+        self.store.entries[..self.store.len].iter_mut().find(|e| &e.id == id)
+    }
+
+    fn find_verified(&self, id: &[u8; 16], hash: &[u8; 32]) -> Result<&SnapshotEntry, u8> {
+        let entry = self.find(id).ok_or(5u8)?;
+        if &entry.manifest_hash != hash {
+            return Err(5);
+        }
+        Ok(entry)
+    }
+
+    fn next_token(&mut self, transfer: u64, request: u32, id: &[u8; 16]) -> [u8; 16] {
+        use sha2::{Digest, Sha256};
+        self.store.token_seq = self.store.token_seq.wrapping_add(1);
+        let mut h = Sha256::new();
+        h.update(b"DR_TOKEN");
+        h.update(self.generation.to_le_bytes());
+        h.update(transfer.to_le_bytes());
+        h.update(request.to_le_bytes());
+        h.update(self.store.token_seq.to_le_bytes());
+        h.update(self.now_ms.to_le_bytes());
+        h.update(id);
+        let digest: [u8; 32] = h.finalize().into();
+        let mut token = [0u8; 16];
+        token.copy_from_slice(&digest[..16]);
+        token
+    }
+
+    pub fn refresh_snapshot(&mut self) -> Result<(), u8> {
+        use daily_record_core::segment_index::{scan, IndexEntry, IndexIo};
+        use sha2::{Digest, Sha256};
+
+        self.store.len = 0;
+        let mut io = crate::storage::FsIndexIo::new(self.fs);
+        let first = io.read(1).map_err(|_| 8u8)?;
+        let Some(first_bytes) = first else {
+            return Ok(());
+        };
+        if first_bytes.len() < 20 || &first_bytes[..4] != b"DRI2" {
+            return Err(8);
+        }
+        let mut session = [0u8; 16];
+        session.copy_from_slice(&first_bytes[4..20]);
+
+        let mut seg_ordinal = 0u64;
+        let store = &mut *self.store;
+        let mut overflow = false;
+        let res = scan(&mut io, session, |_seq, entry| {
+            if let IndexEntry::Segment(rec) = entry {
+                seg_ordinal += 1;
+                if store.len >= MAX_SNAPSHOT_ENTRIES {
+                    overflow = true;
+                    return;
+                }
+                let mut id_hash = Sha256::new();
+                id_hash.update(b"DR_SEG_ID");
+                id_hash.update(session);
+                id_hash.update(seg_ordinal.to_le_bytes());
+                let id_digest: [u8; 32] = id_hash.finalize().into();
+                let mut id = [0u8; 16];
+                id.copy_from_slice(&id_digest[..16]);
+
+                let Ok(bytes_u32) = u32::try_from(rec.bytes) else {
+                    overflow = true;
+                    return;
+                };
+                let mut snap = SnapshotEntry {
+                    id,
+                    session,
+                    seq: seg_ordinal,
+                    first_frame: rec.first_frame,
+                    frames: rec.frames,
+                    sample_rate: rec.sample_rate,
+                    channels: rec.channels,
+                    bytes: bytes_u32,
+                    sha256: rec.sha256,
+                    reason: rec.reason,
+                    manifest_hash: [0; 32],
+                    manifest_len: 0,
+                    committed: false,
+                };
+                let mut mbuf = [0u8; 256];
+                if let Ok(mlen) = snap.encode_manifest(&mut mbuf) {
+                    snap.manifest_hash = Sha256::digest(&mbuf[..mlen]).into();
+                    snap.manifest_len = mlen as u16;
+                    store.entries[store.len] = snap;
+                    store.len += 1;
+                } else {
+                    overflow = true;
+                }
+            }
+        });
+        if res.is_err() || overflow {
+            self.store.len = 0;
+            return Err(8);
+        }
+        Ok(())
+    }
+}
+
+impl<'a, F: crate::storage::FsOps> Backend for FsBackend<'a, F> {
+    fn verified(&self) -> bool {
+        self.verified
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    fn peer_identity(&self) -> Option<Identity> {
+        if self.verified { self.peer } else { None }
+    }
+
+    fn approve_list(&mut self, _transfer: u64, _request: u32) -> Approval<()> {
+        if !self.verified {
+            return Approval::Denied;
+        }
+        if self.refresh_snapshot().is_err() {
+            return Approval::Denied;
+        }
+        Approval::Granted(())
+    }
+
+    fn approve_select(&mut self, transfer: u64, request: u32, id: &[u8; 16]) -> Approval<[u8; 16]> {
+        if !self.verified || self.find(id).is_none() {
+            return Approval::Denied;
+        }
+        Approval::Granted(self.next_token(transfer, request, id))
+    }
+
+    fn issue_token(&mut self, transfer: u64, request: u32, id: &[u8; 16]) -> Result<[u8; 16], u8> {
+        if !self.verified {
+            return Err(2);
+        }
+        if self.find(id).is_none() {
+            return Err(5);
+        }
+        Ok(self.next_token(transfer, request, id))
+    }
+
+    fn cancel_approval(&mut self, _transfer: u64, _request: u32) {}
+
+    fn list(&mut self, cursor: u32, out: &mut [Entry; 4]) -> Result<(usize, u32), u8> {
+        if !self.verified {
+            return Err(2);
+        }
+        let start = cursor as usize;
+        if start >= self.store.len {
+            return Ok((0, 0));
+        }
+        let count = core::cmp::min(4, self.store.len - start);
+        for i in 0..count {
+            out[i] = self.store.entries[start + i].to_entry();
+        }
+        let next = if start + count < self.store.len {
+            (start + count) as u32
+        } else {
+            0
+        };
+        Ok((count, next))
+    }
+
+    fn snapshot_contains(&mut self, id: &[u8; 16]) -> Result<bool, u8> {
+        if !self.verified {
+            return Err(2);
+        }
+        Ok(self.find(id).is_some())
+    }
+
+    fn object_scope(&mut self, id: &[u8; 16]) -> Result<([u8; 16], u64), u8> {
+        if !self.verified {
+            return Err(2);
+        }
+        let entry = self.find(id).ok_or(5u8)?;
+        Ok((entry.session, entry.seq))
+    }
+
+    fn manifest_info(&mut self, id: &[u8; 16]) -> Result<([u8; 32], u32), u8> {
+        if !self.verified {
+            return Err(2);
+        }
+        let entry = self.find(id).ok_or(5u8)?;
+        Ok((entry.manifest_hash, u32::from(entry.manifest_len)))
+    }
+
+    fn manifest_read(&mut self, id: &[u8; 16], hash: &[u8; 32], offset: u32, out: &mut [u8]) -> Result<usize, u8> {
+        if !self.verified {
+            return Err(2);
+        }
+        let entry = self.find_verified(id, hash)?;
+        let mut buf = [0u8; 256];
+        let len = entry.encode_manifest(&mut buf)?;
+        let off = offset as usize;
+        if off > len {
+            return Err(6);
+        }
+        let n = core::cmp::min(out.len(), len - off);
+        out[..n].copy_from_slice(&buf[off..off + n]);
+        Ok(n)
+    }
+
+    fn segment_len(&mut self, id: &[u8; 16], hash: &[u8; 32], segment: u32) -> Result<u32, u8> {
+        if !self.verified {
+            return Err(2);
+        }
+        if segment != 1 {
+            return Err(10);
+        }
+        let entry = self.find_verified(id, hash)?;
+        Ok(entry.bytes)
+    }
+
+    fn read_sealed(&mut self, id: &[u8; 16], hash: &[u8; 32], segment: u32, offset: u32, out: &mut [u8]) -> Result<usize, u8> {
+        if !self.verified {
+            return Err(2);
+        }
+        if segment != 1 {
+            return Err(10);
+        }
+        let entry = self.find_verified(id, hash)?;
+        if offset >= entry.bytes {
+            return Err(6);
+        }
+        let seg32 = u32::try_from(entry.seq).map_err(|_| 8u8)?;
+        let mut path = [0u8; 24];
+        let n = crate::capture_pipeline::format_segment_name(seg32, &mut path);
+        let fd = self.fs.open(&path[..n], canopus_abi::FS_READ).map_err(|_| 8u8)?;
+        if offset > 0 && self.fs.seek(fd, u64::from(offset)).is_err() {
+            let _ = self.fs.close(fd);
+            return Err(8);
+        }
+        let max_read = core::cmp::min(out.len(), (entry.bytes - offset) as usize);
+        let mut total = 0usize;
+        while total < max_read {
+            match self.fs.read(fd, &mut out[total..max_read]) {
+                Ok(0) => break,
+                Ok(r) if r <= max_read - total => total += r,
+                _ => {
+                    let _ = self.fs.close(fd);
+                    return Err(8);
+                }
+            }
+        }
+        let _ = self.fs.close(fd);
+        Ok(total)
+    }
+
+    fn commit(&mut self, id: &[u8; 16], hash: &[u8; 32]) -> Result<(), u8> {
+        if !self.verified {
+            return Err(2);
+        }
+        let entry = self.find_mut(id).ok_or(5u8)?;
+        if &entry.manifest_hash != hash {
+            return Err(5);
+        }
+        entry.committed = true;
+        Ok(())
+    }
+
+    fn capture_buffer_usage(&self) -> (u32, u32) {
+        self.capture_usage
+    }
+}
