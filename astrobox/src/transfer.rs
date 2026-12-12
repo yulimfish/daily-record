@@ -1585,13 +1585,24 @@ pub struct Transfer {
     manifest: Option<Manifest>, index: usize, offset: u32, segment: Option<Segment>, sealed: Vec<VerifiedSegment>, saved: bool,
 }
 impl Transfer {
-    // There is deliberately no production constructor until the host can prove identity,
-    // exclusive routing, encryption and storage guarantees.
-    #[cfg(test)]
-    fn test_new(root: PathBuf, id: [u8;16], transfer: u64) -> Result<Self, &'static str> {
+    #[allow(dead_code)]
+    pub(crate) fn new_session(root: PathBuf, id: [u8;16], transfer: u64) -> Result<Self, &'static str> {
         if transfer == 0 { return Err("transfer"); }
         Ok(Self { root, id, transfer, request: 1, phase: Phase::Hello, pending: None, retries: 0, cursor: 0, found: false, resume: false, entry: None, data: Vec::new(), total: 0, hash: None, token: None, manifest: None, index: 0, offset: 0, segment: None, sealed: Vec::new(), saved: false })
     }
+    #[cfg(test)]
+    fn test_new(root: PathBuf, id: [u8;16], transfer: u64) -> Result<Self, &'static str> {
+        Self::new_session(root, id, transfer)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn is_done(&self) -> bool { self.phase == Phase::Done }
+    #[allow(dead_code)]
+    pub(crate) fn bytes_progress(&self) -> (u32, u32) {
+        let total = self.manifest.as_ref().and_then(|m| m.segments.get(self.index)).map_or(0, |s| s.bytes);
+        (self.offset, total)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn segment_id(&self) -> [u8;16] { self.id }
     pub fn next(&mut self) -> Result<Vec<u8>, &'static str> {
         if self.pending.is_some() { return Err("busy"); }
         let (opcode, segment, offset, payload) = match self.phase {

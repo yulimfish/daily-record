@@ -1,0 +1,233 @@
+use serde::Deserialize;
+
+use crate::astrobox::psys_host_v4::ui;
+use crate::sync;
+use crate::view::{Kind, On, View};
+
+const EV_REFRESH: &str = "action:devices.refresh";
+const EV_DEVICE: &str = "input:device";
+const EV_SYNC: &str = "action:sync.start";
+const EV_EXPORT_ALL: &str = "action:export.all";
+const EV_EXPORT_SEG_PREFIX: &str = "action:export.seg.";
+
+#[derive(Default, Deserialize)]
+struct UiPayload {
+    #[serde(default)]
+    value: Option<String>,
+}
+
+pub fn render_main_ui(root: &str) {
+    sync::with_state(|s| s.root = Some(root.to_string()));
+    rerender();
+}
+
+pub fn rerender() {
+    let root = sync::with_state(|s| s.root.clone());
+    if let Some(root) = root {
+        let view = build_page();
+        ui::render(&root, view.into_element());
+    }
+}
+
+pub async fn on_event(event_id: &str, payload: &str) {
+    let parsed = serde_json::from_str::<UiPayload>(payload).unwrap_or_default();
+    match event_id {
+        EV_REFRESH => {
+            sync::refresh_devices().await;
+            rerender();
+        }
+        EV_DEVICE => {
+            if let Some(addr) = parsed.value {
+                sync::with_state(|s| {
+                    s.selected_addr = addr;
+                    s.watch_entries.clear();
+                });
+                rerender();
+            }
+        }
+        EV_SYNC => {
+            sync::start_sync().await;
+            rerender();
+        }
+        EV_EXPORT_ALL => {
+            sync::export_stitched_wav().await;
+            rerender();
+        }
+        _ => {
+            if let Some(hex) = event_id.strip_prefix(EV_EXPORT_SEG_PREFIX) {
+                if let Some(id) = parse_hex_16(hex) {
+                    sync::export_single_wav(id).await;
+                    rerender();
+                }
+            }
+        }
+    }
+}
+
+fn parse_hex_16(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn hex_16(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn build_page() -> View {
+    let downloaded = sync::downloaded_segments();
+    let (
+        devices,
+        selected_addr,
+        watch_entries,
+        status,
+        last_error,
+        syncing,
+        current_seq,
+        done_bytes,
+        total_bytes,
+    ) = sync::with_state(|s| {
+        (
+            s.devices.clone(),
+            s.selected_addr.clone(),
+            s.watch_entries.clone(),
+            s.status.clone(),
+            s.last_error.clone(),
+            s.syncing,
+            s.current_seq,
+            s.current_bytes_done,
+            s.current_bytes_total,
+        )
+    });
+
+    let mut device_select = View::new(Kind::Select, None)
+        .prop("value", selected_addr.clone())
+        .on(On::Change, EV_DEVICE);
+    if devices.is_empty() {
+        device_select = device_select.child(View::new(Kind::Option, Some("No connected watch")).prop("value", ""));
+    } else {
+        for d in &devices {
+            device_select = device_select.child(
+                View::new(Kind::Option, Some(&format!("{} ({})", d.name, d.addr)))
+                    .prop("value", d.addr.clone()),
+            );
+        }
+    }
+
+    let sync_btn = if syncing || selected_addr.is_empty() {
+        View::button("Syncing...", EV_SYNC).disabled()
+    } else {
+        View::button("Sync from Watch", EV_SYNC)
+    };
+
+    let export_all_btn = if downloaded.is_empty() {
+        View::button("Export Stitched WAV", EV_EXPORT_ALL).disabled()
+    } else {
+        View::button(
+            format!("Export Stitched WAV ({} segs)", downloaded.len()),
+            EV_EXPORT_ALL,
+        )
+    };
+
+    let mut root = View::col()
+        .padding(16)
+        .gap(12)
+        .width_full()
+        .child(
+            View::row()
+                .align_center()
+                .gap(8)
+                .child(View::p("Daily Record").font_size(20))
+                .child(View::badge(status)),
+        )
+        .child(
+            View::card().padding(12).child(
+                View::col()
+                    .gap(8)
+                    .child(View::p("Connected Watch").font_size(14))
+                    .child(
+                        View::row()
+                            .gap(8)
+                            .align_center()
+                            .child(device_select)
+                            .child(View::button("Refresh", EV_REFRESH)),
+                    )
+                    .child(View::row().gap(8).child(sync_btn).child(export_all_btn)),
+            ),
+        );
+
+    if let Some(err) = last_error {
+        root = root.child(View::p(format!("Error: {err}")).color("#ef4444").font_size(13));
+    }
+
+    if syncing && total_bytes > 0 {
+        let pct = ((u64::from(done_bytes) * 100) / u64::from(total_bytes.max(1))).min(100);
+        let label = current_seq.map_or_else(
+            || format!("{done_bytes} / {total_bytes} B"),
+            |seq| format!("Segment #{seq}: {done_bytes} / {total_bytes} B ({pct}%)"),
+        );
+        root = root.child(
+            View::col()
+                .gap(4)
+                .child(View::p(label).font_size(13))
+                .child(View::new(Kind::Progress, None).prop("value", pct.to_string())),
+        );
+    }
+
+    root = root.child(View::separator());
+
+    if watch_entries.is_empty() && downloaded.is_empty() {
+        root = root.child(View::p("No recordings loaded yet. Click Sync from Watch.").font_size(13));
+    } else if !watch_entries.is_empty() {
+        root = root.child(View::p(format!("Recordings ({})", watch_entries.len())).font_size(15));
+        for e in &watch_entries {
+            let is_dl = sync::has_downloaded(&e.id);
+            let badge_txt = if is_dl { "Downloaded" } else { "On Watch" };
+            let mut row = View::row()
+                .align_center()
+                .gap(8)
+                .padding_y(4)
+                .child(View::span(format!(
+                    "#{}  {:.1}s  {} B",
+                    e.seq,
+                    e.duration_ms as f64 / 1000.0,
+                    e.bytes
+                )))
+                .child(View::badge(badge_txt));
+            if is_dl {
+                row = row.child(View::button(
+                    "Export WAV",
+                    format!("{EV_EXPORT_SEG_PREFIX}{}", hex_16(&e.id)),
+                ));
+            }
+            root = root.child(row);
+        }
+    } else {
+        root = root.child(View::p(format!("Downloaded Segments ({})", downloaded.len())).font_size(15));
+        for s in &downloaded {
+            root = root.child(
+                View::row()
+                    .align_center()
+                    .gap(8)
+                    .padding_y(4)
+                    .child(View::span(format!(
+                        "#{}  {:.1}s  {} B",
+                        s.seq,
+                        s.duration_ms as f64 / 1000.0,
+                        s.wav_bytes.len()
+                    )))
+                    .child(View::button(
+                        "Export WAV",
+                        format!("{EV_EXPORT_SEG_PREFIX}{}", hex_16(&s.id)),
+                    )),
+            );
+        }
+    }
+
+    root
+}

@@ -30,7 +30,7 @@ def main():
     dist = target / "dist"
     dist.mkdir(parents=True, exist_ok=True)
     if args.package:
-        output = dist / "daily-record-incomplete.abp"
+        output = dist / "daily-record.abp"
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.write(manifest_path, "manifest.json")
             archive.write(wasm, manifest["entry"])
