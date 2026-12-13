@@ -21,6 +21,7 @@ mod protocol;
 mod endpoint;
 pub mod sender;
 pub mod storage;
+pub mod ui;
 #[cfg(test)] mod sender_tests;
 #[cfg(test)] mod protocol_tests;
 
@@ -103,7 +104,11 @@ fn context<'a>(ctx: *const ContextV1) -> Option<&'a CanopusContext> {
 }
 
 #[no_mangle]
-pub extern "C" fn canopus_mod_prepare(_ctx: *const ContextV1) -> i32 {
+pub extern "C" fn canopus_mod_prepare(ctx: *const ContextV1) -> i32 {
+    #[cfg(feature = "device")]
+    ui::set_context(ctx);
+    #[cfg(not(feature = "device"))]
+    let _ = ctx;
     ACTIVE.store(false, Ordering::Release);
     RESIDENT.store(false, Ordering::Release);
     EXPORT_ENABLED.store(false, Ordering::Release);
@@ -210,8 +215,20 @@ pub fn stop_recording() -> Result<(), capture_pipeline::PipelineError> {
     unsafe { (*core::ptr::addr_of_mut!(PIPELINE)).stop_and_finalize(REASON_NORMAL) }
 }
 
+/// Returns the current capture pipeline status snapshot.
+pub fn pipeline_status() -> capture_pipeline::PipelineStatus {
+    unsafe { (*core::ptr::addr_of!(PIPELINE)).status() }
+}
+
+/// Returns the startup recovery code recorded during `activate`.
+pub fn startup_recovery_code() -> u32 {
+    STARTUP_RECOVERY.load(Ordering::Acquire)
+}
+
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
     if ctx.is_null() { return -22; }
+    #[cfg(feature = "device")]
+    ui::set_context(ctx);
     if ACTIVE.swap(true, Ordering::AcqRel) { return 0; }
     if let Some(c) = context(ctx) {
         if unsafe { services_has(ctx, SVC_FS, 1) } && !c.fs.is_null() {
@@ -320,11 +337,25 @@ const fn pack<const N: usize>(s: &[u8]) -> [u8; N] {
     out
 }
 
+#[cfg(feature = "device")]
+extern "C" fn publish_native_app_stage(ctx: *const ContextV1, stage: u32) -> i32 {
+    unsafe { ui::install_stage(ctx, stage) }
+        .map(|()| 0)
+        .unwrap_or_else(|e| e)
+}
+
 #[no_mangle]
 pub static canopus_module_descriptor: ModuleDescriptorV1 = ModuleDescriptorV1 {
     struct_size: core::mem::size_of::<ModuleDescriptorV1>() as u32,
     abi_major: ABI_MAJOR,
     abi_minor: ABI_MINOR,
+    #[cfg(feature = "device")]
+    flags: FLAG_HAS_NATIVE_APP
+        | FLAG_NATIVE_APP_STANDALONE
+        | FLAG_REGISTERS_LAUNCHER_ENTRY
+        | FLAG_REQUIRES_UI_DISPATCHER
+        | FLAG_APP_UNREGISTER_REBOOT_REQUIRED,
+    #[cfg(not(feature = "device"))]
     flags: 0,
     module_id: pack(b"daily_record"),
     module_version: pack(b"0.1.0"),
@@ -337,6 +368,9 @@ pub static canopus_module_descriptor: ModuleDescriptorV1 = ModuleDescriptorV1 {
     stop: Some(canopus_mod_stop),
     query: Some(query),
     publish_native_app: None,
+    #[cfg(feature = "device")]
+    publish_native_app_stage: Some(publish_native_app_stage),
+    #[cfg(not(feature = "device"))]
     publish_native_app_stage: None,
 };
 
