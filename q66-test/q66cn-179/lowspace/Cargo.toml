@@ -1,0 +1,18 @@
+[package]
+name = "lowspace179"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+device = []
+
+[dependencies]
+canopus-abi = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-abi" }
+daily-record-core = { path = "../../.." }
+sha2 = { version = "0.10.9", default-features = false }
+
+[workspace]
