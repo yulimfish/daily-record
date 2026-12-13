@@ -20,6 +20,7 @@ pub mod mic;
 mod protocol;
 mod endpoint;
 pub mod sender;
+pub mod sleep;
 pub mod storage;
 pub mod ui;
 #[cfg(test)] mod sender_tests;
@@ -34,11 +35,15 @@ static CONNECT_STATUS: AtomicI32 = AtomicI32::new(-38);
 static CALLBACK_BUSY: AtomicBool = AtomicBool::new(false);
 static TIMER_ID: AtomicI32 = AtomicI32::new(-1);
 static CHECKPOINT_TICKS: AtomicU32 = AtomicU32::new(0);
+static PAUSED_FOR_SLEEP: AtomicBool = AtomicBool::new(false);
 // 0 = clean, 1 = recovered unsealed segment, 2 = closed without tail, 3 = recovery error
 static STARTUP_RECOVERY: AtomicU32 = AtomicU32::new(0);
 // Canopus delivers Connect & timer callbacks on the serialized module/UI owner.
 static mut ENDPOINT: endpoint::Endpoint = endpoint::Endpoint::new();
 static mut SNAPSHOT_STORE: sender::SnapshotStore = sender::SnapshotStore::new();
+static mut SLEEP_CTRL: sleep::SleepController<sleep::Q66cn179FirmwareSleep> =
+    sleep::SleepController::new(sleep::Q66cn179FirmwareSleep::new());
+static mut ACTIVE_SESSION_ID: Option<[u8; 16]> = None;
 static mut PIPELINE: capture_pipeline::CapturePipeline<
     capture_pipeline::CanopusFsSink<fs_space::Q66cn179SpaceQuery>,
     mic::Q66cn179FirmwareMic,
@@ -114,6 +119,11 @@ pub extern "C" fn canopus_mod_prepare(ctx: *const ContextV1) -> i32 {
     EXPORT_ENABLED.store(false, Ordering::Release);
     EXPORT_GEN.fetch_add(1, Ordering::AcqRel);
     CONNECT_STATUS.store(-38, Ordering::Release);
+    PAUSED_FOR_SLEEP.store(false, Ordering::Release);
+    unsafe {
+        (*core::ptr::addr_of_mut!(SLEEP_CTRL)).reset();
+        *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = None;
+    }
     if CALLBACK_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
         unsafe {
             let endpoint = &mut *core::ptr::addr_of_mut!(ENDPOINT);
@@ -142,7 +152,10 @@ pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
             }
         }
     }
+    PAUSED_FOR_SLEEP.store(false, Ordering::Release);
     unsafe {
+        (*core::ptr::addr_of_mut!(SLEEP_CTRL)).reset();
+        *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = None;
         let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
         if pipe.is_running() {
             let _ = pipe.stop_and_finalize(REASON_NORMAL);
@@ -168,10 +181,49 @@ pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
     deactivate(ctx)
 }
 
+unsafe fn handle_sleep_tick(ctx: *const ContextV1) {
+    let ctrl = &mut *core::ptr::addr_of_mut!(SLEEP_CTRL);
+    let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
+    match ctrl.poll() {
+        Ok(sleep::SleepTransition::EnteredSleep(_)) => {
+            if pipe.is_running() {
+                let _ = pipe.stop_and_finalize(REASON_NORMAL);
+                PAUSED_FOR_SLEEP.store(true, Ordering::Release);
+                if let Some(c) = context(ctx) {
+                    if services_has(ctx, SVC_LOG, 1) && !c.log.is_null() {
+                        ((*c.log).info)(
+                            ctx,
+                            b"daily_record: paused capture (sleep detected)\0".as_ptr().cast(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(sleep::SleepTransition::WokeUp(_)) => {
+            if PAUSED_FOR_SLEEP.swap(false, Ordering::AcqRel) && !pipe.is_running() {
+                if let Some(sid) = *core::ptr::addr_of!(ACTIVE_SESSION_ID) {
+                    if start_recording(ctx, sid).is_ok() {
+                        if let Some(c) = context(ctx) {
+                            if services_has(ctx, SVC_LOG, 1) && !c.log.is_null() {
+                                ((*c.log).info)(
+                                    ctx,
+                                    b"daily_record: resumed capture (awake)\0".as_ptr().cast(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(sleep::SleepTransition::None) | Err(_) => {}
+    }
+}
+
 unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void) {
     if !ACTIVE.load(Ordering::Acquire) || TIMER_ID.load(Ordering::Acquire) != id {
         return;
     }
+    handle_sleep_tick(ctx);
     let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
     if !pipe.is_running() {
         return;
@@ -199,6 +251,17 @@ pub fn start_recording(ctx: *const ContextV1, session_id: [u8; 16]) -> Result<()
     if !unsafe { services_has(ctx, SVC_FS, 1) } || c.fs.is_null() {
         return Err(capture_pipeline::PipelineError::SinkIo);
     }
+    unsafe {
+        *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = Some(session_id);
+        let ctrl = &mut *core::ptr::addr_of_mut!(SLEEP_CTRL);
+        if let Ok(_) = ctrl.poll() {
+            if ctrl.is_sleeping() {
+                PAUSED_FOR_SLEEP.store(true, Ordering::Release);
+                return Ok(());
+            }
+        }
+    }
+    PAUSED_FOR_SLEEP.store(false, Ordering::Release);
     let sink = capture_pipeline::CanopusFsSink::new(
         ctx,
         c.fs,
@@ -212,7 +275,16 @@ pub fn start_recording(ctx: *const ContextV1, session_id: [u8; 16]) -> Result<()
 
 /// Cleanly stops an active recording session and seals its final partial segment.
 pub fn stop_recording() -> Result<(), capture_pipeline::PipelineError> {
-    unsafe { (*core::ptr::addr_of_mut!(PIPELINE)).stop_and_finalize(REASON_NORMAL) }
+    PAUSED_FOR_SLEEP.store(false, Ordering::Release);
+    unsafe {
+        *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = None;
+        let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
+        if pipe.is_running() {
+            pipe.stop_and_finalize(REASON_NORMAL)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Returns the current capture pipeline status snapshot.

@@ -74,3 +74,21 @@ Latest direction overrides the original five-minute recommendation: no duration-
 - Remaining before marking the design checkpoint complete: production storage/capture adapter, proven durable prefixes and capacity, pre-opening the next segment, automatic orphan enumeration and format validation, full crash-point/repeated recovery matrix, v1 CBOR export manifest, target device integration and independent audit. Commit remains unauthorized and absent.
 - `src/segment_index.rs` adds a separate hash-chained, append-only record index; scanning emits records oldest first with bounded per-record memory and detects holes. Tests exercise 5000 segments and a publish interruption. The old double-slot full-session journal is still capped at 4096 entries and **must not** be used as the long-session index. The new index is not yet wired to a device backend, cannot yet represent gaps/end reasons, and its durability depends on the backend contract. No source deletion or automatic reclamation is implemented.
 - Verification: isolated `cargo test --offline` passed 37 tests, including 16 minutes / 470 64-KiB-budget synthetic segments, a 5000-segment accumulated backlog, full-file recovery and fault cases; isolated `cargo check --offline --target thumbv8m.main-none-eabi` passed. These prove host/core behavior, not capture, pairing, a physical power cut, or a persistent Canopus filesystem.
+
+## 进度记录 2026-12-13（三路并行合并后）
+
+已合并入 main（`track/transfer`、`track/ui`、`track/sleep`），host 测试 `daily_record` 39/39，thumbv8m `--features device` 交叉检查通过。
+
+| 路线 | 状态 | 说明 |
+| --- | --- | --- |
+| UI（Aeris UI） | 完成并 Mirage 验收 | `daily_record/src/ui.rs`；`.ko` 89,780 B；`q66-test/q66cn-179/ui/screenshots/` 含启动器、`Record` 点击后状态更新。依赖 `build/Aeris-UI`（上游 rev 见 `third_party/aeris-ui.rev`，加 `band-11-179` 特性的补丁见 `third_party/aeris-ui-band-11-179.patch`），需 `git clone` + `git apply` 复现；Cargo 依赖目前是本机绝对路径，待改为可复现获取方式。 |
+| 传输与导出 | 除持久化外完成 | 手表端 `FsBackend`+导出同意门控；手机端 `astrobox/src/{persist,sync,view,ui}.rs`，`persist.rs` 为持久化预留 trait，当前仅会话内存实现，待 AstroBox-NG 持久化合并后接入。`.abp` 打包通过。联调：AstroBox.app 无 CLI 且无辅助功能权限，改用同一 Rust `CanopusConnect`+Mirage 桥完成 `HELLO→LIST→SELECT→READ→COMMIT` 并拼出 WAV；**尚未在 AstroBox.app GUI 中实机点过**。 |
+| 睡眠检测与长时熄屏 | 部分完成 | `daily_record/src/sleep.rs` + `lib.rs` 自动暂停钩子已合入（`316cfae`）。Mirage `.179` 长时熄屏 / 睡眠验收探针 `q66-test/q66cn-179/sleep_longrun/` 为未完成的在制品，**尚未跑通验收**。子代理因配额耗尽中断。 |
+
+### 未完成 / 待办
+1. 睡眠检测：核对 `sleep.rs` 使用的固件机制，并在 Mirage 上验证；
+2. 长时熄屏验收（`build/run-sleep-longrun179.py`）及 DESIGN §6.2 的 16 分钟 / 低空间场景；
+3. AstroBox.app GUI 内 Mirage Connect 真实联调；
+4. AstroBox-NG 持久化合并后实现 `PersistStore`；
+5. Aeris-UI 依赖改为可复现；
+6. `UnverifiedBackend` 路径仍 fail-closed，仅在手表端导出同意开启后才走 `FsBackend`。

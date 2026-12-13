@@ -1,0 +1,15 @@
+diff --git a/crates/aeris-ui/Cargo.toml b/crates/aeris-ui/Cargo.toml
+index ec7ac46..720f9ac 100644
+--- a/crates/aeris-ui/Cargo.toml
++++ b/crates/aeris-ui/Cargo.toml
+@@ -24,8 +24,9 @@ band-11 = [
+     "dep:canopus-target-private",
+     "dep:canopus-target-generated",
+     "dep:rolling-digits",
+-    "canopus-target-private/target-xiaomi-band-11-4-100-155",
+ ]
++band-11-155 = ["band-11", "canopus-target-private/target-xiaomi-band-11-4-100-155"]
++band-11-179 = ["band-11", "canopus-target-private/target-xiaomi-band-11-4-100-179"]
+ redmi-watch-6 = [
+     "dep:canopus-abi",
+     "dep:canopus-runtime",
