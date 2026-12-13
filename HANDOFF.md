@@ -11,6 +11,7 @@
 - `q66-test/q66cn-179/recovery/` 已在独立测试模块中完成 Mirage `.179` **跨重启**恢复验证：Boot 1 封存 `1.wav`、写出未封尾奇尾 `open.tmp` 并原子落盘带 SHA-256 校验的 `prefix.bin` 后关机；Boot 2 重启后重载 Supervisor 并自动激活模块，读回 `prefix.bin` 并调用 Rust `recover_pcm` 重建 `2.wav`、完成幂等重跑与受损目标拒绝校验。两轮关机读回均通过独立校验，12 项篡改负测全部拒绝。本探针验证了正常关机后的跨重启持久性，未证明写入中强断电。
 - `Mirage`（`8721f9b`）与 `qemu-miwear`（`d1f71f2eb2`）已以 `Yulimfish` 身份合入 `bes_codec` 模拟麦克风（`@0x40300000` → `DMA0` 请求线 0，16 kHz PCM16）。`q66-test/q66cn-179/e2e/` 直接链接正式 `daily_record` crate 在 Mirage `.179` 完成 **实时模拟麦克风采集 → 6 个满 256 KiB 段封存 → 写入中 `SIGKILL` 强断电 → 重启自动恢复 `7.wav` 与 `SegmentIndex`（`idx_1..8.bin`）** 端到端实测，816,640 帧（约 51 秒）逐样本零丢帧一致。
 - 剩余未闭环项仅限：正式手表端 UI（待确认线框后接入 `start_recording`/`stop_recording`）、长时后台/真机麦克风波形功耗，以及上游 CanopusConnect 双端身份认证与 AstroBox 插件持久化（正式传输继续保持 fail-closed）。
+- 2026-12-14：新增三个 Mirage `.179` 探针（提交 `8b99c2c`）。`q66-test/q66cn-179/lowspace/` 已验收并**暴露生产缺陷**：低空间停止时未写 End 记录、`session.bin` 残留、约 130,520 帧尾帧未落盘（根因 `capture_pipeline.rs` 的 NoSpace 分支吞掉 `recorder.stop()` 错误）。`sleep_scan/` 16 分钟熄屏观测到 `algo_sleep` 状态恒为 `Unknown`、0 次跃迁，原因是 qemu-miwear 无 IMU/PPG/佩戴传感器模型。`longrun/` 为 16 分钟熄屏录制探针（3 分钟预热，避免录音抢占第二次表盘安装的 SPP 通道）。睡眠真实触发链已静态推导完整：传感器 uORB → 睡眠算法状态机 `0x781498` → `publish algo_sleep` @`0x8069D8` → `topic_algo_sleep_cb` @`0x0C6D3C22` → `0x200C1C24` → PowerManager `shutting_period_1` @`0x5F3800` 熄屏定时器读状态决定震动或跳过；模拟器无传感器输入，需真机或探针经固件 `uv_topic_send`（@flash `0x0C3F1140`）注入。
 
 ## 历史交接（以下进度、版本和命令可能过时）
 
@@ -183,8 +184,8 @@
    - 缺失已批准采集接口或自然熄屏持续执行保障时，保持 `E_CAPTURE_UNAVAILABLE` / `E_BACKGROUND_UNAVAILABLE`；
    - 缺失经审查的对端身份、独占路由与加密契约时，真实敏感传输保持拒绝（`E_PEER_UNVERIFIED`），禁止传输目录、清单、令牌或音频。
 3. **默认不自动删除录音**：同步同意不含删除权，首版保持自动回收禁用；任何条件下均不得覆盖或删除用户已有无关文件。
-4. **不发布、不提交、不越界**：
-   - 禁止执行 `git add`、`git commit`、`git push` 或任何包发布操作；
+4. **提交与越界**：
+   - 2026-12-14 用户已明确授权本轮 `git add`/`commit`/`push`（提交 `8b99c2c`，`main` 已推送 origin）；除该授权外仍禁止任何包发布操作；
    - 所有代码与产物修改严格限定在 `/Volumes/Yulimfish/Projects/Daily record` 目录内，禁止修改 `Canopus`、`Canopus-App-LyraPlayer`、`AstroBox-NG`、`Mirage` 等参考仓库，禁止触碰真机、真实固件包或私人录音。
 
 ---
@@ -194,9 +195,10 @@
 以下事项**均尚未获得真实设备、真实音频或真实双端运行证据**，任何后续报告不得将其写成已通过：
 
 1. **真实麦克风采集与音质**：未在真机或模拟器上接通真实麦克风硬件/驱动采集（当前公开 SDK 无采集服务组）。
-2. **自然熄屏持续采集与功耗**：未在真机或模拟器上验证自然熄屏（非常亮 WakeLock）期间音频采集、缓冲排空、切段与停止是否持续运行，未测 CPU 深度休眠、耗电与温升。
+2. **自然熄屏持续采集与功耗**：Mirage `.179` 已有 `q66-test/q66cn-179/longrun/` 16 分钟熄屏录制探针（结果以该目录 `run.log` 与 `verify.py` 为准）；真机仍未测量 CPU 深度休眠、耗电与温升。
 3. **表端真实文件系统与断电持久性**：未在 Q66 NuttX/LittleFS VFS（`/data/canopus/m.daily_record/`）上实测剩余容量查询、同卷原子改名、`fsync` 屏障、写放大及真实断电/崩溃恢复。
 4. **Q66CN 固件模块装载与运行时查询**：`.139` 与 `.179` 仅启动至语言设置页；尚未跳过引导、安装 Supervisor、装载 `daily_record.elf` 或验证 `query()` 状态输出与 `E_*` 降级提示。
 5. **真实 CanopusConnect 链路与吞吐**：未在真实蓝牙或 Mirage 桥接通道上验证 `daily_record` 与 AstroBox 插件的发现、配对身份证明、独占路由、加密状态、双端互操作及实际有效上行吞吐（10–15 KiB/s 为 Lyra `.155` 导入参考值，非本项目实测）。
 6. **AstroBox 宿主持久化与另存导出**：未在真实 AstroBox NG 宿主中验证插件私有目录跨重启/升级/卸载的持久保留，也未端到端调用 `save-file-start/write-chunk/finish/abort` 导出 WAV 文件。
 7. **长时 48 小时合成压力测试**：`DESIGN.md` §6.2 规划的跨午夜 48 小时等效帧量、384 MiB 分区上限边界及模拟慢链路背压实验尚未执行。
+8. **真实睡眠检测触发**：Mirage 无 IMU/PPG/佩戴传感器模型，`algo_sleep` 未被真实触发；触发链仅为静态推导，尚需真机或固件 uORB 注入（`uv_topic_send` @flash `0x0C3F1140`）实证。低空间场景已在 Mirage 验收但暴露生产缺陷，修复后需重跑。
