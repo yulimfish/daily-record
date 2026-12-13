@@ -12,3 +12,5 @@
 # OS metadata
 .DS_Store
 **/.DS_Store
+/q66-test/q66cn-179/*/build/
+/q66-test/q66cn-179/*/dist/

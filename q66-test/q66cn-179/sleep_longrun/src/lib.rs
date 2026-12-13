@@ -59,6 +59,15 @@ static mut INITIAL_STATUS: u32 = 255;
 static mut SLEEP_INJECTED: bool = false;
 static mut WAKE_INJECTED: bool = false;
 
+fn mark(ctx: *const ContextV1, n: u32) {
+    let c = unsafe { &*ctx.cast::<CanopusContext>() };
+    if c.fs.is_null() {
+        return;
+    }
+    let cfs = CanopusFs::new(ctx, c.fs);
+    let _ = write_atomic_replace(&cfs, b"sleep_stage.tmp\0", b"sleep_stage.bin\0", &n.to_le_bytes());
+}
+
 fn write_done(ctx: *const ContextV1, cfs: &CanopusFs, wake_status: u32) {
     let mut idx_io = FsIndexIo::new(cfs);
     let (idx_segs, idx_frames, end_reason) =
@@ -192,6 +201,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             write_err(-2, 0);
             return -2;
         };
+        mark(ctx, 1);
         let cfs = CanopusFs::new(ctx, c.fs);
         if cfs.exists(DONE_FILE) {
             return 0;
@@ -202,9 +212,11 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             let _ = cfs.remove(b".init\0");
         }
 
+        mark(ctx, 2);
         let ctrl = &mut *addr_of_mut!(SLEEP_CTRL);
         match ctrl.poll() {
             Ok(_) => {
+                mark(ctx, 3);
                 INITIAL_STATUS = ctrl.last_status() as u32;
                 if ctrl.is_sleeping() {
                     write_err(-3, INITIAL_STATUS);
@@ -222,6 +234,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             }
         }
 
+        mark(ctx, 4);
         let Ok(sink) = CanopusFsSink::new(ctx, c.fs, Q66cn179SpaceQuery::new(), SESSION_ID) else {
             write_err(-5, 0);
             return -5;
@@ -236,6 +249,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             write_err(-6, d);
             return -6;
         }
+        mark(ctx, 5);
         PHASE = 1;
         let tid = (time.timer_create)(ctx, 50, 1, tick, null_mut());
         if tid < 0 {
@@ -250,6 +264,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             return -8;
         }
         TIMER_ID = tid;
+        mark(ctx, 6);
         0
     }
 }

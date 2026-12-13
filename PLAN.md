@@ -86,8 +86,8 @@ Latest direction overrides the original five-minute recommendation: no duration-
 | 睡眠检测与长时熄屏 | 部分完成 | `daily_record/src/sleep.rs` + `lib.rs` 自动暂停钩子已合入（`316cfae`）。Mirage `.179` 长时熄屏 / 睡眠验收探针 `q66-test/q66cn-179/sleep_longrun/` 为未完成的在制品，**尚未跑通验收**。子代理因配额耗尽中断。 |
 
 ### 未完成 / 待办
-1. 睡眠检测：核对 `sleep.rs` 使用的固件机制，并在 Mirage 上验证；
-2. 长时熄屏验收（`build/run-sleep-longrun179.py`）及 DESIGN §6.2 的 16 分钟 / 低空间场景；
+1. 睡眠：验证真实 `algo_sleep` uORB 触发（非注入）；
+2. 长时熄屏：DESIGN §6.2 的 16 分钟 / 低空间场景；
 3. AstroBox.app GUI 内 Mirage Connect 真实联调；
 4. AstroBox-NG 持久化合并后实现 `PersistStore`；
 5. Aeris-UI 依赖改为可复现；
