@@ -20,6 +20,7 @@ pub struct Recorder<S> {
     sink: S, segment_frames: u64, frame_bytes: usize, segment_reservation: u64,
     reserve: u64, segment: u32, first: u64, in_segment: u64,
     written: u64, persisted: u64, segment_open: bool, failed: bool, stopped: bool,
+    sealable_on_stop: bool,
 }
 
 /// Bounded copy queue between capture callbacks and the synchronous writer.
@@ -82,7 +83,7 @@ impl<S: Sink> Recorder<S> {
         if segment_frames == 0 || frame_bytes == 0 || segment_frames.checked_mul(frame_bytes as u64).ok_or(Error::Overflow)? > segment_reservation { return Err(Error::InvalidFormat); }
         Self::check_space(&mut sink, segment_reservation.checked_add(reserve).ok_or(Error::Overflow)?)?;
         sink.begin(1, 0).map_err(|_| Error::Storage)?;
-        Ok(Self { sink, segment_frames, frame_bytes, segment_reservation, reserve, segment: 1, first: 0, in_segment: 0, written: 0, persisted: 0, segment_open: true, failed: false, stopped: false })
+        Ok(Self { sink, segment_frames, frame_bytes, segment_reservation, reserve, segment: 1, first: 0, in_segment: 0, written: 0, persisted: 0, segment_open: true, failed: false, stopped: false, sealable_on_stop: false })
     }
     fn check_space(sink: &mut S, needed: u64) -> Result<(), Error> {
         match sink.available().map_err(|_| Error::Storage)? { None => Err(Error::CapacityUnknown), Some(n) if n < needed => Err(Error::NoSpace), Some(_) => Ok(()) }
@@ -101,7 +102,10 @@ impl<S: Sink> Recorder<S> {
         if first_frame != self.written { self.failed = true; return Err(Error::Discontinuity); }
         if bytes.is_empty() || bytes.len() % self.frame_bytes != 0 { self.failed = true; return Err(Error::InvalidFormat); }
         let result = self.write_frames(bytes);
-        if result.is_err() { self.failed = true; }
+        if let Err(err) = result {
+            self.failed = true;
+            self.sealable_on_stop = matches!(err, Error::NoSpace | Error::CapacityUnknown);
+        }
         result
     }
     fn write_frames(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
@@ -141,9 +145,13 @@ impl<S: Sink> Recorder<S> {
     }
     pub fn stop(&mut self) -> Result<(), Error> {
         if self.stopped { return Ok(()); }
-        if self.failed { return Err(Error::Closed); }
+        if self.failed && !self.sealable_on_stop { return Err(Error::Closed); }
         if self.in_segment > 0 {
-            if let Err(error) = self.seal() { self.failed = true; return Err(error); }
+            if let Err(error) = self.seal() {
+                self.failed = true;
+                self.sealable_on_stop = false;
+                return Err(error);
+            }
             self.in_segment = 0;
             self.segment_open = false;
         }

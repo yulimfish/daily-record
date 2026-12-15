@@ -25,7 +25,7 @@ device = 'daily-cn179-longrun-' + uuid.uuid4().hex[:8]
 work = run / device
 work.mkdir(mode=0o700)
 readback_dir = build / 'longrun-readback'
-wait_seconds = 21 * 60  # 3 min warmup while the second watchface installs, then the 16 min capture
+wait_seconds = 24 * 60  # 3 min warmup + 16 min capture + QEMU time-dilation margin
 
 sys.path.insert(0, str(run / 'canopus/scripts/emu'))
 from ui_pages import png_rows  # noqa: E402
@@ -112,7 +112,7 @@ def boot_and_reload(abstate, tag):
     run_bridge(port, key, addr, abstate, 'setWatchface={"id":"000000000031"}')
     time.sleep(10)
     start_installer(work / f'{tag}-installer.png')
-    for _ in range(15):
+    for _ in range(20):
         time.sleep(3)
         ctl('tap', device, 106, 30)
     run_bridge(port, key, addr, abstate, 'setWatchface={"id":"000000000032"}')

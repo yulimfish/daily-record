@@ -155,3 +155,47 @@ fn long_session_can_accumulate_thousands_of_sealed_segments() {
     assert_eq!(sink.sealed.len(), 5000);
     for (i, bytes) in sink.sealed.iter().enumerate() { assert_eq!(bytes, &[i as u8; 16]); }
 }
+
+#[test]
+fn no_space_mid_segment_allows_stop_to_seal_accepted_frames() {
+    // segment_frames = 4 (8 B), reserve = 4 B -> needs 12 B to begin segment 1.
+    // Simulate external/metadata space drop (4 B) after segment 1 begins so available drops to 8 B.
+    // Writing 4 B (2 frames) leaves 4 B, which is < 2 + 4 B for the next frame -> NoSpace mid-segment.
+    let mut sink = MemorySink { available: 12, max_write: 4, ..Default::default() };
+    let mut r = Recorder::new(sink, 4, 2, 8, 4).unwrap();
+    r.accept(0, &[1, 2, 3, 4]).unwrap();
+    // Simulate external space consumption? Instead use a wrapper sink that deducts 4 B in begin().
+    drop(r);
+    struct MetaDropSink(MemorySink);
+    impl Sink for MetaDropSink {
+        type Error = ();
+        fn available(&mut self) -> Result<Option<u64>, ()> { self.0.available() }
+        fn begin(&mut self, seg: u32, first: u64) -> Result<(), ()> {
+            self.0.available = self.0.available.saturating_sub(4);
+            self.0.begin(seg, first)
+        }
+        fn append(&mut self, bytes: &[u8]) -> Result<usize, ()> { self.0.append(bytes) }
+        fn seal(&mut self, seg: u32, first: u64, frames: u64) -> Result<(), ()> { self.0.seal(seg, first, frames) }
+    }
+    sink = MemorySink { available: 12, max_write: 4, ..Default::default() };
+    let mut r = Recorder::new(MetaDropSink(sink), 4, 2, 8, 4).unwrap();
+    r.accept(0, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(r.written_frames(), 2);
+    assert_eq!(r.persisted_frames(), 0);
+    assert_eq!(r.accept(2, &[5, 6, 7, 8]), Err(Error::NoSpace));
+    assert_eq!(r.accept(2, &[5, 6]), Err(Error::Closed));
+    r.stop().unwrap();
+    assert_eq!(r.persisted_frames(), 2);
+    assert_eq!(r.into_inner().0.sealed, vec![vec![1, 2, 3, 4]]);
+}
+
+#[test]
+fn storage_error_mid_segment_still_fails_closed_on_stop() {
+    let sink = MemorySink { available: 100, max_write: 4, fail_at: Some(1), ..Default::default() };
+    let mut r = Recorder::new(sink, 4, 2, 8, 2).unwrap();
+    r.accept(0, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(r.accept(2, &[5, 6, 7, 8]), Err(Error::Storage));
+    assert_eq!(r.stop(), Err(Error::Closed));
+    assert_eq!(r.persisted_frames(), 0);
+    assert!(r.into_inner().sealed.is_empty());
+}

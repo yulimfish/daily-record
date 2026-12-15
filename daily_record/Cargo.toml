@@ -14,7 +14,7 @@ device = [
 ]
 
 [dependencies]
-aeris-ui = { path = "/Volumes/Yulimfish/Projects/Daily record/build/Aeris-UI/crates/aeris-ui", default-features = false }
+aeris-ui = { path = "../build/Aeris-UI/crates/aeris-ui", default-features = false }
 canopus-abi = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-abi" }
 canopus-runtime = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-runtime" }
 canopus-target-private = { path = "/Volumes/Yulimfish/Projects/Canopus/sdk/rust/canopus-target-private", optional = true, default-features = false }

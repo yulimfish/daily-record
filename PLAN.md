@@ -81,14 +81,12 @@ Latest direction overrides the original five-minute recommendation: no duration-
 
 | 路线 | 状态 | 说明 |
 | --- | --- | --- |
-| UI（Aeris UI） | 完成并 Mirage 验收 | `daily_record/src/ui.rs`；`.ko` 89,780 B；`q66-test/q66cn-179/ui/screenshots/` 含启动器、`Record` 点击后状态更新。依赖 `build/Aeris-UI`（上游 rev 见 `third_party/aeris-ui.rev`，加 `band-11-179` 特性的补丁见 `third_party/aeris-ui-band-11-179.patch`），需 `git clone` + `git apply` 复现；Cargo 依赖目前是本机绝对路径，待改为可复现获取方式。 |
+| UI（Aeris UI） | 完成并 Mirage 验收 | `daily_record/src/ui.rs`；`.ko` 89,780 B；`q66-test/q66cn-179/ui/screenshots/` 含启动器、`Record` 点击后状态更新。依赖 `build/Aeris-UI`（上游 rev 见 `third_party/aeris-ui.rev`，加 `band-11-179` 特性的补丁见 `third_party/aeris-ui-band-11-179.patch`），`daily_record/Cargo.toml` 已改为相对路径 `../build/Aeris-UI/crates/aeris-ui`，并提供 `third_party/fetch-aeris-ui.sh` 一键复现克隆与打补丁。 |
 | 传输与导出 | 除持久化外完成 | 手表端 `FsBackend`+导出同意门控；手机端 `astrobox/src/{persist,sync,view,ui}.rs`，`persist.rs` 为持久化预留 trait，当前仅会话内存实现，待 AstroBox-NG 持久化合并后接入。`.abp` 打包通过。联调：AstroBox.app 无 CLI 且无辅助功能权限，改用同一 Rust `CanopusConnect`+Mirage 桥完成 `HELLO→LIST→SELECT→READ→COMMIT` 并拼出 WAV；**尚未在 AstroBox.app GUI 中实机点过**。 |
-| 睡眠检测与长时熄屏 | 链路已推导；低空间已验收 | `daily_record/src/sleep.rs` + `lib.rs` 自动暂停钩子已合入（`316cfae`）。本轮新增三个探针（`8b99c2c`）：`sleep_scan/` 16 分钟熄屏观测，status 恒为 `Unknown`、0 次跃迁（Mirage 无 IMU/PPG/佩戴传感器模型）；`lowspace/` 已验收并**暴露生产缺陷**（低空间停止后无 End 记录、`session.bin` 残留、约 130,520 帧尾帧未落盘）；`longrun/` 16 分钟熄屏录制（含 3 分钟预热，避免录音抢占第二次表盘安装的 SPP 通道）。 |
+| 睡眠检测与长时熄屏 | uORB 注入与低空间均已验收 | `daily_record/src/sleep.rs` + `lib.rs` 自动暂停钩子已合入（`316cfae`）。2026-12-16：1) 修复低空间生产缺陷（`src/recording.rs` 允许 `NoSpace`/`CapacityUnknown` 后 `stop()` 封存已接受尾帧；`capture_pipeline.rs` 在 `poll_drain()` 出错时仅停麦不丢弃 `recorder`，`stop_and_finalize()` 可正常封尾并写 `End` 记录清 `session.bin`；`lib.rs` 按错误类型传 `REASON_NO_SPACE` 并在 `activate()` 触碰 `.init` 确保首次建目录），`q66-test/q66cn-179/lowspace/` 重测通过（`VERIFIED LOWSPACE`，5 段 655,250 帧无损、`end_reason=NO_SPACE`、`finalize_ok=1`、`session.bin_left=0`、`open.tmp_left=0`）；2) 新增 `q66-test/q66cn-179/sleep_inject/`，通过固件 `orb_advertise_multi_queue`（`0x0C46_6421`）/ `orb_publish`（`0x0C3F_1141`）向 `ORB_ID(algo_sleep)`（`0x2CA2_FFD0`）注入 `Sleeping(4)` 与 `Awake(5)`，经真实固件 `topic_algo_sleep_cb`（`0x0C6D_3C22`）→ `0x200C_1C24` 触发 `SleepController` 暂停（80,000 帧正常封尾）与唤醒恢复（65,920 帧），在 Mirage `.179` 验收通过（`VERIFIED SLEEP_INJECT`）。 |
 
 ### 未完成 / 待办
-1. 睡眠：真实 `algo_sleep` 触发链已静态推导（传感器 uORB → 睡眠算法状态机 `0x781498` → `publish algo_sleep` @`0x8069D8` → `topic_algo_sleep_cb` @`0x0C6D3C22` → `0x200C1C24` → PowerManager `shutting_period_1` @`0x5F3800` 熄屏定时器读状态决定震动或跳过）。Mirage 无传感器模型，无法自然触发；可行实证路径为探针直接调用固件 `uv_topic_subscribe`/`uv_topic_send`（@flash `0x0C3F13C4` / `0x0C3F1140`）注入 `algo_sleep` 或输入主题。该探针尚未实现。
-2. 长时熄屏：`longrun/` 录制中，待关机读回校验；低空间生产缺陷待修（`capture_pipeline.rs` NoSpace 分支吞掉 `recorder.stop()` 错误，导致不封尾帧、不写 End、不清 `session.bin`）。
-3. AstroBox.app GUI 内 Mirage Connect 真实联调；
-4. AstroBox-NG 持久化合并后实现 `PersistStore`；
-5. Aeris-UI 依赖改为可复现；
-6. `UnverifiedBackend` 路径仍 fail-closed，仅在手表端导出同意开启后才走 `FsBackend`。
+1. 长时熄屏：`longrun/` 已修复 `boot_and_reload` 保活与时间裕量，待重跑关机读回校验；
+2. AstroBox.app GUI 内 Mirage Connect 真实联调；
+3. AstroBox-NG 持久化合并后实现 `PersistStore`；
+4. `UnverifiedBackend` 路径仍 fail-closed，仅在手表端导出同意开启后才走 `FsBackend`。

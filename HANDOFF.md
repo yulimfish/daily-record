@@ -11,7 +11,7 @@
 - `q66-test/q66cn-179/recovery/` 已在独立测试模块中完成 Mirage `.179` **跨重启**恢复验证：Boot 1 封存 `1.wav`、写出未封尾奇尾 `open.tmp` 并原子落盘带 SHA-256 校验的 `prefix.bin` 后关机；Boot 2 重启后重载 Supervisor 并自动激活模块，读回 `prefix.bin` 并调用 Rust `recover_pcm` 重建 `2.wav`、完成幂等重跑与受损目标拒绝校验。两轮关机读回均通过独立校验，12 项篡改负测全部拒绝。本探针验证了正常关机后的跨重启持久性，未证明写入中强断电。
 - `Mirage`（`8721f9b`）与 `qemu-miwear`（`d1f71f2eb2`）已以 `Yulimfish` 身份合入 `bes_codec` 模拟麦克风（`@0x40300000` → `DMA0` 请求线 0，16 kHz PCM16）。`q66-test/q66cn-179/e2e/` 直接链接正式 `daily_record` crate 在 Mirage `.179` 完成 **实时模拟麦克风采集 → 6 个满 256 KiB 段封存 → 写入中 `SIGKILL` 强断电 → 重启自动恢复 `7.wav` 与 `SegmentIndex`（`idx_1..8.bin`）** 端到端实测，816,640 帧（约 51 秒）逐样本零丢帧一致。
 - 剩余未闭环项仅限：正式手表端 UI（待确认线框后接入 `start_recording`/`stop_recording`）、长时后台/真机麦克风波形功耗，以及上游 CanopusConnect 双端身份认证与 AstroBox 插件持久化（正式传输继续保持 fail-closed）。
-- 2026-12-14：新增三个 Mirage `.179` 探针（提交 `8b99c2c`）。`q66-test/q66cn-179/lowspace/` 已验收并**暴露生产缺陷**：低空间停止时未写 End 记录、`session.bin` 残留、约 130,520 帧尾帧未落盘（根因 `capture_pipeline.rs` 的 NoSpace 分支吞掉 `recorder.stop()` 错误）。`sleep_scan/` 16 分钟熄屏观测到 `algo_sleep` 状态恒为 `Unknown`、0 次跃迁，原因是 qemu-miwear 无 IMU/PPG/佩戴传感器模型。`longrun/` 为 16 分钟熄屏录制探针（3 分钟预热，避免录音抢占第二次表盘安装的 SPP 通道）。睡眠真实触发链已静态推导完整：传感器 uORB → 睡眠算法状态机 `0x781498` → `publish algo_sleep` @`0x8069D8` → `topic_algo_sleep_cb` @`0x0C6D3C22` → `0x200C1C24` → PowerManager `shutting_period_1` @`0x5F3800` 熄屏定时器读状态决定震动或跳过；模拟器无传感器输入，需真机或探针经固件 `uv_topic_send`（@flash `0x0C3F1140`）注入。
+- 2026-12-16：已修复低空间生产缺陷（`src/recording.rs`、`daily_record/src/capture_pipeline.rs`、`daily_record/src/lib.rs`）并重测通过 `q66-test/q66cn-179/lowspace/`（`VERIFIED LOWSPACE`：5 段 655,250 帧无损、`end_reason=NO_SPACE`、`finalize_ok=1`、`session.bin_left=0`、`open.tmp_left=0`）。新增 `q66-test/q66cn-179/sleep_inject/` 完成 Mirage `.179` 固件 uORB `algo_sleep` 注入实证（`VERIFIED SLEEP_INJECT`：`EnteredSleep(Sleeping)` 暂停并封存 80,000 帧，`WokeUp(Awake)` 唤醒恢复 65,920 帧）。`daily_record/Cargo.toml` 已改为相对路径并新增 `third_party/fetch-aeris-ui.sh`。主机测试 `daily-record-core` 47/47、`daily_record` 40/40、`astrobox` 45/45 及 `thumbv8m` `--features device` 检查全部通过。
 
 ## 历史交接（以下进度、版本和命令可能过时）
 
@@ -201,4 +201,4 @@
 5. **真实 CanopusConnect 链路与吞吐**：未在真实蓝牙或 Mirage 桥接通道上验证 `daily_record` 与 AstroBox 插件的发现、配对身份证明、独占路由、加密状态、双端互操作及实际有效上行吞吐（10–15 KiB/s 为 Lyra `.155` 导入参考值，非本项目实测）。
 6. **AstroBox 宿主持久化与另存导出**：未在真实 AstroBox NG 宿主中验证插件私有目录跨重启/升级/卸载的持久保留，也未端到端调用 `save-file-start/write-chunk/finish/abort` 导出 WAV 文件。
 7. **长时 48 小时合成压力测试**：`DESIGN.md` §6.2 规划的跨午夜 48 小时等效帧量、384 MiB 分区上限边界及模拟慢链路背压实验尚未执行。
-8. **真实睡眠检测触发**：Mirage 无 IMU/PPG/佩戴传感器模型，`algo_sleep` 未被真实触发；触发链仅为静态推导，尚需真机或固件 uORB 注入（`uv_topic_send` @flash `0x0C3F1140`）实证。低空间场景已在 Mirage 验收但暴露生产缺陷，修复后需重跑。
+8. **真实睡眠检测触发**：Mirage 无 IMU/PPG/佩戴传感器模型，无法由自然传感器输入触发 `algo_sleep`；但已通过 `q66-test/q66cn-179/sleep_inject/` 调用固件 `orb_advertise_multi_queue` / `orb_publish` 注入 `ORB_ID(algo_sleep)` 完成固件回调与 `SleepController` 暂停/唤醒实证（`VERIFIED SLEEP_INJECT`）。真机传感器链路仍待真机验证。低空间场景修复后已重测通过（`VERIFIED LOWSPACE`）。

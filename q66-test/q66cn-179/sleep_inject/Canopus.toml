@@ -1,0 +1,13 @@
+schema = 1
+[module]
+id = "sleepinj179"
+version = "1.0.0"
+version_code = 1
+kind = "target"
+language = "rust"
+lifecycle = "removable"
+canopus_abi = "2"
+[build]
+sources = ["Cargo.toml"]
+[targets]
+include = ["xiaomi-band-11-4.100.179"]

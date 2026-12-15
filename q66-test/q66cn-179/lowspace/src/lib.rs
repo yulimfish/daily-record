@@ -26,7 +26,9 @@ mod mic;
 mod storage;
 
 use capture_pipeline::{CanopusFsSink, CapturePipeline, PipelineError};
-use daily_record_core::segment_index::{self, REASON_NORMAL, REASON_WRITE_ERROR};
+use daily_record_core::segment_index::{
+    self, REASON_CAPTURE_ERROR, REASON_NORMAL, REASON_NO_SPACE, REASON_WRITE_ERROR,
+};
 use fs_space::{Q66cn179SpaceQuery, SpaceQuery, DEFAULT_RESERVE_BYTES};
 use heap::StaticPool;
 use mic::{MicCapture, Q66cn179FirmwareMic};
@@ -337,7 +339,12 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
     LOW_SPACE = status.low_space_warning as u32;
     if let Err(error) = pipe.poll_drain() {
         DRAIN_ERR = error_code(error);
-        FINALIZE_OK = pipe.stop_and_finalize(REASON_WRITE_ERROR).is_ok() as u32;
+        let reason = match error {
+            PipelineError::OutOfSpace => REASON_NO_SPACE,
+            PipelineError::Mic(_) => REASON_CAPTURE_ERROR,
+            _ => REASON_WRITE_ERROR,
+        };
+        FINALIZE_OK = pipe.stop_and_finalize(reason).is_ok() as u32;
         collect_and_finish(ctx, time, id);
         return;
     }

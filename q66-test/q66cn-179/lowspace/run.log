@@ -10,7 +10,7 @@ after-enable err=0 count=1 scan=00000000 slot0=state:5,class:0,version:1,flags:0
 activate result=5
 after-activate err=0 count=1 scan=00000000 slot0=state:9,class:0,version:1,flags:0
 -rw-rw-rw-        176  lowspace179.cmi
--rw-rw-rw-      92856  lowspace179.ko
+-rw-rw-rw-      92132  lowspace179.ko
 PASS band 11 179: installer loaded the Supervisor, encrypted CPC2 installed lowspace179
 
 -rw-rw-rw-     262144  1.wav
@@ -129,13 +129,12 @@ PASS band 11 179: installer loaded the Supervisor, encrypted CPC2 installed lows
 -rw-rw-rw-    1048576  fill_0108.bin
 -rw-rw-rw-    1048576  fill_0109.bin
 -rw-rw-rw-    1048576  fill_0110.bin
--rw-rw-rw-     131072  fill_0111.bin
 -rw-rw-rw-        156  idx_1.bin
 -rw-rw-rw-        156  idx_2.bin
 -rw-rw-rw-        156  idx_3.bin
 -rw-rw-rw-        156  idx_4.bin
 -rw-rw-rw-        156  idx_5.bin
+-rw-rw-rw-         94  idx_6.bin
 -rw-rw-rw-         92  lowspace_done.bin
 -rw-rw-rw-         24  lowspace_progress.bin
--rw-rw-rw-         80  session.bin
 

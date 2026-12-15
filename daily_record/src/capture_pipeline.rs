@@ -329,15 +329,15 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
                     }
                     Err(RecordingError::NoSpace) => {
                         self.low_space_warning = true;
-                        let _ = self.stop_internal();
+                        self.stop_mic_only();
                         return Err(PipelineError::OutOfSpace);
                     }
                     Err(RecordingError::CapacityUnknown) => {
-                        let _ = self.stop_internal();
+                        self.stop_mic_only();
                         return Err(PipelineError::SpaceUnavailable);
                     }
                     Err(_) => {
-                        let _ = self.stop_internal();
+                        self.stop_mic_only();
                         return Err(PipelineError::SinkIo);
                     }
                 }
@@ -354,19 +354,11 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         self.drain_into_recorder()
     }
 
-    fn stop_internal(&mut self) -> Result<(), PipelineError> {
+    fn stop_mic_only(&mut self) {
         if self.mic.is_running() {
             let _ = self.mic.stop();
         }
-        // Best-effort drain of any frames buffered before mic stopped.
-        if self.recorder.is_some() {
-            let _ = self.drain_into_recorder_no_recurse();
-        }
-        if let Some(mut rec) = self.recorder.take() {
-            let _ = rec.stop();
-        }
         self.carry_byte = None;
-        Ok(())
     }
 
     fn drain_into_recorder_no_recurse(&mut self) -> Result<(), PipelineError> {
@@ -454,11 +446,23 @@ impl<Q: SpaceQuery, O: FirmwareMicOps> CapturePipeline<CanopusFsSink<Q>, O> {
     }
 
     pub fn stop_and_finalize(&mut self, reason: u8) -> Result<(), PipelineError> {
-        let Some(rec) = self.stop()? else {
-            return Ok(());
+        if self.recorder.is_none() && !self.mic.is_running() {
+            return Err(PipelineError::NotRunning);
+        }
+        if self.mic.is_running() {
+            self.mic.stop().map_err(PipelineError::Mic)?;
+        }
+        let _ = self.drain_into_recorder_no_recurse();
+        let Some(mut rec) = self.recorder.take() else {
+            return Err(PipelineError::NotRunning);
         };
+        self.carry_byte = None;
+        let stop_res = rec.stop();
         let mut sink = rec.into_inner();
-        sink.finalize(reason).map_err(|_| PipelineError::SinkIo)
+        let fin_res = sink.finalize(reason);
+        stop_res.map_err(|_| PipelineError::SinkIo)?;
+        fin_res.map_err(|_| PipelineError::SinkIo)?;
+        Ok(())
     }
 }
 
@@ -566,5 +570,63 @@ mod tests {
             pipe.start(MemSink::new(Some(DEFAULT_RESERVE_BYTES + 1024))),
             Err(PipelineError::OutOfSpace)
         );
+    }
+
+    #[test]
+    fn low_space_mid_segment_seals_accepted_tail_on_stop() {
+        let _g = lock_mic();
+        let mut pipe = CapturePipeline::new(MicCapture::with_ops(FakeMicOps), DEFAULT_RESERVE_BYTES);
+        // Enough to open segment 1 (256 KiB) + segment 2 (256 KiB), plus 44 B header in begin()
+        // shrinks avail just enough so segment 2 runs out of space mid-segment.
+        let initial_avail = DEFAULT_RESERVE_BYTES + 2 * 262_144 - 1024;
+        struct HeaderAccountingSink(MemSink);
+        impl Sink for HeaderAccountingSink {
+            type Error = ();
+            fn available(&mut self) -> Result<Option<u64>, ()> { self.0.available() }
+            fn begin(&mut self, seg: u32, first: u64) -> Result<(), ()> {
+                if let Some(a) = self.0.avail.as_mut() {
+                    *a = a.saturating_sub(1024);
+                }
+                self.0.begin(seg, first)
+            }
+            fn append(&mut self, bytes: &[u8]) -> Result<usize, ()> { self.0.append(bytes) }
+            fn seal(&mut self, seg: u32, first: u64, frames: u64) -> Result<(), ()> {
+                self.0.seal(seg, first, frames)
+            }
+        }
+        // Start with 2 * 262_144 + 1024: after begin(1) (-1024) and seg 1 (-262_100), net is 262_188
+        // (>= 262_144) so seg 2 begins (-1024), leaving 261_164 B -> hits NoSpace mid-segment 2!
+        let _ = initial_avail;
+        pipe.start(HeaderAccountingSink(MemSink::new(Some(DEFAULT_RESERVE_BYTES + 2 * 262_144 + 1024)))).unwrap();
+
+        let mut next = 0u64;
+        let mut hit_oos = false;
+        for _ in 0..1000 {
+            let mut raw = [0u8; 640];
+            for i in 0..320 {
+                let s = ((next + i as u64) as u16).to_le_bytes();
+                raw[2 * i] = s[0];
+                raw[2 * i + 1] = s[1];
+            }
+            unsafe {
+                af_capture_callback(raw.as_mut_ptr(), 640);
+            }
+            next += 320;
+            if let Err(err) = pipe.poll_drain() {
+                assert_eq!(err, PipelineError::OutOfSpace);
+                hit_oos = true;
+                break;
+            }
+        }
+        assert!(hit_oos, "expected OutOfSpace during segment 2");
+        assert!(!pipe.is_running());
+
+        let rec = pipe.stop().unwrap().unwrap();
+        let persisted = rec.persisted_frames();
+        let sink = rec.into_inner().0;
+        assert_eq!(sink.sealed.len(), 2);
+        assert_eq!(sink.sealed[0].1, 131_050);
+        assert!(sink.sealed[1].1 > 0 && sink.sealed[1].1 < 131_050);
+        assert_eq!(persisted, sink.sealed[0].1 + sink.sealed[1].1);
     }
 }

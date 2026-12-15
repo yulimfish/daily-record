@@ -11,6 +11,7 @@ use core::ffi::c_void;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use daily_record_core::segment_index::REASON_NORMAL;
+use crate::storage::FsOps;
 
 pub mod capture_pipeline;
 pub mod consent;
@@ -228,8 +229,19 @@ unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void
     if !pipe.is_running() {
         return;
     }
-    if pipe.poll_drain().is_err() {
-        let _ = pipe.stop_and_finalize(daily_record_core::segment_index::REASON_WRITE_ERROR);
+    if let Err(err) = pipe.poll_drain() {
+        let reason = match err {
+            capture_pipeline::PipelineError::OutOfSpace => {
+                daily_record_core::segment_index::REASON_NO_SPACE
+            }
+            capture_pipeline::PipelineError::Mic(_) => {
+                daily_record_core::segment_index::REASON_CAPTURE_ERROR
+            }
+            _ => daily_record_core::segment_index::REASON_WRITE_ERROR,
+        };
+        let _ = pipe.stop_and_finalize(reason);
+        PAUSED_FOR_SLEEP.store(false, Ordering::Release);
+        *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = None;
         if let Some(c) = context(ctx) {
             if services_has(ctx, SVC_LOG, 1) && !c.log.is_null() {
                 ((*c.log).info)(ctx, b"daily_record: capture stopped on drain/space error\0".as_ptr().cast());
@@ -305,6 +317,10 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
     if let Some(c) = context(ctx) {
         if unsafe { services_has(ctx, SVC_FS, 1) } && !c.fs.is_null() {
             let cfs = storage::CanopusFs::new(ctx, c.fs);
+            if let Ok(fd) = cfs.open(b".init\0", FS_CREATE | FS_WRITE) {
+                let _ = cfs.close(fd);
+                let _ = cfs.remove(b".init\0");
+            }
             let rec_code = match storage::recover_pending_session(&cfs) {
                 Ok(storage::StartupRecovery::Clean) => 0,
                 Ok(storage::StartupRecovery::Recovered { .. }) => 1,
