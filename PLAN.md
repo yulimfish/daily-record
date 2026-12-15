@@ -86,7 +86,7 @@ Latest direction overrides the original five-minute recommendation: no duration-
 | 睡眠检测与长时熄屏 | uORB 注入与低空间均已验收 | `daily_record/src/sleep.rs` + `lib.rs` 自动暂停钩子已合入（`316cfae`）。2026-12-16：1) 修复低空间生产缺陷（`src/recording.rs` 允许 `NoSpace`/`CapacityUnknown` 后 `stop()` 封存已接受尾帧；`capture_pipeline.rs` 在 `poll_drain()` 出错时仅停麦不丢弃 `recorder`，`stop_and_finalize()` 可正常封尾并写 `End` 记录清 `session.bin`；`lib.rs` 按错误类型传 `REASON_NO_SPACE` 并在 `activate()` 触碰 `.init` 确保首次建目录），`q66-test/q66cn-179/lowspace/` 重测通过（`VERIFIED LOWSPACE`，5 段 655,250 帧无损、`end_reason=NO_SPACE`、`finalize_ok=1`、`session.bin_left=0`、`open.tmp_left=0`）；2) 新增 `q66-test/q66cn-179/sleep_inject/`，通过固件 `orb_advertise_multi_queue`（`0x0C46_6421`）/ `orb_publish`（`0x0C3F_1141`）向 `ORB_ID(algo_sleep)`（`0x2CA2_FFD0`）注入 `Sleeping(4)` 与 `Awake(5)`，经真实固件 `topic_algo_sleep_cb`（`0x0C6D_3C22`）→ `0x200C_1C24` 触发 `SleepController` 暂停（80,000 帧正常封尾）与唤醒恢复（65,920 帧），在 Mirage `.179` 验收通过（`VERIFIED SLEEP_INJECT`）。 |
 
 ### 未完成 / 待办
-1. 长时熄屏：`longrun/` 已修复 `boot_and_reload` 保活与时间裕量，待重跑关机读回校验；
+1. 长时熄屏：`longrun/` 已扩至 90s 保活并重跑，Boot 2 `/canopus/m.longrun179/` 仍为空（`longrun_done.bin` 缺失），待在 `longrun/src/lib.rs` 增加阶段断点定位 Boot 2 激活后卡点并重测；
 2. AstroBox.app GUI 内 Mirage Connect 真实联调；
 3. AstroBox-NG 持久化合并后实现 `PersistStore`；
 4. `UnverifiedBackend` 路径仍 fail-closed，仅在手表端导出同意开启后才走 `FsBackend`。

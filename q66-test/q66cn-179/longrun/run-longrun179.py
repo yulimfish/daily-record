@@ -112,7 +112,7 @@ def boot_and_reload(abstate, tag):
     run_bridge(port, key, addr, abstate, 'setWatchface={"id":"000000000031"}')
     time.sleep(10)
     start_installer(work / f'{tag}-installer.png')
-    for _ in range(20):
+    for _ in range(30):
         time.sleep(3)
         ctl('tap', device, 106, 30)
     run_bridge(port, key, addr, abstate, 'setWatchface={"id":"000000000032"}')
