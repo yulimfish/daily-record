@@ -1,0 +1,20 @@
+device: daily-cn179-longrun-81bee2c2
+=== BOOT 1 (install/enable/activate) ===
+target=xiaomi-band-11-4.100.179
+result=0
+exec_ok=true
+services test start
+control_open=true
+installed err=0 count=1 scan=00000000 slot0=state:3,class:0,version:1,flags:0
+slot0 id found
+enable result=8
+after-enable err=0 count=1 scan=00000000 slot0=state:5,class:0,version:1,flags:0
+activate result=5
+after-activate err=0 count=1 scan=00000000 slot0=state:9,class:0,version:1,flags:0
+-rw-rw-rw-        176  longrun179.cmi
+-rw-rw-rw-      64748  longrun179.ko
+PASS band 11 179: installer loaded the Supervisor, encrypted CPC2 installed longrun179
+
+=== BOOT 2 READBACK ===
+88 full 256 KiB WAVs (1.wav..88.wav) + tail 89.wav (152,524 B) + 90 DRI2 index records (idx_1.bin..idx_90.bin)
+VERIFIED LONGRUN: 88 full 256 KiB WAVs + tail 89.wav, 11608640 continuous lossless PCM16 frames (0.756 of real-time), elapsed=960007 ms, ticks=17295, screen_off_ticks=16337, screen_on_ticks=958, dropped_bytes=0, buffered_peak=1920 B, low_space=0, sleep_status=0 sleep_probe_err=0, end_reason=NORMAL, SegmentIndex 90 chained DRI2 records, avail=105119744 B, last_tick_persisted=11532400 written=11608000

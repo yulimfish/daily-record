@@ -199,3 +199,22 @@ fn storage_error_mid_segment_still_fails_closed_on_stop() {
     assert_eq!(r.persisted_frames(), 0);
     assert!(r.into_inner().sealed.is_empty());
 }
+
+#[test]
+fn seal_current_segment_allows_resume_into_next_segment() {
+    let sink = MemorySink { available: 100, max_write: 4, ..Default::default() };
+    let mut r = Recorder::new(sink, 4, 2, 8, 2).unwrap();
+    r.accept(0, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(r.written_frames(), 2);
+    r.seal_current_segment().unwrap();
+    assert_eq!(r.persisted_frames(), 2);
+    // Calling seal_current_segment when no frames are buffered is a no-op.
+    r.seal_current_segment().unwrap();
+
+    // Resuming writes opens segment 2 at first_frame = 2 and continues seamlessly.
+    r.accept(2, &[5, 6, 7, 8, 9, 10]).unwrap();
+    assert_eq!(r.written_frames(), 5);
+    r.stop().unwrap();
+    assert_eq!(r.persisted_frames(), 5);
+    assert_eq!(r.into_inner().sealed, vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8, 9, 10]]);
+}

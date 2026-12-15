@@ -115,6 +115,7 @@ def boot_and_reload(abstate, tag):
     for _ in range(30):
         time.sleep(3)
         ctl('tap', device, 106, 30)
+    ctl('screenshot', device, work / f'{tag}-after-reload.png')
     run_bridge(port, key, addr, abstate, 'setWatchface={"id":"000000000032"}')
     time.sleep(5)
 
@@ -152,6 +153,7 @@ try:
         shutil.rmtree(readback_dir)
     readback_dir.mkdir(parents=True)
     ls_out = ctl('fs', 'ls', device, 'nand_data', '/canopus/m.longrun179')
+    print('=== READBACK LS ===\n' + ls_out, flush=True)
     for line in ls_out.splitlines():
         parts = line.split()
         if len(parts) >= 3 and parts[0].startswith('-'):

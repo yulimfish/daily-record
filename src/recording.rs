@@ -143,6 +143,22 @@ impl<S: Sink> Recorder<S> {
         }
         Ok(())
     }
+    /// Seals any buffered frames in the active segment without permanently stopping
+    /// the recorder, allowing subsequent `accept()` calls to open the next segment.
+    pub fn seal_current_segment(&mut self) -> Result<(), Error> {
+        if self.stopped || self.failed {
+            return Err(Error::Closed);
+        }
+        if self.in_segment > 0 {
+            if let Err(error) = self.seal() {
+                self.failed = true;
+                return Err(error);
+            }
+            self.in_segment = 0;
+            self.segment_open = false;
+        }
+        Ok(())
+    }
     pub fn stop(&mut self) -> Result<(), Error> {
         if self.stopped { return Ok(()); }
         if self.failed && !self.sealable_on_stop { return Err(Error::Closed); }

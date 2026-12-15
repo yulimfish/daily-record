@@ -121,6 +121,14 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
     }
 
     pub fn finalize(&mut self, reason: u8) -> Result<(), ()> {
+        if self.fd >= 0 {
+            let fd = core::mem::replace(&mut self.fd, -1);
+            unsafe {
+                let fs = &*self.fs;
+                let _ = (fs.close)(self.ctx, fd);
+                let _ = (fs.remove)(self.ctx, OPEN_TMP.as_ptr().cast());
+            }
+        }
         let cfs = CanopusFs::new(self.ctx, self.fs);
         finalize_session(&cfs, &mut self.cursor, reason).map_err(|_| ())
     }
@@ -265,6 +273,10 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         self.recorder.is_some() && self.mic.is_running()
     }
 
+    pub fn has_active_session(&self) -> bool {
+        self.recorder.is_some()
+    }
+
     pub fn start(&mut self, mut sink: S) -> Result<(), PipelineError> {
         if self.recorder.is_some() || self.mic.is_running() {
             return Err(PipelineError::AlreadyRunning);
@@ -393,6 +405,34 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
             }
         }
         Ok(())
+    }
+
+    /// Pauses mic capture for sleep, draining buffered audio and sealing any active
+    /// non-empty segment without finalizing `SegmentIndex`.
+    pub fn pause_for_sleep(&mut self) -> Result<(), PipelineError> {
+        let Some(_) = self.recorder.as_ref() else {
+            return Err(PipelineError::NotRunning);
+        };
+        if self.mic.is_running() {
+            self.mic.stop().map_err(PipelineError::Mic)?;
+        }
+        let _ = self.drain_into_recorder_no_recurse();
+        self.carry_byte = None;
+        let Some(rec) = self.recorder.as_mut() else {
+            return Err(PipelineError::NotRunning);
+        };
+        rec.seal_current_segment().map_err(|_| PipelineError::SinkIo)
+    }
+
+    /// Resumes mic capture after sleep using the existing `Recorder` and `SegmentIndex`.
+    pub fn resume_from_sleep(&mut self) -> Result<(), PipelineError> {
+        if self.mic.is_running() {
+            return Ok(());
+        }
+        if self.recorder.is_none() {
+            return Err(PipelineError::NotRunning);
+        }
+        self.mic.start().map_err(PipelineError::Mic)
     }
 
     /// Cleanly stops mic capture, drains remaining frames, and seals the final partial segment.
@@ -628,5 +668,46 @@ mod tests {
         assert_eq!(sink.sealed[0].1, 131_050);
         assert!(sink.sealed[1].1 > 0 && sink.sealed[1].1 < 131_050);
         assert_eq!(persisted, sink.sealed[0].1 + sink.sealed[1].1);
+    }
+
+    #[test]
+    fn pause_for_sleep_seals_segment_and_resume_continues_monotonically() {
+        let _g = lock_mic();
+        let mut pipe = CapturePipeline::new(MicCapture::with_ops(FakeMicOps), DEFAULT_RESERVE_BYTES);
+        pipe.start(MemSink::new(Some(DEFAULT_RESERVE_BYTES + 16 * 1024 * 1024))).unwrap();
+
+        let mut raw = [0u8; 640];
+        for i in 0..320 {
+            let s = (i as u16).to_le_bytes();
+            raw[2 * i] = s[0];
+            raw[2 * i + 1] = s[1];
+        }
+        unsafe { af_capture_callback(raw.as_mut_ptr(), 640); }
+        pipe.poll_drain().unwrap();
+
+        pipe.pause_for_sleep().unwrap();
+        assert!(!pipe.is_running());
+        assert!(pipe.has_active_session());
+        assert_eq!(pipe.status().persisted_frames, 320);
+
+        pipe.resume_from_sleep().unwrap();
+        assert!(pipe.is_running());
+
+        for i in 0..320 {
+            let s = ((320 + i) as u16).to_le_bytes();
+            raw[2 * i] = s[0];
+            raw[2 * i + 1] = s[1];
+        }
+        unsafe { af_capture_callback(raw.as_mut_ptr(), 640); }
+        pipe.poll_drain().unwrap();
+
+        let rec = pipe.stop().unwrap().unwrap();
+        assert_eq!(rec.persisted_frames(), 640);
+        let sink = rec.into_inner();
+        assert_eq!(sink.sealed.len(), 2);
+        assert_eq!(sink.sealed[0].0, 1);
+        assert_eq!(sink.sealed[0].1, 320);
+        assert_eq!(sink.sealed[1].0, 2);
+        assert_eq!(sink.sealed[1].1, 320);
     }
 }

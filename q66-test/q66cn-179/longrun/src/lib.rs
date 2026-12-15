@@ -41,11 +41,13 @@ const PROGRESS_FILE: &[u8] = b"longrun_progress.bin\0";
 const PROGRESS_TMP: &[u8] = b"longrun_progress.tmp\0";
 const ERR_FILE: &[u8] = b"longrun_err.bin\0";
 const ERR_TMP: &[u8] = b"longrun_err.tmp\0";
+const STAGE_FILE: &[u8] = b"longrun_stage.bin\0";
+const STAGE_TMP: &[u8] = b"longrun_stage.tmp\0";
 
 const LONGRUN_MS: u32 = 16 * 60 * 1000;
-/// Activation happens while the runner is still installing the second watchface over SPP;
-/// capturing straight away starves the install and drops the link, so wait it out first.
-const WARMUP_MS: u32 = 180 * 1000;
+/// Activation happens while the runner is still finishing the reload watchface switch;
+/// wait 60s so Boot 1 shuts down before capture and Boot 2 returns to idle first.
+const WARMUP_MS: u32 = 60 * 1000;
 const DONE_BYTES: usize = 4 + 4 * 18;
 const PROGRESS_BYTES: usize = 4 + 4 * 7;
 
@@ -79,6 +81,15 @@ static mut WRITTEN: u32 = 0;
 fn put_u32(out: &mut [u8], pos: &mut usize, v: u32) {
     out[*pos..*pos + 4].copy_from_slice(&v.to_le_bytes());
     *pos += 4;
+}
+
+unsafe fn write_stage(ctx: *const ContextV1, stage: u32) {
+    let c = &*ctx.cast::<CanopusContext>();
+    if c.fs.is_null() {
+        return;
+    }
+    let cfs = CanopusFs::new(ctx, c.fs);
+    let _ = write_atomic_replace(&cfs, STAGE_TMP, STAGE_FILE, &stage.to_le_bytes());
 }
 
 unsafe fn write_progress(ctx: *const ContextV1) {
@@ -157,6 +168,7 @@ fn drain_error_code(error: PipelineError) -> u32 {
 
 unsafe fn finish(ctx: *const ContextV1, time: &CanopusTimeObj, id: i32) {
     PHASE = 3;
+    write_stage(ctx, 5);
     write_done(ctx);
     (time.timer_stop)(ctx, id);
 }
@@ -173,10 +185,14 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
     let ctrl = &mut *addr_of_mut!(SLEEP_CTRL);
 
     if PHASE == 1 {
+        if WARMUP_TICKS == 0 {
+            write_stage(ctx, 2);
+        }
         WARMUP_TICKS += 1;
         if (time.monotonic_ms)(ctx).wrapping_sub(WARMUP_START_MS) < WARMUP_MS {
             return;
         }
+        write_stage(ctx, 3);
         match CanopusFsSink::new(ctx, c.fs, Q66cn179SpaceQuery::new(), SESSION_ID) {
             Ok(sink) => {
                 if let Err(error) = pipe.start(sink) {
@@ -194,6 +210,8 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
         PHASE = 2;
         START_MS = (time.monotonic_ms)(ctx);
         TICKS = 0;
+        write_stage(ctx, 4);
+        write_progress(ctx);
         return;
     }
 
@@ -283,6 +301,13 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             let _ = cfs.close(fd);
             let _ = cfs.remove(b".init\0");
         }
+        let _ = storage::recover_pending_session(&cfs);
+        if cfs.exists(b"open.tmp\0") {
+            let _ = cfs.remove(b"open.tmp\0");
+        }
+        if cfs.exists(b"session.bin\0") {
+            let _ = cfs.remove(b"session.bin\0");
+        }
 
         PHASE = 1;
         WARMUP_START_MS = (time.monotonic_ms)(ctx);
@@ -297,6 +322,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             return -8;
         }
         TIMER_ID = tid;
+        write_stage(ctx, 1);
         0
     }
 }

@@ -158,7 +158,7 @@ pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
         (*core::ptr::addr_of_mut!(SLEEP_CTRL)).reset();
         *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = None;
         let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
-        if pipe.is_running() {
+        if pipe.has_active_session() {
             let _ = pipe.stop_and_finalize(REASON_NORMAL);
         }
     }
@@ -188,29 +188,39 @@ unsafe fn handle_sleep_tick(ctx: *const ContextV1) {
     match ctrl.poll() {
         Ok(sleep::SleepTransition::EnteredSleep(_)) => {
             if pipe.is_running() {
-                let _ = pipe.stop_and_finalize(REASON_NORMAL);
-                PAUSED_FOR_SLEEP.store(true, Ordering::Release);
-                if let Some(c) = context(ctx) {
-                    if services_has(ctx, SVC_LOG, 1) && !c.log.is_null() {
-                        ((*c.log).info)(
-                            ctx,
-                            b"daily_record: paused capture (sleep detected)\0".as_ptr().cast(),
-                        );
+                if pipe.pause_for_sleep().is_ok() {
+                    PAUSED_FOR_SLEEP.store(true, Ordering::Release);
+                    if let Some(c) = context(ctx) {
+                        if services_has(ctx, SVC_LOG, 1) && !c.log.is_null() {
+                            ((*c.log).info)(
+                                ctx,
+                                b"daily_record: paused capture (sleep detected)\0".as_ptr().cast(),
+                            );
+                        }
                     }
+                } else {
+                    let _ = pipe.stop_and_finalize(daily_record_core::segment_index::REASON_WRITE_ERROR);
+                    PAUSED_FOR_SLEEP.store(false, Ordering::Release);
+                    *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = None;
                 }
             }
         }
         Ok(sleep::SleepTransition::WokeUp(_)) => {
-            if PAUSED_FOR_SLEEP.swap(false, Ordering::AcqRel) && !pipe.is_running() {
-                if let Some(sid) = *core::ptr::addr_of!(ACTIVE_SESSION_ID) {
-                    if start_recording(ctx, sid).is_ok() {
-                        if let Some(c) = context(ctx) {
-                            if services_has(ctx, SVC_LOG, 1) && !c.log.is_null() {
-                                ((*c.log).info)(
-                                    ctx,
-                                    b"daily_record: resumed capture (awake)\0".as_ptr().cast(),
-                                );
-                            }
+            if PAUSED_FOR_SLEEP.swap(false, Ordering::AcqRel) {
+                let resumed = if pipe.has_active_session() {
+                    pipe.resume_from_sleep()
+                } else if let Some(sid) = *core::ptr::addr_of!(ACTIVE_SESSION_ID) {
+                    start_recording(ctx, sid)
+                } else {
+                    Ok(())
+                };
+                if resumed.is_ok() {
+                    if let Some(c) = context(ctx) {
+                        if services_has(ctx, SVC_LOG, 1) && !c.log.is_null() {
+                            ((*c.log).info)(
+                                ctx,
+                                b"daily_record: resumed capture (awake)\0".as_ptr().cast(),
+                            );
                         }
                     }
                 }
@@ -291,7 +301,7 @@ pub fn stop_recording() -> Result<(), capture_pipeline::PipelineError> {
     unsafe {
         *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = None;
         let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
-        if pipe.is_running() {
+        if pipe.has_active_session() {
             pipe.stop_and_finalize(REASON_NORMAL)
         } else {
             Ok(())
