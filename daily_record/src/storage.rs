@@ -556,8 +556,10 @@ impl<'a, F: FsOps> IndexIo for FsIndexIo<'a, F> {
             return Err(());
         };
         if sz > 512 {
-            let _ = self.fs.close(fd);
-            return Err(());
+            self.fs.close(fd)?;
+            // An impossible record length is structural corruption. Let the
+            // decoder reject it without allocating a buffer of untrusted size.
+            return Ok(Some(Vec::new()));
         }
         let len = sz as usize;
         let mut out = alloc::vec![0u8; len];
@@ -848,19 +850,29 @@ impl<'a, F: FsOps> IndexIo for ReclaimedAwareIndexIo<'a, F> {
 }
 
 // Keep unidentifiable audio out of the active namespace without destroying it.
-fn quarantine_tail<F: FsOps>(fs: &F) -> Result<(), StorageError> {
-    if fs.exists(OPEN_TMP) {
-        let mut dest = [0u8; 24];
-        for slot in 1..=64 {
-            let pos = push_u64_digits(slot, &mut dest, 0);
-            let n = push_bytes(b".pcm\0", &mut dest, pos);
-            if !fs.exists(&dest[..n]) {
-                fs.rename(OPEN_TMP, &dest[..n]).map_err(|_| StorageError::Io)?;
-                break;
-            }
+fn quarantine_file<F: FsOps>(fs: &F, path: &[u8], suffix: &[u8]) -> Result<(), StorageError> {
+    if !fs.exists(path) { return Ok(()); }
+    let mut dest = [0u8; 24];
+    for slot in 1..=64 {
+        let pos = push_u64_digits(slot, &mut dest, 0);
+        let n = push_bytes(suffix, &mut dest, pos);
+        if !fs.exists(&dest[..n]) {
+            return fs.rename(path, &dest[..n]).map_err(|_| StorageError::Io);
         }
-        if fs.exists(OPEN_TMP) { return Err(StorageError::Io); }
     }
+    Err(StorageError::Io)
+}
+
+fn quarantine_corrupt_session<F: FsOps>(fs: &F, audio: &[u8]) -> Result<(), StorageError> {
+    // Move the checkpoint last. A stale session.tmp must not become active
+    // after the next boot and reintroduce the same failed recovery.
+    quarantine_file(fs, SESSION_TMP, b".bad\0")?;
+    quarantine_file(fs, audio, b".pcm\0")?;
+    quarantine_file(fs, SESSION_FILE, b".bad\0")
+}
+
+fn quarantine_tail<F: FsOps>(fs: &F) -> Result<(), StorageError> {
+    quarantine_file(fs, OPEN_TMP, b".pcm\0")?;
     if fs.exists(SESSION_FILE) { fs.remove(SESSION_FILE).map_err(|_| StorageError::Io)?; }
     Ok(())
 }
@@ -876,6 +888,7 @@ fn recover_renamed_wav<F: FsOps>(fs: &F, meta: &SessionMeta, cursor: &mut Cursor
     let mut header = [0; 44];
     let read = (|| {
         let size = fs.size(fd)?;
+        if size < header.len() as u64 { return Ok(size); }
         let mut offset = 0;
         while offset < header.len() {
             let got = fs.read(fd, &mut header[offset..])?;
@@ -889,10 +902,11 @@ fn recover_renamed_wav<F: FsOps>(fs: &F, meta: &SessionMeta, cursor: &mut Cursor
     let frame_bytes = 2 * u64::from(meta.channels);
     let pcm = size.saturating_sub(44);
     let frames = pcm / frame_bytes;
-    if pcm % frame_bytes != 0 || pcm < meta.verified_pcm_len
+    if frames == 0 || pcm % frame_bytes != 0 || pcm < meta.verified_pcm_len
         || size > daily_record_core::recording::DEFAULT_SEGMENT_BUDGET_BYTES
         || daily_record_core::recovery::pcm16_header(meta.sample_rate, meta.channels, frames) != Ok(header)
     {
+        quarantine_corrupt_session(fs, path)?;
         return Err(StorageError::Recovery(RecoveryError::Verification));
     }
     record_sealed_segment(fs, cursor, meta.active_segment, meta.first_frame, frames, meta.sample_rate, meta.channels, REASON_INTERRUPTED)?;
@@ -932,7 +946,7 @@ pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, Stor
     let mut cursor = match segment_index::scan(&mut scan_io, meta.session_id, |_, _| {}) {
         Ok(c) => c,
         Err(err) => {
-            if err != IndexError::Storage { quarantine_tail(fs)?; }
+            if err != IndexError::Storage { quarantine_corrupt_session(fs, OPEN_TMP)?; }
             return Err(StorageError::Index(err));
         }
     };
@@ -2206,6 +2220,56 @@ mod tests {
             assert_eq!(recover_pending_session(&fs).unwrap(), StartupRecovery::Clean);
             assert!(!fs.exists(b"2.pcm\0"));
         }
+    }
+
+    #[test]
+    fn recovery_quarantines_invalid_renamed_wav_and_allows_a_new_session() {
+        for len in [17, 44, 48] {
+            let fs = MemFs::new();
+            let meta = SessionMeta {
+                session_id: [8; 16], active_segment: 1, first_frame: 0,
+                verified_pcm_len: 0, sample_rate: 16_000, channels: 1,
+            };
+            checkpoint_session(&fs, &meta).unwrap();
+            let bad = alloc::vec![7; len];
+            fs.files.borrow_mut().insert("1.wav".into(), bad.clone());
+            fs.files.borrow_mut().insert("1.pcm".into(), alloc::vec![2]);
+            fs.fail_open.set(Some(b"1.wav\0"));
+            assert_eq!(recover_pending_session(&fs), Err(StorageError::Io));
+            assert!(fs.exists(SESSION_FILE));
+            fs.fail_open.set(None);
+            assert_eq!(recover_pending_session(&fs), Err(StorageError::Recovery(RecoveryError::Verification)));
+            assert_eq!(recover_pending_session(&fs), Ok(StartupRecovery::Clean));
+            rotate_previous_session(&fs).unwrap();
+            assert_eq!(fs.files.borrow()["1.pcm"], [2]);
+            assert_eq!(fs.files.borrow()["2.pcm"], bad);
+            assert_eq!(fs.files.borrow()["1.bad"], meta.encode());
+            assert!(!fs.exists(b"1.wav\0") && fs.fds.borrow().is_empty());
+            checkpoint_session(&fs, &SessionMeta { session_id: [9; 16], ..meta }).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_distinguishes_oversized_index_from_retryable_io() {
+        let fs = MemFs::new();
+        let meta = SessionMeta {
+            session_id: [8; 16], active_segment: 1, first_frame: 0,
+            verified_pcm_len: 4, sample_rate: 16_000, channels: 1,
+        };
+        checkpoint_session(&fs, &meta).unwrap();
+        fs.files.borrow_mut().insert("idx_1.bin".into(), alloc::vec![5; 513]);
+        fs.files.borrow_mut().insert("open.tmp".into(), alloc::vec![6; 48]);
+        fs.fail_open.set(Some(b"idx_1.bin\0"));
+        assert_eq!(recover_pending_session(&fs), Err(StorageError::Index(IndexError::Storage)));
+        assert!(fs.exists(SESSION_FILE) && fs.exists(OPEN_TMP));
+        fs.fail_open.set(None);
+        assert_eq!(recover_pending_session(&fs), Err(StorageError::Index(IndexError::Corrupt)));
+        assert_eq!(recover_pending_session(&fs), Ok(StartupRecovery::Clean));
+        rotate_previous_session(&fs).unwrap();
+        assert_eq!(fs.files.borrow()["1.pcm"], [6; 48]);
+        assert_eq!(fs.files.borrow()["1.bad"], meta.encode());
+        assert!(!fs.exists(b"idx_1.bin\0") && fs.fds.borrow().is_empty());
+        checkpoint_session(&fs, &SessionMeta { session_id: [9; 16], ..meta }).unwrap();
     }
 
     #[test]

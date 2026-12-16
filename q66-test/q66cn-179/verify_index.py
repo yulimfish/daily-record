@@ -3,13 +3,19 @@ import hashlib
 from pathlib import Path
 import struct
 
+# Matches daily_record_core::segment_index, NORMAL through WRITE_ERROR.
+VALID_REASONS = range(5)
+
 
 def verify_index(directory: Path, segments: int, end_reason: int) -> None:
     prior = bytes(32)
     session = None
     first_frame = 0
-    if (directory / f"idx_{segments + 2}.bin").exists():
-        raise ValueError("unexpected record after End")
+    if end_reason not in VALID_REASONS or segments < 0:
+        raise ValueError("invalid expected session bounds")
+    records = {path.name for path in directory.glob('idx_*.bin')}
+    if len(records) != segments + 1 or any(f'idx_{i}.bin' not in records for i in range(1, segments + 2)):
+        raise ValueError("missing or unexpected index record")
     for seq in range(1, segments + 2):
         path = directory / f"idx_{seq}.bin"
         raw = path.read_bytes()
@@ -29,7 +35,7 @@ def verify_index(directory: Path, segments: int, end_reason: int) -> None:
             continue
         wav = (directory / f"{seq}.wav").read_bytes()
         frames = (len(wav) - 44) // 2
-        if (frames <= 0 or len(wav) != 44 + frames * 2
+        if (raw[91] not in VALID_REASONS or frames <= 0 or len(wav) != 44 + frames * 2
                 or struct.unpack_from('<BQQIHQ', raw, 28) != (1, first_frame, frames, 16000, 1, len(wav))
                 or raw[59:91] != hashlib.sha256(wav).digest()):
             raise ValueError(f"{path.name}: segment does not match WAV")
