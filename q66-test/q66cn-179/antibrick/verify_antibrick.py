@@ -400,10 +400,11 @@ def validate_config_bin(raw: bytes, expected_sleep: bool, expected_autofree: boo
     calc_crc = zlib.crc32(raw[0:12]) & 0xFFFFFFFF
     assert stored_crc == calc_crc, f"{label}: CRC mismatch ({stored_crc:#x} vs {calc_crc:#x})"
     flags = raw[5]
+    # Newly written settings must match the entire byte, including opt-in.
+    expected_flags = int(expected_sleep) | (0x06 if expected_autofree else 0)
+    assert flags == expected_flags, f"{label}: flags={flags:#04x}, expected {expected_flags:#04x}"
     sleep_on = bool(flags & 1)
-    autofree_on = bool(flags & 2)
-    assert sleep_on == expected_sleep, f"{label}: sleep_on={sleep_on}, expected {expected_sleep}"
-    assert autofree_on == expected_autofree, f"{label}: autofree_on={autofree_on}, expected {expected_autofree}"
+    autofree_on = (flags & 0x06) == 0x06
     return {"magic": "DRC1", "version": raw[4], "flags": flags, "sleep": sleep_on, "autofree": autofree_on}
 
 

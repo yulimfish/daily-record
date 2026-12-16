@@ -115,6 +115,8 @@ def validate_autofree_config(raw: bytes) -> None:
     flags = raw[5]
     if flags != 0x06:
         raise RuntimeError(f"Expected AutoFree ON + explicit opt-in DRC1 flags 0x06, got {flags:#04x}")
+    if raw[6:12] != bytes(6):
+        raise RuntimeError("AutoFree config has nonzero reserved bytes")
     stored_crc = int.from_bytes(raw[12:16], "little")
     if zlib.crc32(raw[:12]) & 0xFFFFFFFF != stored_crc:
         raise RuntimeError("AutoFree config CRC mismatch")
@@ -305,8 +307,8 @@ def parse_fs_ls(ls_output: str) -> list[str]:
         toks = line.split()
         if not toks:
             continue
-        # Find token that looks like a file name (or last token if permissions/size columns)
-        candidate = toks[-1]
+        sized = re.fullmatch(r"(.+) \(\d+ B\)", line)
+        candidate = sized[1] if sized else toks[-1]
         if candidate in (".", ".."):
             continue
         names.append(candidate)
