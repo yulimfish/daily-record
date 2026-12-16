@@ -248,6 +248,8 @@ pub const DEFAULT_PERSIST_ROOT: &str = "/data/persist";
 pub struct FsPersistStore {
     root: PathBuf,
     cache: Mutex<Option<Index>>,
+    #[cfg(test)]
+    fail_next_sync: std::sync::atomic::AtomicBool,
 }
 
 impl FsPersistStore {
@@ -255,6 +257,8 @@ impl FsPersistStore {
         Self {
             root: root.into(),
             cache: Mutex::new(None),
+            #[cfg(test)]
+            fail_next_sync: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -352,6 +356,10 @@ impl FsPersistStore {
     }
 
     fn sync_directory(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if self.fail_next_sync.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Err("injected directory sync failure".into());
+        }
         fs::File::open(&self.root).and_then(|dir| dir.sync_all())
             .map_err(|e| format!("sync persist dir: {e}"))
     }
@@ -418,7 +426,14 @@ impl PersistStore for FsPersistStore {
         if self.read_meta(id)?.manifest_digest.is_some_and(|saved| saved != *digest) {
             return Err("saved manifest changed".into());
         }
-        self.sync_directory()
+        self.sync_directory()?;
+        // A failed directory sync leaves both files visible but absent from the
+        // in-memory inventory. Publish the recovered row only after retry succeeds.
+        if !self.has_segment(id) {
+            let (row, _) = self.read_segment(id)?;
+            self.with_cache(|map| { map.insert(*id, row); })?;
+        }
+        Ok(())
     }
 
     fn count(&self) -> usize { self.with_cache(|map| map.len()).unwrap_or_default() }
@@ -566,6 +581,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn directory_sync_retry_restores_inventory_without_reload() {
+        let dir = TempDir::new("sync-retry");
+        let store = FsPersistStore::new(&dir.0);
+        let seg = StoredSegment {
+            id: [1; 16], session: [9; 16], seq: 1, start_ms: 0,
+            duration_ms: 1, wav_bytes: fake_wav(&[1; 32]),
+        };
+        let digest = [7; 32];
+        store.fail_next_sync.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(store.put_verified(seg.clone(), digest).is_err());
+        assert_eq!(store.get_segment(&seg.id), Some(seg.clone()));
+        assert!(store.verify_existing(&seg.id, &[8; 32]).is_err());
+        store.fail_next_sync.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(store.verify_existing(&seg.id, &digest).is_err());
+        assert_eq!(store.count(), 0);
+        store.verify_existing(&seg.id, &digest).unwrap();
+        assert_eq!(store.count(), 1);
+        let rows = store.export_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(store.export_wav(&rows[0]).unwrap(), seg.wav_bytes);
     }
 
     #[test]
