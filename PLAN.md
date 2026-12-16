@@ -1,6 +1,16 @@
 # Daily record Implementation Plan
 
-## Current status — 2026-12-12
+## Current status — 2026-12-17
+
+Use only Q66CN 4.100.179, isolated Mirage storage and synthetic audio. See [current evidence](q66-test/q66cn-179/RESULT.md) and [handoff](HANDOFF.md). Older sections record earlier milestones.
+
+- [x] Review the core, watch and AstroBox code and test the recording, recovery and transfer fixes. Host tests passed for core (52), watch (104) and plugin (75).
+- [x] Exercise manual recording, archive rotation, preferences, corrupt startup files and denial of export in the production module on Mirage. Test low space and injected sleep/wake separately with probes.
+- [x] Verify a synthetic test peer with the real AstroBox-NG plugin host, including persisted WAV digests, reload and explicit reclamation. Keep production export denied while the peer identity cannot be verified.
+- [ ] Verify authenticated production transfer and the native save dialog once their prerequisites are available.
+- [ ] Establish hardware evidence for microphone release, thermal behavior, power use, interrupted writes and wireless reliability before recommending deployment.
+
+## Historical status — 2026-12-12
 
 Use Q66CN 4.100.179 exclusively for further testing. The original plan below is historical. Use an isolated Mirage library and synthetic data. Keep production capture and sensitive transfer disabled until the platform requirements in DESIGN.md are met.
 
