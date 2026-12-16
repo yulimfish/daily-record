@@ -104,7 +104,7 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
         session_id: [u8; 16],
         start_epoch_ms: u64,
     ) -> Result<Self, ()> {
-        if ctx.is_null() || fs.is_null() { return Err(()); }
+        if ctx.is_null() || fs.is_null() || crate::mic::release_unconfirmed() { return Err(()); }
         // A failed save must be recovered before rotation can touch its files.
         for path in [OPEN_TMP, SESSION_FILE] {
             if unsafe { ((*fs).exists)(ctx, path.as_ptr().cast()) } != 0 { return Err(()); }
@@ -409,6 +409,7 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         if self.recorder.is_some() || self.mic.is_running() {
             return Err(PipelineError::AlreadyRunning);
         }
+        if crate::mic::release_unconfirmed() { return Err(PipelineError::Mic(MicError::ReleaseUnconfirmed)); }
         let avail = sink
             .available()
             .map_err(|_| PipelineError::SinkIo)?
@@ -626,6 +627,7 @@ impl<Q: SpaceQuery, O: FirmwareMicOps> CapturePipeline<CanopusFsSink<Q>, O> {
         // Refusing a start must not rotate the last session or invalidate an
         // active transfer. The recorder checks capacity again after rotation.
         if self.has_active_session() { return Err(PipelineError::AlreadyRunning); }
+        if crate::mic::release_unconfirmed() { return Err(PipelineError::Mic(MicError::ReleaseUnconfirmed)); }
         let report = space.query_data_space().ok_or(PipelineError::SpaceUnavailable)?;
         if !report.can_accept_segment(self.reserve_bytes, 0) {
             return Err(PipelineError::OutOfSpace);
@@ -1076,19 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn close_error_still_seals_pending_pcm_as_interrupted() {
-        // A failed close latches the process-wide microphone reservation until restart.
-        // Isolate this failure so other tests can keep using the simulated device.
-        const CHILD: &str = "DAILY_RECORD_CLOSE_FAILURE_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .arg("--exact")
-                .arg(std::thread::current().name().unwrap())
-                .env(CHILD, "1")
-                .status().unwrap();
-            assert!(child.success());
-            return;
-        }
+    fn close_error_seals_pending_pcm_and_blocks_rotation_on_retry() {
         struct BadClose;
         impl FirmwareMicOps for BadClose {
             fn verify_firmware(&self) -> Result<(), MicError> { Ok(()) }
@@ -1097,13 +1087,14 @@ mod tests {
             unsafe fn stop(&self, _: *mut c_void) -> u32 { 0 }
             unsafe fn close(&self, _: *mut c_void) -> u32 { 7 }
         }
-        let _g = lock_mic();
+        let _g = crate::mic::isolate_release_failure();
         let host_fs = HostCanopusFs::new();
         let vtable = HostCanopusFs::vtable();
         let ctx = (&host_fs as *const HostCanopusFs).cast::<ContextV1>();
         let mut pipe = CapturePipeline::new(MicCapture::with_ops(BadClose), DEFAULT_RESERVE_BYTES);
         let id = [6; 16];
-        pipe.start(CanopusFsSink::new(ctx, &vtable, FixedSpace(32 * 1024 * 1024), id).unwrap()).unwrap();
+        let space = || FixedSpace(32 * 1024 * 1024);
+        pipe.start_session(ctx, &vtable, space(), id, 1_700_000_000_000).unwrap();
         let mut pcm = [1, 2, 3, 4];
         unsafe { af_capture_callback(pcm.as_mut_ptr(), 4); }
         assert_eq!(pipe.stop_and_finalize(REASON_NORMAL), Err(PipelineError::Mic(MicError::CloseFailed(7))));
@@ -1111,6 +1102,18 @@ mod tests {
         let cfs = CanopusFs::new(ctx, &vtable);
         let cursor = segment_index::scan(&mut FsIndexIo::new(&cfs), id, |_, _| {}).unwrap();
         assert_eq!(cursor.end_reason(), Some(segment_index::REASON_CAPTURE_ERROR));
+
+        let saved = host_fs.files.borrow().clone();
+        let retry = pipe.start_session(ctx, &vtable, space(), [7; 16], 0);
+        assert_eq!(*host_fs.files.borrow(), saved);
+        assert_eq!(retry, Err(PipelineError::Mic(MicError::ReleaseUnconfirmed)));
+        assert!(CanopusFsSink::new(ctx, &vtable, space(), [8; 16]).is_err());
+        assert_eq!(*host_fs.files.borrow(), saved);
+        assert_eq!(crate::start_recording(core::ptr::null(), [9; 16]), retry);
+        let snap = crate::ui::snapshot();
+        assert_eq!(snap.recording, crate::ui::RecordingUiState::RestartRequired);
+        assert_eq!(crate::ui::primary_button_label(snap.recording), "Restart needed");
+        assert_eq!(crate::ui::format_state_line(&snap, &mut [0; 48]), "State: Mic error");
     }
 
     #[test]

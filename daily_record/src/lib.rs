@@ -559,6 +559,9 @@ fn start_drain_timer(ctx: *const ContextV1, c: &CanopusContext) -> bool {
 
 /// Starts a recording session on the owner task (ready for UI/control entrypoint).
 pub fn start_recording(ctx: *const ContextV1, session_id: [u8; 16]) -> Result<(), capture_pipeline::PipelineError> {
+    if mic::release_unconfirmed() {
+        return Err(capture_pipeline::PipelineError::Mic(mic::MicError::ReleaseUnconfirmed));
+    }
     if has_active_recording() {
         return Err(capture_pipeline::PipelineError::AlreadyRunning);
     }

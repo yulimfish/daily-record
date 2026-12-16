@@ -17,6 +17,7 @@ pub enum RecordingUiState {
     Saving = 3,
     Error = 4,
     InterruptedRecovery = 5,
+    RestartRequired = 6,
 }
 
 impl RecordingUiState {
@@ -28,6 +29,7 @@ impl RecordingUiState {
             Self::Saving => "Saving",
             Self::Error => "Error",
             Self::InterruptedRecovery => "Recovered",
+            Self::RestartRequired => "Mic error",
         }
     }
 }
@@ -152,7 +154,11 @@ pub fn snapshot() -> UiSnapshot {
     let active = crate::has_active_recording();
     let rec_code = crate::startup_recovery_code();
     let phase = UI_PHASE.load(Ordering::Acquire);
-    let recording = derive_recording_state(active, rec_code, phase);
+    let recording = if crate::mic::release_unconfirmed() {
+        RecordingUiState::RestartRequired
+    } else {
+        derive_recording_state(active, rec_code, phase)
+    };
 
     let frames = st.written_frames;
     let duration_secs = (frames / u64::from(crate::mic::SAMPLE_RATE_HZ)) as u32;
@@ -284,6 +290,7 @@ pub const fn primary_button_label(recording: RecordingUiState) -> &'static str {
     match recording {
         RecordingUiState::Recording | RecordingUiState::Starting => "Stop",
         RecordingUiState::Saving => "Saving...",
+        RecordingUiState::RestartRequired => "Restart needed",
         _ => "Record",
     }
 }
@@ -465,7 +472,7 @@ mod device_ui {
 
     fn banner_dot_color(snap: &UiSnapshot) -> u32 {
         match snap.recording {
-            RecordingUiState::Error => Color::Error.resolve(),
+            RecordingUiState::Error | RecordingUiState::RestartRequired => Color::Error.resolve(),
             RecordingUiState::InterruptedRecovery => Color::Warning.resolve(),
             RecordingUiState::Recording if snap.sleep_pause == SleepPauseState::PausedForSleep => {
                 Color::Warning.resolve()
@@ -476,7 +483,9 @@ mod device_ui {
     }
 
     fn primary_btn_color(recording: RecordingUiState) -> u32 {
-        if is_primary_button_active(recording) {
+        if recording == RecordingUiState::RestartRequired {
+            TOGGLE_OFF_COLOR
+        } else if is_primary_button_active(recording) {
             Color::Error.resolve()
         } else {
             Color::Accent.resolve()
@@ -568,6 +577,10 @@ mod device_ui {
     }
 
     extern "C" fn on_toggle_click(_event: *mut c_void) {
+        if crate::mic::release_unconfirmed() {
+            refresh_ui_inner(false);
+            return;
+        }
         let ctx = CONTEXT.load(Ordering::Acquire);
         if crate::has_active_recording() {
             set_ui_phase(3);

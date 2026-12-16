@@ -18,7 +18,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 /// Default capture format matching `DESIGN.md` (16 kHz mono PCM16, 20 ms DMA half-buffer = 640 B).
 pub const SAMPLE_RATE_HZ: u16 = 16_000;
@@ -58,6 +58,7 @@ pub enum MicError {
     AudioFlingerNotReady,
     FirmwareMismatch,
     AlreadyRunning,
+    ReleaseUnconfirmed,
     NotRunning,
     OpenFailed,
     StartFailed(u32),
@@ -171,9 +172,10 @@ impl<const N: usize> SpscRing<N> {
 }
 
 static RING: SpscRing<RING_CAPACITY> = SpscRing::new();
-// A failed firmware close leaves ownership uncertain until reboot. Keep the slot
-// reserved in that case, even if a different controller tries to open it.
 static RESERVED: AtomicBool = AtomicBool::new(false);
+// Keep the slot reserved after a failed stop or close. Firmware may have
+// consumed the handle even on error. Never dereference or close it again.
+static UNCONFIRMED_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 static READING: AtomicBool = AtomicBool::new(false);
 static WRITING: AtomicBool = AtomicBool::new(false);
@@ -181,6 +183,10 @@ static CAPTURING: AtomicBool = AtomicBool::new(false);
 static CB_COUNT: AtomicU32 = AtomicU32::new(0);
 static CB_RECEIVED: AtomicU32 = AtomicU32::new(0);
 static CB_DROPPED: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn release_unconfirmed() -> bool {
+    !UNCONFIRMED_HANDLE.load(Ordering::Acquire).is_null()
+}
 
 /// DMA half-buffer callback executed on BES `af_thread`.
 pub unsafe extern "C" fn af_capture_callback(buf: *mut u8, len: u32) -> u32 {
@@ -328,6 +334,7 @@ impl<O: FirmwareMicOps> MicCapture<O> {
     }
 
     pub fn start(&mut self) -> Result<(), MicError> {
+        if release_unconfirmed() { return Err(MicError::ReleaseUnconfirmed); }
         if !self.handle.is_null() || CAPTURING.load(Ordering::Acquire) {
             return Err(MicError::AlreadyRunning);
         }
@@ -369,11 +376,7 @@ impl<O: FirmwareMicOps> MicCapture<O> {
         let ret = unsafe { self.ops.start(handle) };
         if ret != 0 {
             CAPTURING.store(false, Ordering::Release);
-            let close_ret = unsafe { self.ops.close(handle) };
-            if close_ret != 0 {
-                return Err(MicError::CloseFailed(close_ret));
-            }
-            RESERVED.store(false, Ordering::Release);
+            self.close_stream(handle, 0)?;
             return Err(MicError::StartFailed(ret));
         }
         self.generation = Some(generation);
@@ -399,17 +402,21 @@ impl<O: FirmwareMicOps> MicCapture<O> {
         CAPTURING.store(false, Ordering::Release);
         let handle = core::mem::replace(&mut self.handle, null_mut());
         let stop_ret = unsafe { self.ops.stop(handle) };
+        self.close_stream(handle, stop_ret)
+    }
+
+    fn close_stream(&self, handle: *mut c_void, stop_ret: u32) -> Result<(), MicError> {
         let close_ret = unsafe { self.ops.close(handle) };
         if stop_ret == 0 && close_ret == 0 {
             RESERVED.store(false, Ordering::Release);
+            return Ok(());
         }
+        UNCONFIRMED_HANDLE.store(handle, Ordering::Release);
         if stop_ret != 0 {
-            return Err(MicError::StopFailed(stop_ret));
+            Err(MicError::StopFailed(stop_ret))
+        } else {
+            Err(MicError::CloseFailed(close_ret))
         }
-        if close_ret != 0 {
-            return Err(MicError::CloseFailed(close_ret));
-        }
-        Ok(())
     }
 
     pub fn stats(&self) -> MicStats {
@@ -432,6 +439,26 @@ impl<O: FirmwareMicOps> Drop for MicCapture<O> {
 
 #[cfg(test)]
 pub(crate) static MIC_GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn isolate_release_failure() -> impl Drop {
+    // Both UI snapshots and capture tests observe the simulated device. Reset
+    // before unlocking either, including when an assertion unwinds the test.
+    struct Guard {
+        _global: std::sync::MutexGuard<'static, ()>,
+        _mic: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            UNCONFIRMED_HANDLE.store(null_mut(), Ordering::Release);
+            RESERVED.store(false, Ordering::Release);
+        }
+    }
+    Guard {
+        _global: crate::GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+        _mic: MIC_GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -606,17 +633,37 @@ mod tests {
 
     #[test]
     fn close_failure_prevents_reopening_an_uncertain_stream() {
-        let _g = lock_mic();
+        let _g = isolate_release_failure();
         let mut ops = MockOps::ok();
         ops.close_ret = 7;
         let mut mic = MicCapture::with_ops(ops);
         mic.start().unwrap();
         assert_eq!(mic.stop(), Err(MicError::CloseFailed(7)));
-        let restart = mic.start();
-        // Reset the fake firmware between tests, equivalent to a cold boot.
-        RESERVED.store(false, Ordering::Release);
-        assert!(restart.is_err());
+        assert_eq!(mic.start(), Err(MicError::ReleaseUnconfirmed));
+        assert_eq!(mic.stop(), Err(MicError::NotRunning));
+        assert_eq!(mic.ops.closed.load(Ordering::Relaxed), 1);
         assert_eq!(mic.ops.opened.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn failed_start_cleanup_blocks_a_fresh_controller() {
+        let _g = isolate_release_failure();
+        let mut ops = MockOps::ok();
+        ops.start_ret = 1;
+        ops.close_ret = 7;
+        assert_eq!(MicCapture::with_ops(ops).start(), Err(MicError::CloseFailed(7)));
+        assert_eq!(MicCapture::with_ops(MockOps::ok()).start(), Err(MicError::ReleaseUnconfirmed));
+    }
+
+    #[test]
+    fn failed_stop_keeps_the_reservation_even_if_close_succeeds() {
+        let _g = isolate_release_failure();
+        let mut ops = MockOps::ok();
+        ops.stop_ret = 2;
+        let mut mic = MicCapture::with_ops(ops);
+        mic.start().unwrap();
+        assert_eq!(mic.stop(), Err(MicError::StopFailed(2)));
+        assert_eq!(mic.start(), Err(MicError::ReleaseUnconfirmed));
     }
 
     #[test]
