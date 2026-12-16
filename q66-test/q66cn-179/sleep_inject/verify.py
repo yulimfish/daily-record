@@ -41,7 +41,7 @@ def verify(directory: Path) -> None:
     raw = (directory / "sleepinj_done.bin").read_bytes()
     if len(raw) != DONE_BYTES:
         raise ValueError(f"sleepinj_done.bin unexpected len {len(raw)}")
-    if raw[:4] != b"SIJ1":
+    if raw[:4] != b"SIJ2":
         raise ValueError(f"bad sleepinj_done.bin magic {raw[:4]!r}")
 
     (
@@ -58,7 +58,7 @@ def verify(directory: Path) -> None:
         paused_ticks,
         s1_segs,
         s1_frames,
-        s1_end_reason,
+        end_reason,
         s2_frames,
         drain_err,
         last_sleep_status,
@@ -81,12 +81,10 @@ def verify(directory: Path) -> None:
         )
     if paused_ticks < 70:
         raise ValueError(f"expected >= 70 paused ticks while sleeping, got {paused_ticks}")
-    if s1_segs < 1 or s1_frames == 0 or s1_end_reason != 0:
-        raise ValueError(
-            f"Session 1 invalid: segs={s1_segs}, frames={s1_frames}, end_reason={s1_end_reason}"
-        )
-    if s2_frames == 0:
-        raise ValueError("Session 2 did not capture frames after WokeUp")
+    if s1_segs < 1 or not s1_frames or not s2_frames or end_reason != 0:
+        raise ValueError("Missing pre-sleep or post-wake audio, or abnormal End")
+    if any((directory / name).exists() for name in ('session.bin', 'open.tmp', 'sleepinj_err.bin')):
+        raise ValueError("Unfinished capture or probe error")
 
     total_frames = 0
     for seg in range(1, s1_segs + 1):
@@ -98,7 +96,18 @@ def verify(directory: Path) -> None:
     if total_frames != s1_frames:
         raise ValueError(f"total_frames {total_frames} != s1_frames {s1_frames}")
 
-    verify_index(directory, s1_segs, s1_end_reason)
+    # The Mirage codec resets its counter each time capture restarts.
+    resumed = 0
+    seg = s1_segs
+    while resumed < s2_frames:
+        seg += 1
+        frames = check_wav(directory / f"{seg}.wav", resumed)
+        if not frames or frames > SEG_FULL_FRAMES:
+            raise ValueError("Invalid post-wake segment length")
+        resumed += frames
+    if resumed != s2_frames:
+        raise ValueError("Post-wake WAV length disagrees with the recorder")
+    verify_index(directory, seg, end_reason)
 
     print(
         f"VERIFIED SLEEP_INJECT: uORB algo_sleep injected (adv={orb_adv_ok}, pub_sleep={orb_pub_sleep_ok}, "

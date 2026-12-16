@@ -28,9 +28,8 @@ mod sleep;
 mod storage;
 
 use capture_pipeline::{CanopusFsSink, CapturePipeline, PipelineError};
-use daily_record_core::recording::Sink;
 use daily_record_core::segment_index::{self, REASON_NORMAL, REASON_WRITE_ERROR};
-use fs_space::{Q66cn179SpaceQuery, SpaceQuery, DEFAULT_RESERVE_BYTES};
+use fs_space::{Q66cn179SpaceQuery, DEFAULT_RESERVE_BYTES};
 use heap::StaticPool;
 use mic::{MicCapture, Q66cn179FirmwareMic};
 use sleep::{Q66cn179FirmwareSleep, SleepController, SleepTransition};
@@ -78,20 +77,6 @@ static mut PIPELINE: CapturePipeline<
     Q66cn179FirmwareMic,
 > = CapturePipeline::new(MicCapture::new_q66cn_179(), DEFAULT_RESERVE_BYTES);
 
-struct ResumeMemSink;
-impl Sink for ResumeMemSink {
-    type Error = ();
-    fn available(&mut self) -> Result<Option<u64>, ()> {
-        Ok(Some(DEFAULT_RESERVE_BYTES + 16 * 1024 * 1024))
-    }
-    fn begin(&mut self, _seg: u32, _first: u64) -> Result<(), ()> { Ok(()) }
-    fn append(&mut self, bytes: &[u8]) -> Result<usize, ()> { Ok(bytes.len()) }
-    fn seal(&mut self, _seg: u32, _first: u64, _frames: u64) -> Result<(), ()> { Ok(()) }
-}
-
-static mut RESUME_PIPELINE: CapturePipeline<ResumeMemSink, Q66cn179FirmwareMic> =
-    CapturePipeline::new(MicCapture::new_q66cn_179(), DEFAULT_RESERVE_BYTES);
-
 static mut SLEEP_CTRL: SleepController<Q66cn179FirmwareSleep> =
     SleepController::new(Q66cn179FirmwareSleep::new());
 
@@ -114,7 +99,7 @@ static mut AWAKE_STATUS_ON_RESUME: u32 = 255;
 static mut PAUSED_TICKS_COUNT: u32 = 0;
 static mut S1_SEGS: u32 = 0;
 static mut S1_FRAMES: u32 = 0;
-static mut S1_END_REASON: u32 = 255;
+static mut END_REASON: u32 = 255;
 static mut S2_FRAMES: u32 = 0;
 static mut DRAIN_ERR: u32 = 0;
 
@@ -168,7 +153,7 @@ unsafe fn write_done(ctx: *const ContextV1) {
     }
     let cfs = CanopusFs::new(ctx, c.fs);
     let mut out = [0u8; DONE_BYTES];
-    out[0..4].copy_from_slice(b"SIJ1");
+    out[0..4].copy_from_slice(b"SIJ2");
     let mut pos = 4;
     put_u32(&mut out, &mut pos, PHASE);
     put_u32(&mut out, &mut pos, ELAPSED_MS);
@@ -183,7 +168,7 @@ unsafe fn write_done(ctx: *const ContextV1) {
     put_u32(&mut out, &mut pos, PAUSED_TICKS_COUNT);
     put_u32(&mut out, &mut pos, S1_SEGS);
     put_u32(&mut out, &mut pos, S1_FRAMES);
-    put_u32(&mut out, &mut pos, S1_END_REASON);
+    put_u32(&mut out, &mut pos, END_REASON);
     put_u32(&mut out, &mut pos, S2_FRAMES);
     put_u32(&mut out, &mut pos, DRAIN_ERR);
     put_u32(&mut out, &mut pos, SLEEP_CTRL.last_status() as u32);
@@ -191,6 +176,10 @@ unsafe fn write_done(ctx: *const ContextV1) {
 }
 
 unsafe fn finish(ctx: *const ContextV1, time: &CanopusTimeObj, id: i32) {
+    let pipe = &mut *addr_of_mut!(PIPELINE);
+    if pipe.has_active_session() {
+        let _ = pipe.stop_and_finalize(segment_index::REASON_CAPTURE_ERROR);
+    }
     if ORB_FD >= 0 {
         let unadv: OrbUnadvFn = core::mem::transmute(ORB_UNADV_ENTRY | 1);
         let _ = unadv(ORB_FD);
@@ -210,7 +199,6 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
         return;
     };
     let pipe = &mut *addr_of_mut!(PIPELINE);
-    let rpipe = &mut *addr_of_mut!(RESUME_PIPELINE);
     let ctrl = &mut *addr_of_mut!(SLEEP_CTRL);
     ELAPSED_MS = (time.monotonic_ms)(ctx).wrapping_sub(START_MS);
     PHASE_TICKS += 1;
@@ -268,22 +256,22 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
             }
         }
         3 => {
-            if pipe.is_running() {
-                let _ = pipe.poll_drain();
+            if pipe.is_running() && pipe.poll_drain().is_err() {
+                let _ = pipe.stop_and_finalize(REASON_WRITE_ERROR);
+                DRAIN_ERR = 10;
+                finish(ctx, time, id);
+                return;
             }
             if let Ok(SleepTransition::EnteredSleep(st)) = ctrl.poll() {
                 ENTERED_SLEEP = 1;
                 SLEEP_STATUS_ON_PAUSE = st as u32;
-                if pipe.is_running() {
-                    let _ = pipe.stop_and_finalize(REASON_NORMAL);
+                if pipe.pause_for_sleep().is_err() {
+                    DRAIN_ERR = 11;
+                    finish(ctx, time, id);
+                    return;
                 }
-                let cfs = CanopusFs::new(ctx, c.fs);
-                let mut idx_io = FsIndexIo::new(&cfs);
-                if let Ok(cur) = segment_index::scan(&mut idx_io, SESSION_ID, |_, _| {}) {
-                    S1_SEGS = cur.segment_count() as u32;
-                    S1_FRAMES = cur.audio_frames() as u32;
-                    S1_END_REASON = cur.end_reason().unwrap_or(255) as u32;
-                }
+                S1_SEGS = pipe.status().segment_count;
+                S1_FRAMES = pipe.status().persisted_frames as u32;
                 PHASE = 4;
                 PHASE_TICKS = 0;
             } else if PHASE_TICKS >= 60 {
@@ -310,7 +298,7 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
             if let Ok(SleepTransition::WokeUp(st)) = ctrl.poll() {
                 WOKE_UP = 1;
                 AWAKE_STATUS_ON_RESUME = st as u32;
-                if rpipe.start(ResumeMemSink).is_err() {
+                if pipe.resume_from_sleep_at((time.realtime_ms)(ctx)).is_err() {
                     DRAIN_ERR = 30;
                     finish(ctx, time, id);
                     return;
@@ -323,15 +311,20 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
             }
         }
         6 => {
-            if rpipe.poll_drain().is_err() {
+            if pipe.poll_drain().is_err() {
                 DRAIN_ERR = 31;
-                let _ = rpipe.stop();
                 finish(ctx, time, id);
                 return;
             }
             if PHASE_TICKS >= CAPTURE_S2_TICKS {
-                if let Ok(Some(rec)) = rpipe.stop() {
-                    S2_FRAMES = rec.persisted_frames() as u32;
+                if pipe.stop_and_finalize(REASON_NORMAL).is_err() {
+                    DRAIN_ERR = 32;
+                } else {
+                    S2_FRAMES = (pipe.status().persisted_frames as u32).saturating_sub(S1_FRAMES);
+                    let cfs = CanopusFs::new(ctx, c.fs);
+                    if let Ok(cur) = segment_index::scan(&mut FsIndexIo::new(&cfs), SESSION_ID, |_, _| {}) {
+                        END_REASON = cur.end_reason().unwrap_or(255) as u32;
+                    }
                 }
                 finish(ctx, time, id);
             }
@@ -341,7 +334,9 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
 }
 
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
+    if ctx.is_null() || option_env!("DAILY_RECORD_MIRAGE_FIXTURE") != Some("1") { return -1; }
     unsafe {
+        if TIMER_ID >= 0 { return 0; }
         let c = &*ctx.cast::<CanopusContext>();
         let write_err = |code: i32| {
             if !c.fs.is_null() {
@@ -411,19 +406,16 @@ pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
             TIMER_ID = -1;
         }
         let pipe = &mut *addr_of_mut!(PIPELINE);
-        if pipe.is_running() {
-            let _ = pipe.stop_and_finalize(REASON_NORMAL);
-        }
-        let rpipe = &mut *addr_of_mut!(RESUME_PIPELINE);
-        if rpipe.is_running() {
-            let _ = rpipe.stop();
+        if pipe.has_active_session() {
+            let _ = pipe.stop_and_finalize(segment_index::REASON_INTERRUPTED);
         }
         if ORB_FD >= 0 {
             let unadv: OrbUnadvFn = core::mem::transmute(ORB_UNADV_ENTRY | 1);
             let _ = unadv(ORB_FD);
             ORB_FD = -1;
         }
-        if PHASE >= 1 && PHASE < 7 {
+        if !ctx.is_null() && PHASE >= 1 && PHASE < 7 {
+            DRAIN_ERR = 33;
             PHASE = 7;
             write_done(ctx);
         }
