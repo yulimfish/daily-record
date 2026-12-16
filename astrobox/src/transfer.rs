@@ -737,7 +737,7 @@ mod tests {
         let valid = response(&req, 132, 0, audio.clone());
         let mut corrupted = valid.clone();
         *corrupted.last_mut().unwrap() ^= 0x01; // Flip last bit while preserving original CRC.
-        assert_eq!(client.receive(&corrupted), Err("wire"));
+        assert_eq!(client.receive(&corrupted), Err(ReceiveError::Local("wire")));
         assert_eq!(client.offset, 0);
         assert!(client.segment.is_none());
         assert!(!root.0.join("01010101010101010101010101010101-1.part").exists());
@@ -765,7 +765,7 @@ mod tests {
         assert_eq!(wire::encode(&oversized_frame), Err(wire::WireError::Length));
         let oversized_raw = raw_wire_with_crc(&oversized_frame);
         assert_eq!(oversized_raw.len(), 481);
-        assert_eq!(client.receive(&oversized_raw), Err("wire"));
+        assert_eq!(client.receive(&oversized_raw), Err(ReceiveError::Local("wire")));
         assert!(!root.0.join("02020202020202020202020202020202-1.part").exists());
 
         // 448-byte DATA payload (480 wire bytes) is accepted and saved.
@@ -801,7 +801,7 @@ mod tests {
             opcode: 129, transfer: 104, request: wire::decode(&req).unwrap().request, segment: 0, offset: 0, flags: 0,
             payload: vec![0x84, 0x18, 1, 0x19, 1, 0xc0, 1, 0xf5],
         });
-        assert_eq!(client.receive(&bad_caps), Err("caps"));
+        assert_eq!(client.receive(&bad_caps), Err(ReceiveError::Local("caps")));
 
         client.receive(&response(&req, 129, 0, vec![0x84, 1, 0x19, 1, 0xc0, 1, 0xf5])).unwrap();
         let list_req = client.next().unwrap();
@@ -809,7 +809,7 @@ mod tests {
             opcode: 130, transfer: 104, request: wire::decode(&list_req).unwrap().request, segment: 0, offset: 0, flags: 0,
             payload: vec![0x82, 0x18, 0, 0x80],
         });
-        assert_eq!(client.receive(&bad_page), Err("page"));
+        assert_eq!(client.receive(&bad_page), Err(ReceiveError::Local("page")));
 
         client.receive(&response(&list_req, 130, 0, encode_page(0, &[make_entry(seg.id, seg.session, seg.seq, 0, seg.audio.len() as u64)]))).unwrap();
         let sel_req = client.next().unwrap();
@@ -818,7 +818,7 @@ mod tests {
             opcode: 131, transfer: 104, request: wire::decode(&sel_req).unwrap().request, segment: 0, offset: 0, flags: 0,
             payload: vec![0x9f, 0xff],
         });
-        assert_eq!(client.receive(&bad_part), Err("manifest part"));
+        assert_eq!(client.receive(&bad_part), Err(ReceiveError::Local("manifest part")));
 
         // Non-canonical inner manifest CBOR with matching SHA-256 hash and valid CRC.
         let mut noncanonical_manifest = seg.manifest_bytes.clone();
@@ -828,7 +828,7 @@ mod tests {
             opcode: 131, transfer: 104, request: wire::decode(&sel_req).unwrap().request, segment: 0, offset: 0, flags: 0,
             payload: manifest_part_payload(&[7; 16], &bad_mhash, noncanonical_manifest.len() as u32, &noncanonical_manifest),
         });
-        assert_eq!(client.receive(&bad_inner), Err("manifest"));
+        assert_eq!(client.receive(&bad_inner), Err(ReceiveError::Local("manifest")));
     }
 
     #[test]
@@ -862,7 +862,7 @@ mod tests {
         client.cancel().unwrap();
 
         // Late DATA is rejected; .part was deleted; no .wav created; unrelated file intact.
-        assert_eq!(client.receive(&late_data), Err("stale"));
+        assert_eq!(client.receive(&late_data), Err(ReceiveError::Stale));
         assert_eq!(std::fs::read(root.0.join("untouched")).unwrap(), b"keep");
         assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 1);
         // Watch also rejects any post-CANCEL READ with ERROR(4, 9).
@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(watch.sensitive_bytes_sent, before_bytes);
 
         // Stale packet from transfer=106 is rejected by Transfer.
-        assert_eq!(client.receive(&old_data), Err("stale"));
+        assert_eq!(client.receive(&old_data), Err(ReceiveError::Stale));
 
         // Completing LIST -> SELECT issues fresh token2 != token1 and completes resumed download.
         let list = client.next().unwrap();
@@ -1008,7 +1008,7 @@ mod tests {
         let list = unverified.next().unwrap();
         let err_frame = watch.handle_frame("daily_record", &list).unwrap();
         assert_eq!(control::error(&wire::decode(&err_frame).unwrap().payload), Ok((2, 2)));
-        assert_eq!(unverified.receive(&err_frame), Err("rejected"));
+        assert_eq!(unverified.receive(&err_frame), Err(ReceiveError::Watch { opcode: 2, code: 2 }));
         assert_eq!(watch.sensitive_bytes_sent, 0);
 
         // Verified peer with 5 objects (2 LIST pages) and >384 B manifest (multi-part SELECT).
@@ -1448,7 +1448,7 @@ mod tests {
         let read2 = client.next().unwrap();
         let busy1 = watch.handle_frame("daily_record", &read2).unwrap();
         assert_eq!(control::error(&wire::decode(&busy1).unwrap().payload), Ok((4, 7)));
-        assert_eq!(client.receive(&busy1), Err("busy"));
+        assert_eq!(client.receive(&busy1), Err(ReceiveError::Watch { opcode: 4, code: 7 }));
         assert_eq!(client.offset, 448);
 
         // Drain to 50% (500 / 1000 >= 25%): hysteresis keeps backpressure paused.
@@ -1456,7 +1456,7 @@ mod tests {
         assert!(watch.backpressured);
         let retry_req = client.retry().unwrap();
         let busy2 = watch.handle_frame("daily_record", &retry_req).unwrap();
-        assert_eq!(client.receive(&busy2), Err("busy"));
+        assert_eq!(client.receive(&busy2), Err(ReceiveError::Watch { opcode: 4, code: 7 }));
         assert_eq!(client.offset, 448);
 
         // Drain below 25% (240 / 1000): backpressure clears and transfer completes via retry().
@@ -1471,7 +1471,7 @@ mod tests {
         let _ = client.next().unwrap();
         for _ in 0..3 {
             let busy = watch.handle_frame("daily_record", &client.retry().unwrap()).unwrap();
-            assert_eq!(client.receive(&busy), Err("busy"));
+            assert_eq!(client.receive(&busy), Err(ReceiveError::Watch { opcode: 4, code: 7 }));
         }
         assert_eq!(client.retry(), Err("retry exhausted"));
         client.disconnect();
@@ -1536,7 +1536,7 @@ mod tests {
         let read2 = c1.next().unwrap();
         let exp_resp = watch.handle_frame("daily_record", &read2).unwrap();
         assert_eq!(control::error(&wire::decode(&exp_resp).unwrap().payload), Ok((4, 4)));
-        assert_eq!(c1.receive(&exp_resp), Err("rejected"));
+        assert_eq!(c1.receive(&exp_resp), Err(ReceiveError::Watch { opcode: 4, code: 4 }));
         watch.reconnect_generation();
         c1.reconnect(502).unwrap();
         loop {
@@ -1563,7 +1563,7 @@ mod tests {
         let read_after_revoke = c2.next().unwrap();
         let rev_resp = watch.handle_frame("daily_record", &read_after_revoke).unwrap();
         assert_eq!(control::error(&wire::decode(&rev_resp).unwrap().payload), Ok((4, 9)));
-        assert_eq!(c2.receive(&rev_resp), Err("rejected"));
+        assert_eq!(c2.receive(&rev_resp), Err(ReceiveError::Watch { opcode: 4, code: 9 }));
         c2.cancel().unwrap();
         assert_eq!(watch.sensitive_bytes_sent, before_revoke);
         let id_hex2: String = seg2.id.iter().map(|b| format!("{b:02x}")).collect();
@@ -1627,6 +1627,12 @@ use crate::{control, manifest::{self, Manifest}, storage::{self, Segment, Verifi
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase { Hello, List, Select, Read, Commit, Done, Disconnected, Cancelled }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReceiveError {
+    Stale,
+    Local(&'static str),
+    Watch { opcode: u8, code: u8 },
+}
 pub struct Transfer {
     root: PathBuf, id: [u8;16], transfer: u64, request: u32, phase: Phase,
     pending: Option<Frame>, retries: u8, cursor: u32, found: bool, resume: bool,
@@ -1727,17 +1733,20 @@ impl Transfer {
         Ok(())
     }
     pub fn is_saved(&self) -> bool { self.saved }
-    pub fn receive(&mut self, input: &[u8]) -> Result<(), &'static str> {
-        let frame = wire::decode(input).map_err(|_| "wire")?;
-        let p = self.pending.as_ref().ok_or("stale")?;
-        if frame.transfer != self.transfer || frame.request != p.request || frame.segment != p.segment || frame.offset != p.offset { return Err("stale"); }
+    pub(crate) fn receive(&mut self, input: &[u8]) -> Result<(), ReceiveError> {
+        let frame = wire::decode(input).map_err(|_| ReceiveError::Local("wire"))?;
+        let p = self.pending.as_ref().ok_or(ReceiveError::Stale)?;
+        if frame.transfer != self.transfer || frame.request != p.request || frame.segment != p.segment || frame.offset != p.offset { return Err(ReceiveError::Stale); }
         if frame.opcode == 255 {
-            let (opcode, code) = control::error(&frame.payload).map_err(|_| "error")?;
-            if opcode != p.opcode || frame.flags != 0 { return Err("error"); }
-            if code == 7 { return Err("busy"); }
-            self.disconnect(); return Err("rejected");
+            let (opcode, code) = control::error(&frame.payload).map_err(|_| ReceiveError::Local("error"))?;
+            if opcode != p.opcode || frame.flags != 0 { return Err(ReceiveError::Local("error")); }
+            if code != 7 { self.disconnect(); }
+            return Err(ReceiveError::Watch { opcode, code });
         }
-        if frame.opcode != p.opcode + 128 { return Err("opcode"); }
+        if frame.opcode != p.opcode + 128 { return Err(ReceiveError::Local("opcode")); }
+        self.accept_response(frame).map_err(ReceiveError::Local)
+    }
+    fn accept_response(&mut self, frame: Frame) -> Result<(), &'static str> {
         match self.phase {
             Phase::Hello => {
                 if frame.flags != 0 { return Err("flags"); }

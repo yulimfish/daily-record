@@ -12,7 +12,7 @@ use crate::astrobox::psys_host_v4::{
 };
 use crate::control;
 use crate::persist::{self, FsPersistStore, PersistStore, StoredSegment};
-use crate::transfer::Transfer;
+use crate::transfer::{ReceiveError, Transfer};
 use crate::wire;
 
 pub const MODULE_ID: &str = "daily_record";
@@ -541,19 +541,22 @@ impl SyncState {
                         }
                     }
                 }
-                Err("busy") => {
+                Err(ReceiveError::Watch { code: 7, .. }) => {
                     // Backpressure/busy: wait for timer tick to retry.
                     self.status = format!("Watch busy (segment {})...", at.entry.seq);
                 }
-                Err("stale") => {}
-                Err(e) => {
-                    let reset_session = e == "rejected";
-                    self.abort_sync(
-                        segments_dir,
-                        format!("Transfer error: {e}"),
-                        Some(format!("Transfer error: {e}")),
-                        reset_session,
-                    );
+                Err(ReceiveError::Stale) => {}
+                Err(ReceiveError::Watch { opcode, code }) => {
+                    // Snapshot and storage failures consume the request, but Sender
+                    // stays bound. End this run and let the next sync LIST from zero.
+                    let reset_session = !matches!(code, 5 | 8);
+                    let msg = format!("Watch error op={opcode} code={code}");
+                    self.abort_sync(segments_dir, msg.clone(), Some(msg), reset_session);
+                    return NextAction::SyncFinished;
+                }
+                Err(ReceiveError::Local(e)) => {
+                    let msg = format!("Transfer error: {e}");
+                    self.abort_sync(segments_dir, msg.clone(), Some(msg), false);
                     return NextAction::SyncFinished;
                 }
             }
@@ -1317,6 +1320,7 @@ mod tests {
         bound_transfer: u64,
         retired_transfer: u64,
         last_request: u32,
+        fail_once: Option<(u8, u8)>,
         next_seq: u64,
     }
 
@@ -1382,6 +1386,7 @@ mod tests {
                 bound_transfer: 0,
                 retired_transfer: 0,
                 last_request: 0,
+                fail_once: None,
                 next_seq: (count as u64) + 1,
             }
         }
@@ -1422,6 +1427,15 @@ mod tests {
                 return None;
             }
             self.last_request = req.request;
+            // Sender consumes the request even when the backend returns an error.
+            if let Some((op, code)) = self.fail_once.filter(|(op, _)| *op == req.opcode) {
+                self.fail_once = None;
+                return Some(wire::encode(&wire::Frame {
+                    opcode: 255,
+                    payload: vec![0x82, op, code],
+                    ..req
+                }).unwrap());
+            }
 
             let resp = match req.opcode {
                 1 => wire::encode(&wire::Frame {
@@ -2157,6 +2171,59 @@ mod tests {
         assert!(state.last_error.is_none());
         assert_ne!(watch.bound_transfer, 0);
         assert_ne!(watch.bound_transfer, first_tid, "must switch to fresh transfer_id after watch restart");
+    }
+
+    #[test]
+    fn watch_errors_relist_on_next_sync_with_bound_session_and_new_requests() {
+        for (op, code) in [(3, 5), (4, 5), (4, 8), (5, 8)] {
+            let stage = TempDir::new("watch-error-stage");
+            let dir = TempDir::new("watch-error-store");
+            let store = FsPersistStore::new(&dir.0);
+            let mut watch = MiniWatch::new(1, true);
+            watch.fail_once = Some((op, code));
+            let mut state = SyncState::new();
+            state.selected_addr = "watch".into();
+            drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, "watch", |_, _| {});
+
+            assert!(!state.syncing);
+            assert!(state.last_error.as_deref().unwrap().contains(&format!("op={op} code={code}")));
+            assert_eq!((watch.list_calls, watch.commits_received), (1, 0));
+            assert_eq!(store.count(), usize::from(op == 5));
+            assert_eq!(state.handle_timer_tick(&stage.0), TimerTickAction::None);
+
+            // A changed snapshot must replace the stale selection. A failed COMMIT
+            // must reuse the verified local WAV after a fresh LIST and SELECT.
+            if code == 5 {
+                watch.segments.clear();
+                watch.seal_more(1);
+            }
+            let expected_id = watch.segments[0].entry.id;
+            let bound = watch.bound_transfer;
+            let mut outbound = state.start_list_pass("watch".into(), String::new()).unwrap();
+            let mut ops = Vec::new();
+            for _ in 0..7 {
+                let req = wire::decode(&outbound).unwrap();
+                assert_eq!(req.transfer, bound);
+                assert!(req.request > watch.last_request);
+                ops.push(req.opcode);
+                let resp = watch.handle(&outbound).unwrap();
+                let mut action = state.handle_incoming_frame("watch", &resp, &store, &stage.0);
+                if action == NextAction::StartNextTransfer {
+                    action = state.begin_next_transfer(&store, &stage.0);
+                }
+                match action {
+                    NextAction::Send(_, bytes) => outbound = bytes,
+                    NextAction::SyncFinished => break,
+                    other => panic!("unexpected recovery action {other:?}"),
+                }
+            }
+            let expected = if op == 5 { vec![1, 2, 3, 5, 1, 2] } else { vec![1, 2, 3, 4, 5, 1, 2] };
+            assert_eq!(ops, expected);
+            assert!(!state.syncing);
+            assert_eq!(state.last_error, None);
+            assert_eq!((watch.list_calls, watch.commits_received), (3, 1));
+            assert!(store.has_segment(&expected_id));
+        }
     }
 
     #[test]
