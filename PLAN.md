@@ -4,7 +4,8 @@
 
 Use only Q66CN 4.100.179, isolated Mirage storage and synthetic audio. See [current evidence](q66-test/q66cn-179/RESULT.md) and [handoff](HANDOFF.md). Older sections record earlier milestones.
 
-- [x] Review the core, watch and AstroBox code and test the recording, recovery and transfer fixes. Host tests passed for core (52), watch (104) and plugin (75).
+- [x] Review the core, watch and AstroBox code and test the recording, recovery and transfer fixes. Host tests passed for core (52), watch (106) and plugin (76).
+- [x] Reproduce and fix conflicting recovery files, unindexed active WAVs, expired grants on a bound transport and an incomplete inventory after directory sync retry.
 - [x] Exercise manual recording, archive rotation, preferences, corrupt startup files and denial of export in the production module on Mirage. Test low space and injected sleep/wake separately with probes.
 - [x] Verify a synthetic test peer with the real AstroBox-NG plugin host, including persisted WAV digests, reload and explicit reclamation. Keep production export denied while the peer identity cannot be verified.
 - [ ] Verify authenticated production transfer and the native save dialog once their prerequisites are available.
