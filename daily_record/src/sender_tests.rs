@@ -251,7 +251,7 @@ fn continuous_consent_reauth_and_stop_boundaries() {
     assert!(!c.allows([4; 16], 1, Some(id)));
 }
 
-fn call_transfer(s: &mut Sender, b: &mut Fixture, transfer: u64, op: u8, seq: u32, seg: u32, off: u32, p: &[u8]) -> Vec<u8> {
+fn call_transfer(s: &mut Sender, b: &mut impl Backend, transfer: u64, op: u8, seq: u32, seg: u32, off: u32, p: &[u8]) -> Vec<u8> {
     let mut req = [0; 480];
     let n = protocol::encode(op, transfer, seq, seg, off, p, &mut req).unwrap();
     let mut resp = [0; 480];
@@ -1836,17 +1836,18 @@ fn fs_backend_syncs_40_segments_in_batches_with_auto_reclaim_and_idempotent_comm
     assert!(fs.exists(OPEN_TMP));
 }
 
-#[test]
-fn fs_backend_preserves_archived_sessions_when_active_corrupt_and_cleans_empty_archive_slots() {
-    use core::cell::RefCell;
+mod archive_list {
+    use super::*;
+    use core::cell::{Cell, RefCell};
+    use crate::sender::{FsBackend, SnapshotStore};
     use crate::storage::{pending_wav_count, rotate_previous_session, FsIndexIo, FsOps};
-    use daily_record_core::segment_index::{append_segment, scan, SegmentRecord, REASON_NORMAL};
-    use sha2::{Digest, Sha256};
+    use daily_record_core::segment_index::{scan, REASON_NORMAL};
 
     struct SimpleFs {
         files: RefCell<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
         fds: RefCell<std::collections::BTreeMap<i32, (Vec<u8>, usize)>>,
         next_fd: RefCell<i32>,
+        fail_dir_after: Cell<Option<usize>>,
     }
     impl SimpleFs {
         fn new() -> Self {
@@ -1854,7 +1855,15 @@ fn fs_backend_preserves_archived_sessions_when_active_corrupt_and_cleans_empty_a
                 files: RefCell::new(std::collections::BTreeMap::new()),
                 fds: RefCell::new(std::collections::BTreeMap::new()),
                 next_fd: RefCell::new(1),
+                fail_dir_after: Cell::new(None),
             }
+        }
+        fn seal(&self, sid: u8) {
+            let wav = synthetic_wav();
+            let frames = (wav.len() - 44) as u64 / 2;
+            self.files.borrow_mut().insert(b"1.wav".to_vec(), wav);
+            let mut cursor = scan(&mut FsIndexIo::new(self), [sid; 16], |_, _| {}).unwrap();
+            crate::storage::record_sealed_segment(self, &mut cursor, 1, 0, frames, 16_000, 1, REASON_NORMAL).unwrap();
         }
         fn key(path: &[u8]) -> Vec<u8> {
             let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
@@ -1937,6 +1946,10 @@ fn fs_backend_preserves_archived_sessions_when_active_corrupt_and_cleans_empty_a
             }))
         }
         fn for_each_file(&self, visit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), ()> {
+            if let Some(left) = self.fail_dir_after.get() {
+                if left == 0 { return Err(()); }
+                self.fail_dir_after.set(Some(left - 1));
+            }
             let names: Vec<Vec<u8>> = self.files.borrow().keys().cloned().collect();
             for name in &names {
                 if !visit(name) {
@@ -1947,75 +1960,109 @@ fn fs_backend_preserves_archived_sessions_when_active_corrupt_and_cleans_empty_a
         }
     }
 
-    let make_wav = |seed: u8| {
-        let mut wav = vec![0u8; 44 + 64];
-        wav[0..4].copy_from_slice(b"RIFF");
-        wav[8..12].copy_from_slice(b"WAVE");
-        for (i, b) in wav[44..].iter_mut().enumerate() {
-            *b = seed.wrapping_add(i as u8);
+    const EMPTY: Entry = Entry { id: [0; 16], session: [0; 16], seq: 0, start_ms: 0, duration_ms: 0, bytes: 0, interrupted: false };
+
+    #[test]
+    fn directory_errors_invalidate_fresh_and_partial_snapshots() {
+        let fs = SimpleFs::new();
+        fs.seal(1);
+        rotate_previous_session(&fs).unwrap();
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1000, None, (0, 0));
+        let mut page = [EMPTY; 4];
+        assert_eq!(b.list(0, &mut page), Ok((1, 0)));
+        let id = page[0].id;
+        // Fail on slot discovery, the index tail check, or the next directory pass.
+        for successful_scans in 0..=2 {
+            b.refresh_snapshot().unwrap();
+            fs.fail_dir_after.set(Some(successful_scans));
+            assert_eq!(b.refresh_snapshot(), Err(8));
+            assert_eq!(b.snapshot_contains(&id), Ok(false));
+            assert_eq!(b.list(0, &mut page), Err(8));
+            assert!(b.list(4, &mut page).is_err());
+            fs.fail_dir_after.set(None);
+            assert_eq!(b.list(0, &mut page), Ok((1, 0)));
         }
-        wav
-    };
+        let mut sender = Sender::new();
+        call_transfer(&mut sender, &mut b, 1, 1, 1, 0, 0, &[0x83, 1, 0x19, 1, 0xc0, 1]);
+        fs.fail_dir_after.set(Some(0));
+        let result = call_transfer(&mut sender, &mut b, 1, 2, 2, 0, 0, &[0x81, 0]);
+        let error = protocol::decode_response(&result).unwrap();
+        assert_eq!(error.op, 255);
+        assert_eq!(error.payload, &[0x82, 2, 8]);
+    }
 
-    let fs = SimpleFs::new();
-    // Slot 1: empty archived slot (WAV removed before metadata cleanup, e.g. power cut).
-    {
-        let wav = make_wav(1);
-        let hash: [u8; 32] = Sha256::digest(&wav).into();
-        fs.files.borrow_mut().insert(b"1.wav".to_vec(), wav.clone());
-        let mut io = FsIndexIo::new(&fs);
-        let mut c = scan(&mut io, [0x11; 16], |_, _| {}).unwrap();
-        append_segment(&mut io, &mut c, &SegmentRecord {
-            first_frame: 0, frames: 32, sample_rate: 16_000, channels: 1,
-            bytes: wav.len() as u64, sha256: hash, reason: REASON_NORMAL,
-        }).unwrap();
+    #[test]
+    fn damaged_archive_prevents_partial_list_in_either_order() {
+        let fs = SimpleFs::new();
+        for sid in [1, 2] {
+            fs.seal(sid);
+            rotate_previous_session(&fs).unwrap();
+        }
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1000, None, (0, 0));
+        let mut page = [EMPTY; 4];
+        for path in [b"a1_idx_1.bin", b"a2_idx_1.bin"] {
+            let intact = fs.files.borrow_mut().remove(path.as_slice()).unwrap();
+            assert_eq!(b.list(0, &mut page), Err(8));
+            fs.files.borrow_mut().insert(path.to_vec(), vec![0xff; intact.len()]);
+            assert_eq!(b.list(0, &mut page), Err(8));
+            fs.files.borrow_mut().insert(path.to_vec(), intact);
+            assert_eq!(b.list(0, &mut page), Ok((2, 0)));
+        }
+        fs.files.borrow_mut().insert(b"idx_1.bin".to_vec(), vec![0xff]);
+        assert_eq!(b.list(0, &mut page), Err(8));
+        assert_eq!(pending_wav_count(&fs), 2);
+    }
+
+    #[test]
+    fn wrong_size_is_corrupt_but_reclaimed_wavs_are_skipped() {
+        let fs = SimpleFs::new();
+        fs.seal(1);
         rotate_previous_session(&fs).unwrap();
+        fs.seal(2);
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1000, None, (0, 0)).with_auto_reclaim(true);
+        let mut page = [EMPTY; 4];
+        let wav = synthetic_wav();
+        for path in [b"a1_1.wav".as_slice(), b"1.wav".as_slice()] {
+            for size in [wav.len() - 1, wav.len() + 1] {
+                fs.files.borrow_mut().get_mut(path).unwrap().resize(size, 0);
+                assert_eq!(b.list(0, &mut page), Err(8));
+                assert!(fs.exists(path));
+            }
+            fs.files.borrow_mut().insert(path.to_vec(), wav.clone());
+        }
         fs.remove(b"a1_1.wav\0").unwrap();
+        assert_eq!(b.list(0, &mut page), Ok((1, 0)));
+        assert_eq!(page[0].session, [2; 16]);
+        assert!(!fs.exists(b"a1_idx_1.bin\0"));
+        fs.remove(b"1.wav\0").unwrap();
+        assert_eq!(b.list(0, &mut page), Ok((0, 0)));
+    }
+
+    #[test]
+    fn reclaimed_archive_metadata_cleanup_requires_auto_reclaim() {
+        let fs = SimpleFs::new();
+        for sid in [1, 2] {
+            fs.seal(sid);
+            rotate_previous_session(&fs).unwrap();
+        }
+        fs.remove(b"a1_1.wav\0").unwrap();
+        let mut store = SnapshotStore::new();
+        let mut page = [EMPTY; 4];
+        let mut ro = FsBackend::new(&mut store, &fs, true, 1, 1000, None, (0, 0));
+        assert_eq!(ro.list(0, &mut page), Ok((1, 0)));
         assert!(fs.exists(b"a1_idx_1.bin\0"));
+        let mut rw = FsBackend::new(&mut store, &fs, true, 1, 1000, None, (0, 0)).with_auto_reclaim(true);
+        assert_eq!(rw.list(0, &mut page), Ok((1, 0)));
+        assert!(!fs.exists(b"a1_idx_1.bin\0"));
+        assert_eq!(page[0].session, [2; 16]);
+        let hash = rw.manifest_info(&page[0].id).unwrap().0;
+        rw.commit(&page[0].id, &hash).unwrap();
+        assert_eq!(pending_wav_count(&fs), 0);
+        assert!(!fs.exists(b"a2_idx_1.bin\0"));
     }
-    // Slot 2: valid archived session with 1 WAV.
-    {
-        let wav = make_wav(2);
-        let hash: [u8; 32] = Sha256::digest(&wav).into();
-        fs.files.borrow_mut().insert(b"1.wav".to_vec(), wav.clone());
-        let mut io = FsIndexIo::new(&fs);
-        let mut c = scan(&mut io, [0x22; 16], |_, _| {}).unwrap();
-        append_segment(&mut io, &mut c, &SegmentRecord {
-            first_frame: 0, frames: 32, sample_rate: 16_000, channels: 1,
-            bytes: wav.len() as u64, sha256: hash, reason: REASON_NORMAL,
-        }).unwrap();
-        rotate_previous_session(&fs).unwrap();
-    }
-    // Active session: corrupt idx_1.bin!
-    fs.files.borrow_mut().insert(b"idx_1.bin".to_vec(), vec![0xFF; 156]);
-
-    let mut store = crate::sender::SnapshotStore::new();
-    let peer = crate::consent::Identity { device: [1; 16], plugin: [2; 16], pairing_generation: 1 };
-
-    // With auto_reclaim = false: slot 1 metadata stays intact, AND slot 2 still exports despite corrupt active idx!
-    let mut ro = crate::sender::FsBackend::new(&mut store, &fs, true, 1, 1000, Some(peer), (0, 0));
-    ro.refresh_snapshot().unwrap();
-    assert!(fs.exists(b"a1_idx_1.bin\0"));
-    let empty = Entry { id: [0; 16], session: [0; 16], seq: 0, start_ms: 0, duration_ms: 0, bytes: 0, interrupted: false };
-    let mut page = [empty; 4];
-    let (cnt, next) = ro.list(0, &mut page).unwrap();
-    assert_eq!((cnt, next), (1, 0));
-    assert_eq!(page[0].session, [0x22; 16]);
-
-    // With auto_reclaim = true: empty slot 1 metadata is cleaned up automatically, and slot 2 still exports.
-    let mut rw = crate::sender::FsBackend::new(&mut store, &fs, true, 1, 1000, Some(peer), (0, 0))
-        .with_auto_reclaim(true);
-    rw.refresh_snapshot().unwrap();
-    assert!(!fs.exists(b"a1_idx_1.bin\0"));
-    let (cnt2, _) = rw.list(0, &mut page).unwrap();
-    assert_eq!(cnt2, 1);
-    let (h2, _) = rw.manifest_info(&page[0].id).unwrap();
-    rw.commit(&page[0].id, &h2).unwrap();
-    assert_eq!(pending_wav_count(&fs), 0);
-    assert!(!fs.exists(b"a2_idx_1.bin\0"));
-
-    // Now with 0 valid archived segments and only corrupt active idx_1.bin -> refresh_snapshot returns Err(8).
-    assert_eq!(rw.refresh_snapshot(), Err(8));
 }
 
 #[test]

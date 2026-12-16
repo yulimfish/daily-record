@@ -27,6 +27,7 @@ const EMPTY: Entry = Entry {
 pub enum Approval<T> {
     Pending,
     Denied,
+    StorageError,
     Granted(T),
 }
 
@@ -669,18 +670,19 @@ impl Sender {
                     None
                 };
                 if cursor == 0 {
+                    self.listed = false;
+                    self.granted = false;
                     b.set_list_session(self.consent.session());
                     if !consent_active {
                         match b.approve_list(r.transfer, r.request) {
                             Approval::Pending => return Err(7),
                             Approval::Denied => return Err(3),
+                            Approval::StorageError => return Err(8),
                             Approval::Granted(()) => {}
                         }
                     }
-                    self.listed = true;
-                    self.granted = false;
                 }
-                if !self.listed {
+                if cursor != 0 && !self.listed {
                     return Err(5);
                 }
                 let mut cur = cursor;
@@ -730,6 +732,7 @@ impl Sender {
                     w.uint(e.bytes)?;
                     w.raw(&[if e.interrupted { 0xf5 } else { 0xf4 }])?;
                 }
+                self.listed = true;
                 Ok((130, u16::from(next != 0), w.pos))
             }
             3 => {
@@ -785,6 +788,7 @@ impl Sender {
                             match b.approve_select(r.transfer, r.request, &id) {
                                 Approval::Pending => return Err(7),
                                 Approval::Denied => return Err(3),
+                                Approval::StorageError => return Err(8),
                                 Approval::Granted(t) => (t, false),
                             }
                         }
@@ -792,6 +796,7 @@ impl Sender {
                         match b.approve_select(r.transfer, r.request, &id) {
                             Approval::Pending => return Err(7),
                             Approval::Denied => return Err(3),
+                            Approval::StorageError => return Err(8),
                             Approval::Granted(t) => (t, false),
                         }
                     };
@@ -1180,6 +1185,17 @@ impl<'a, F: crate::storage::FsOps> FsBackend<'a, F> {
     }
 
     pub fn refresh_snapshot(&mut self) -> Result<(), u8> {
+        self.snapshot_fresh = false;
+        if let Err(e) = self.collect_snapshot() {
+            // No entry from a failed scan may be paged, selected, or committed.
+            self.store.len = 0;
+            return Err(e);
+        }
+        self.snapshot_fresh = true;
+        Ok(())
+    }
+
+    fn collect_snapshot(&mut self) -> Result<(), u8> {
         if self.fs.exists(crate::storage::ROTATE_TMP) { return Err(8); }
         // Retained files remain in the directory. Advance only after every object
         // in the frozen batch has a receipt. Session + ordinal survives rotation.
@@ -1195,16 +1211,13 @@ impl<'a, F: crate::storage::FsOps> FsBackend<'a, F> {
         // 1. Scan archived sessions strictly oldest-first (`slot = 1, 2, ...`).
         let mut last_slot = 0u32;
         while self.store.len < MAX_SNAPSHOT_ENTRIES {
-            let Some(slot) = crate::storage::next_archive_slot_after(self.fs, last_slot) else {
+            let Some(slot) = crate::storage::try_next_archive_slot_after(self.fs, last_slot).map_err(|_| 8u8)? else {
                 break;
             };
             last_slot = slot;
             let before = self.store.len;
-            // Skip any corrupted archived slot so newer sessions remain exportable.
-            if self.scan_slot_into_snapshot(slot, &mut after).is_ok()
-                && self.store.len == before
-                && self.auto_reclaim
-            {
+            self.scan_slot_into_snapshot(slot, &mut after)?;
+            if self.store.len == before && self.auto_reclaim {
                 // Finish reclaiming metadata for any archived slot whose WAVs were already
                 // removed (e.g. power loss after WAV delete before slot cleanup completed).
                 crate::storage::cleanup_archive_slot_if_empty(self.fs, slot);
@@ -1213,14 +1226,11 @@ impl<'a, F: crate::storage::FsOps> FsBackend<'a, F> {
 
         // 2. Fill remaining snapshot capacity from the active session (`archive_slot == 0`).
         if self.store.len < MAX_SNAPSHOT_ENTRIES {
-            if let Err(e) = self.scan_slot_into_snapshot(0, &mut after) {
-                if self.store.len == 0 {
-                    return Err(e);
-                }
-            }
+            self.scan_slot_into_snapshot(0, &mut after)?;
         }
         if self.store.len == 0 { self.store.retained_after = None; }
-        self.snapshot_fresh = true;
+        // A missing receipt anchor did not establish that all later files were synced.
+        if after.is_some() { return Err(8); }
         Ok(())
     }
 }
@@ -1247,7 +1257,7 @@ impl<'a, F: crate::storage::FsOps> Backend for FsBackend<'a, F> {
             return Approval::Denied;
         }
         if self.refresh_snapshot().is_err() {
-            return Approval::Denied;
+            return Approval::StorageError;
         }
         Approval::Granted(())
     }
@@ -1291,7 +1301,7 @@ impl<'a, F: crate::storage::FsOps> Backend for FsBackend<'a, F> {
         }
         let start = cursor as usize;
         if start >= self.store.len {
-            return Ok((0, 0));
+            return if cursor == 0 { Ok((0, 0)) } else { Err(5) };
         }
         let count = core::cmp::min(4, self.store.len - start);
         for i in 0..count {

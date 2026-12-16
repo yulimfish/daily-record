@@ -1104,8 +1104,13 @@ pub fn pending_wav_count<F: FsOps>(fs: &F) -> u32 {
     count
 }
 
-/// Finds the smallest archived session slot strictly greater than `after` (oldest-first).
-pub fn next_archive_slot_after<F: FsOps>(fs: &F, after: u32) -> Option<u32> {
+#[cfg(test)]
+fn next_archive_slot_after<F: FsOps>(fs: &F, after: u32) -> Option<u32> {
+    try_next_archive_slot_after(fs, after).expect("archive enumeration failed")
+}
+
+/// Finds the smallest archived slot after `after`. Only a completed scan can report EOF.
+pub fn try_next_archive_slot_after<F: FsOps>(fs: &F, after: u32) -> Result<Option<u32>, IndexError> {
     let mut best: Option<u32> = None;
     if fs
         .for_each_file(&mut |name| {
@@ -1124,22 +1129,23 @@ pub fn next_archive_slot_after<F: FsOps>(fs: &F, after: u32) -> Option<u32> {
         })
         .is_ok()
     {
-        return best;
+        return Ok(best);
     }
 
-    if !fs.probe_only() { return None; }
+    if !fs.probe_only() { return Err(IndexError::Storage); }
     // Fallback when `for_each_file` is unimplemented: probe across a bounded gap window
     // so cleaned-up earlier slots (e.g. slot 1 deleted while slot 2 remains) are still found.
     let mut path = [0u8; 48];
     let mut candidate = after;
     for _ in 0..FALLBACK_ARCHIVE_GAP_WINDOW {
-        candidate = candidate.checked_add(1)?;
+        let Some(next) = candidate.checked_add(1) else { break; };
+        candidate = next;
         let n = format_archive_index_name(candidate, 1, b".bin", &mut path);
         if fs.exists(&path[..n]) {
-            return Some(candidate);
+            return Ok(Some(candidate));
         }
     }
-    None
+    Ok(None)
 }
 
 fn max_existing_archive_slot<F: FsOps>(fs: &F) -> u32 {
@@ -1787,10 +1793,11 @@ fn read_index_into_stack<F: FsOps>(
     Ok(Some(len))
 }
 
-fn has_session_index_after<F: FsOps>(
+fn has_unindexed_tail<F: FsOps>(
     fs: &F,
     archive_slot: u32,
     seq: u64,
+    segments: u64,
 ) -> Result<bool, IndexError> {
     if archive_slot == 0 {
         return fs.has_index_after(seq).map_err(|_| IndexError::Storage);
@@ -1798,11 +1805,12 @@ fn has_session_index_after<F: FsOps>(
     let mut found = false;
     if fs
         .for_each_file(&mut |name| {
-            if let Some((s, idx_seq)) = parse_archive_index_filename(name) {
-                if s == archive_slot && idx_seq > seq {
-                    found = true;
-                    return false;
-                }
+            // An archived WAV cannot be awaiting publication of its index.
+            if parse_archive_index_filename(name).is_some_and(|(s, n)| s == archive_slot && n >= seq)
+                || parse_archive_segment_filename(name).is_some_and(|(s, n)| s == archive_slot && u64::from(n) > segments)
+            {
+                found = true;
+                return false;
             }
             true
         })
@@ -1810,6 +1818,7 @@ fn has_session_index_after<F: FsOps>(
     {
         return Ok(found);
     }
+    if !fs.probe_only() { return Err(IndexError::Storage); }
     // Fallback check for seq + 1 when `for_each_file` is unavailable.
     if let Some(next) = seq.checked_add(1) {
         let mut p = [0u8; 48];
@@ -1850,7 +1859,7 @@ pub(crate) fn scan_session_records<F: FsOps, V: FnMut([u8; 16], u64, u64, &Segme
 ) -> Result<Option<[u8; 16]>, IndexError> {
     let mut buf = [0u8; 160];
     let Some(first_len) = read_index_into_stack(fs, archive_slot, 1, &mut buf)? else {
-        if has_session_index_after(fs, archive_slot, 1)? {
+        if has_unindexed_tail(fs, archive_slot, 1, 0)? {
             return Err(IndexError::Corrupt);
         }
         return Ok(None);
@@ -1939,8 +1948,13 @@ pub(crate) fn scan_session_records<F: FsOps, V: FnMut([u8; 16], u64, u64, &Segme
                 };
 
                 // Skip segments whose `.wav` was already deleted/reclaimed on disk.
-                if fs.exists(wav_path) && (verify_wavs || file_size(fs, wav_path).map_err(|_| IndexError::Storage)? == bytes) {
-                    if verify_wavs && hash_file(fs, wav_path).map_err(|_| IndexError::Storage)? != Some((bytes, sha256)) {
+                if fs.exists(wav_path) {
+                    let valid = if verify_wavs {
+                        hash_file(fs, wav_path).map_err(|_| IndexError::Storage)? == Some((bytes, sha256))
+                    } else {
+                        file_size(fs, wav_path).map_err(|_| IndexError::Storage)? == bytes
+                    };
+                    if !valid {
                         return Err(IndexError::Corrupt);
                     }
                     let rec = SegmentRecord {
@@ -1993,7 +2007,7 @@ pub(crate) fn scan_session_records<F: FsOps, V: FnMut([u8; 16], u64, u64, &Segme
         current_len = read_index_into_stack(fs, archive_slot, next_seq, &mut buf)?;
     }
 
-    if has_session_index_after(fs, archive_slot, next_seq)? {
+    if has_unindexed_tail(fs, archive_slot, next_seq, seg_ordinal)? {
         return Err(IndexError::Corrupt);
     }
     Ok(Some(session))
