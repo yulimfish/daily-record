@@ -547,9 +547,9 @@ impl SyncState {
                 }
                 Err(ReceiveError::Stale) => {}
                 Err(ReceiveError::Watch { opcode, code }) => {
-                    // Snapshot and storage failures consume the request, but Sender
-                    // stays bound. End this run and let the next sync LIST from zero.
-                    let reset_session = !matches!(code, 5 | 8);
+                    // Expiry invalidates the grant, not the transport binding. Drop
+                    // the selection and request a fresh grant after HELLO and LIST.
+                    let reset_session = !matches!(code, 4 | 5 | 8);
                     let msg = format!("Watch error op={opcode} code={code}");
                     self.abort_sync(segments_dir, msg.clone(), Some(msg), reset_session);
                     return NextAction::SyncFinished;
@@ -2175,7 +2175,7 @@ mod tests {
 
     #[test]
     fn watch_errors_relist_on_next_sync_with_bound_session_and_new_requests() {
-        for (op, code) in [(3, 5), (4, 5), (4, 8), (5, 8)] {
+        for (op, code) in [(4, 4), (5, 4), (3, 5), (4, 5), (4, 8), (5, 8)] {
             let stage = TempDir::new("watch-error-stage");
             let dir = TempDir::new("watch-error-store");
             let store = FsPersistStore::new(&dir.0);
