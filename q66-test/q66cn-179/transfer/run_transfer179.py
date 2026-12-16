@@ -9,7 +9,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 WT_ROOT = HERE.parents[2]
-MAIN_REPO = WT_ROOT.parents[1]
+MAIN_REPO = WT_ROOT
 BUILD = MAIN_REPO / "build"
 MIRAGE = Path("/Volumes/Yulimfish/Mirage")
 CTL_BIN = MIRAGE / "Packages/MirageKit/.build/debug/miragectl"

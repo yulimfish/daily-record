@@ -1,8 +1,8 @@
 //! Persistent storage abstraction for AstroBox plugin state and downloaded segments.
 //!
 //! Backed by either an in-memory store (`SessionPersistStore`) or a filesystem
-//! store (`FsPersistStore`) using the AstroBox v4 WASI preopened plugin root
-//! (`preopened_dir(&self.plugin_root, ".", FsPerms::ReadWrite)`).
+//! store (`FsPersistStore`) using the AstroBox v4 WASI persistent `/data`
+//! directory (`"storage_dirs": true` -> `/data/persist`).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -129,8 +129,11 @@ fn atomic_write_file(target: &Path, tmp: &Path, data: &[u8]) -> Result<(), Strin
     })
 }
 
+/// Default persistent segment storage directory inside the plugin's `/data` mount.
+pub const DEFAULT_PERSIST_ROOT: &str = "/data/persist";
+
 /// Filesystem-backed persistent store rooted at a directory inside the plugin's
-/// WASI preopened `.` directory.
+/// WASI persistent `/data` directory (or a temporary directory in unit tests).
 pub struct FsPersistStore {
     root: PathBuf,
     cache: Mutex<Option<BTreeMap<[u8; 16], StoredSegment>>>,

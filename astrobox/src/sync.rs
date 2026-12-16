@@ -17,8 +17,10 @@ use crate::wire;
 
 pub const MODULE_ID: &str = "daily_record";
 pub const SYNC_TIMER_PAYLOAD: &str = "daily_record_sync_tick";
+pub const SEGMENTS_DIR: &str = "/data/segments";
 
-static PERSIST: LazyLock<FsPersistStore> = LazyLock::new(|| FsPersistStore::new("persist"));
+static PERSIST: LazyLock<FsPersistStore> =
+    LazyLock::new(|| FsPersistStore::new(persist::DEFAULT_PERSIST_ROOT));
 static LISTENING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static STATE: Mutex<Option<SyncState>> = Mutex::new(None);
 
@@ -384,7 +386,7 @@ pub async fn on_message(addr: &str, module: &str, payload: Payload) {
                     if at.transfer.is_done() {
                         let entry = at.entry.clone();
                         let id_hex = hex_id(&entry.id);
-                        let wav_path = PathBuf::from("segments").join(format!("{id_hex}-1.wav"));
+                        let wav_path = PathBuf::from(SEGMENTS_DIR).join(format!("{id_hex}-1.wav"));
                         match std::fs::read(&wav_path) {
                             Ok(wav_bytes) => {
                                 if let Err(e) = PERSIST.put_segment(StoredSegment {
@@ -476,7 +478,7 @@ async fn start_next_transfer() {
             return None;
         }
         let entry = s.queue.remove(0);
-        let root = PathBuf::from("segments");
+        let root = PathBuf::from(SEGMENTS_DIR);
         let _ = std::fs::create_dir_all(&root);
         cleanup_staging_for_id(&root, &entry.id);
         let xfer_id = if s.active_transfer_id != 0 { s.active_transfer_id } else { rand_u64() };

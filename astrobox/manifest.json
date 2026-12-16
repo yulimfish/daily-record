@@ -1,4 +1,5 @@
 {
+  "id": "com.yulimfish.daily-record",
   "name": "Daily Record",
   "version": "0.1.0",
   "description": "Sync and export Daily Record WAV recordings from your watch via CanopusConnect.",
@@ -7,6 +8,7 @@
   "entry": "astrobox_plugin_daily_record.wasm",
   "wasi_version": 3,
   "api_level": 4,
+  "storage_dirs": true,
   "permissions": ["device", "canopusconnect.send", "canopusconnect.listen"],
   "additional_files": []
 }
