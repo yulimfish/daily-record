@@ -1,6 +1,7 @@
 {
   "id": "com.yulimfish.daily-record",
   "name": "Daily Record",
+  "icon": "",
   "version": "0.1.0",
   "description": "Sync and export Daily Record WAV recordings from your watch via CanopusConnect.",
   "author": "Daily record",
