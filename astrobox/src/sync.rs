@@ -84,6 +84,58 @@ struct ActiveTransfer {
     persisted: bool,
 }
 
+impl ActiveTransfer {
+    fn validate_selected(&mut self, store: &dyn PersistStore) -> Result<(), String> {
+        let Some((manifest, digest)) = self.transfer.selected_manifest() else { return Ok(()) };
+        // Daily Record v1 publishes exactly one independent WAV per object.
+        let [part] = manifest.segments.as_slice() else { return Err("invalid v1 segment count".into()) };
+        if manifest.start_ms != self.entry.start_ms || u64::from(part.bytes) != self.entry.bytes
+            || part.bytes as usize > persist::MAX_SEGMENT_BYTES || part.rate != 16_000 || part.channels != 1
+            || part.frames.checked_mul(2).and_then(|n| n.checked_add(44)) != Some(self.entry.bytes)
+            || self.entry.duration_ms != part.frames / 16 || self.entry.interrupted != (manifest.reason != 0) {
+            return Err("LIST and WAV manifest disagree".into());
+        }
+        if let Some(seg) = store.get_segment(&self.entry.id) {
+            if !self.matches_recording(&seg) {
+                return Err("saved recording changed".into());
+            }
+            store.verify_existing(&self.entry.id, &digest)?;
+            self.transfer.resume_verified_commit()?;
+            self.persisted = true;
+        } else if store.has_segment(&self.entry.id) {
+            return Err("saved recording is missing or damaged".into());
+        }
+        Ok(())
+    }
+
+    fn matches_recording(&self, seg: &StoredSegment) -> bool {
+        let Some((manifest, _)) = self.transfer.selected_manifest() else { return false };
+        seg.id == self.entry.id && seg.session == self.entry.session && seg.seq == self.entry.seq
+            && seg.start_ms == self.entry.start_ms && seg.duration_ms == self.entry.duration_ms
+            && seg.wav_bytes.len() as u64 == self.entry.bytes && persist::is_valid_wav(&seg.wav_bytes)
+            && crate::storage::sha256(&seg.wav_bytes) == manifest.segments[0].hash
+    }
+
+    fn persist_staged(&self, store: &dyn PersistStore, dir: &Path) -> Result<(), String> {
+        use std::io::Read;
+        let (_, digest) = self.transfer.selected_manifest().ok_or("missing manifest")?;
+        let path = dir.join(format!("{}-1.wav", hex_id(&self.entry.id)));
+        let mut wav_bytes = Vec::with_capacity(self.entry.bytes as usize);
+        std::fs::File::open(path).and_then(|file| file.take(self.entry.bytes + 1).read_to_end(&mut wav_bytes))
+            .map_err(|e| format!("Read staged WAV failed: {e}"))?;
+        let seg = StoredSegment {
+            id: self.entry.id, session: self.entry.session, seq: self.entry.seq,
+            start_ms: self.entry.start_ms, duration_ms: self.entry.duration_ms, wav_bytes,
+        };
+        if !self.matches_recording(&seg) { return Err("invalid staged WAV".into()); }
+        store.put_verified(seg, digest)?;
+        if !store.get_segment(&self.entry.id).is_some_and(|s| self.matches_recording(&s)) {
+            return Err("persist verification failed".into());
+        }
+        Ok(())
+    }
+}
+
 pub struct SyncState {
     pub root: Option<String>,
     pub devices: Vec<DeviceInfo>,
@@ -107,6 +159,7 @@ pub struct SyncState {
     timer_mode: TimerMode,
     batch_synced: usize,
     batch_rounds: u32,
+    seen_batches: HashSet<[u8; 32]>,
     total_synced_in_run: usize,
 }
 
@@ -135,6 +188,7 @@ impl SyncState {
             timer_mode: TimerMode::None,
             batch_synced: 0,
             batch_rounds: 0,
+            seen_batches: HashSet::new(),
             total_synced_in_run: 0,
         }
     }
@@ -145,6 +199,7 @@ impl SyncState {
         self.current_bytes_total = 0;
         self.batch_synced = 0;
         self.batch_rounds = 0;
+        self.seen_batches.clear();
         self.total_synced_in_run = 0;
     }
 
@@ -277,6 +332,8 @@ impl SyncState {
                             ls.request = next_req;
                             ls.pending_request = req;
                             ls.awaiting = ListAwait::Page;
+                            self.active_transfer_id = ls.transfer_id;
+                            self.active_request = ls.request;
                             ls.retries = 0;
                             let next_frame = wire::Frame {
                                 opcode: 2,
@@ -379,22 +436,27 @@ impl SyncState {
                         );
                         return NextAction::SyncFinished;
                     } else {
-                        let mut listed = ls.entries.clone();
-                        listed.sort_by_key(|e| (e.start_ms, e.session, e.seq));
+                        // LIST is already oldest-first. Wall clocks can roll back.
+                        let mut listed = std::mem::take(&mut ls.entries);
                         self.active_transfer_id = ls.transfer_id;
                         self.active_request = ls.request;
                         self.list_session = None;
-                        self.watch_entries = listed.clone();
+                        // A retained snapshot advances only after every object is
+                        // committed, including local copies. Detect cycles by the
+                        // set of IDs, without retaining audio or a history of lists.
                         let mut seen = HashSet::new();
-                        self.queue = listed
-                            .into_iter()
-                            .filter(|e| seen.insert(e.id) && !store.has_segment(&e.id))
-                            .collect();
+                        listed.retain(|entry| seen.insert(entry.id));
+                        let mut ids: Vec<_> = seen.into_iter().collect();
+                        ids.sort_unstable();
+                        self.watch_entries = listed.clone();
+                        if self.seen_batches.insert(crate::storage::sha256(ids.as_flattened())) {
+                            self.queue = listed;
+                        }
                         if self.queue.is_empty() {
                             let had_synced = self.total_synced_in_run > 0;
                             self.syncing = false;
                             self.reset_run_progress();
-                            let saved = store.list_segments().len();
+                            let saved = store.count();
                             if had_synced {
                                 self.status = format!("Synced {saved} segments");
                             } else if self.watch_entries.is_empty() && saved > 0 {
@@ -418,8 +480,15 @@ impl SyncState {
             if at.addr != addr || frame.transfer != at.transfer.transfer_id() {
                 return NextAction::None;
             }
+            let selecting = at.transfer.selected_manifest().is_none();
             match at.transfer.receive(bytes) {
                 Ok(()) => {
+                    if selecting {
+                        if let Err(e) = at.validate_selected(store) {
+                            self.abort_sync(segments_dir, "Persist failed (watch kept file)".into(), Some(e), false);
+                            return NextAction::SyncFinished;
+                        }
+                    }
                     let (done, total) = at.transfer.bytes_progress();
                     self.current_bytes_done = done;
                     self.current_bytes_total = total;
@@ -439,36 +508,7 @@ impl SyncState {
                     // Two-phase Persist-Before-Commit gate:
                     // NEVER emit COMMIT (opcode 5) until the WAV is validated and durably persisted.
                     if at.transfer.is_ready_to_commit() && !at.persisted {
-                        let entry = at.entry.clone();
-                        let id_hex = hex_id(&entry.id);
-                        let wav_path = segments_dir.join(format!("{id_hex}-1.wav"));
-                        let persist_result = match std::fs::read(&wav_path) {
-                            Ok(wav_bytes) => {
-                                if !persist::is_valid_wav(&wav_bytes) {
-                                    Err("Staged WAV failed header validation".to_string())
-                                } else {
-                                    store
-                                        .put_segment(StoredSegment {
-                                            id: entry.id,
-                                            session: entry.session,
-                                            seq: entry.seq,
-                                            start_ms: entry.start_ms,
-                                            duration_ms: entry.duration_ms,
-                                            wav_bytes,
-                                        })
-                                        .and_then(|()| {
-                                            if store.has_segment(&entry.id) {
-                                                Ok(())
-                                            } else {
-                                                Err("Persist verification failed: segment missing after write".to_string())
-                                            }
-                                        })
-                                }
-                            }
-                            Err(e) => Err(format!("Read staged WAV failed: {e}")),
-                        };
-
-                        match persist_result {
+                        match at.persist_staged(store, segments_dir) {
                             Ok(()) => {
                                 at.persisted = true;
                                 at.transfer.confirm_durable_persist();
@@ -526,20 +566,12 @@ impl SyncState {
         store: &dyn PersistStore,
         segments_dir: &Path,
     ) -> NextAction {
-        while let Some(front) = self.queue.first() {
-            if store.has_segment(&front.id) {
-                self.queue.remove(0);
-            } else {
-                break;
-            }
-        }
-
         if self.queue.is_empty() {
             self.current_seq = None;
             self.current_bytes_done = 0;
             self.current_bytes_total = 0;
 
-            // Multi-batch sync: if at least 1 segment was newly persisted in this batch
+            // Multi-batch sync: if at least one receipt arrived in this batch
             // and we haven't hit the safety cap, start a fresh LIST pass (reusing the
             // active watch session's transfer_id + monotonic request counter) to pull
             // the next batch of up to 32 segments from the watch.
@@ -561,7 +593,7 @@ impl SyncState {
             self.syncing = false;
             self.reset_run_progress();
             if self.last_error.is_none() {
-                let total = store.list_segments().len();
+                let total = store.count();
                 if hit_cap {
                     self.status = format!("Synced {total} segments (batch limit reached)");
                 } else {
@@ -705,8 +737,8 @@ pub fn with_state<R>(f: impl FnOnce(&mut SyncState) -> R) -> R {
     f(state)
 }
 
-pub fn downloaded_segments() -> Vec<StoredSegment> {
-    PERSIST.list_segments()
+pub fn downloaded_segments() -> Vec<persist::SegmentSummary> {
+    PERSIST.summaries()
 }
 
 pub fn has_downloaded(id: &[u8; 16]) -> bool {
@@ -1045,35 +1077,48 @@ pub fn single_export_filename(seg: &StoredSegment) -> String {
 }
 
 pub fn stitched_export_filename(segs: &[StoredSegment]) -> String {
-    let first_ts = segs
-        .first()
-        .map(|s| persist::format_epoch_ms_filename(s.start_ms))
-        .unwrap_or_else(|| "t0ms".to_string());
-    format!("daily-record_{first_ts}_stitched_{}segs.wav", segs.len())
+    stitched_name(segs.first().map_or(0, |s| s.start_ms), segs.len())
+}
+
+fn stitched_name(start_ms: u64, count: usize) -> String {
+    let first_ts = persist::format_epoch_ms_filename(start_ms);
+    format!("daily-record_{first_ts}_stitched_{count}segs.wav")
+}
+
+fn stitched_parts(store: &FsPersistStore, rows: Vec<persist::SegmentSummary>)
+    -> Result<impl Iterator<Item = Result<Vec<u8>, String>> + '_, String>
+{
+    let pcm = rows.iter().try_fold(0u32, |sum, row| {
+        sum.checked_add((row.wav_len - 44) as u32).ok_or("stitched WAV exceeds 4 GiB")
+    })?;
+    let riff = pcm.checked_add(36).ok_or("stitched WAV exceeds 4 GiB")?;
+    Ok(rows.into_iter().enumerate().map(move |(index, row)| {
+        let mut bytes = store.export_wav(&row)?;
+        if index == 0 {
+            bytes[4..8].copy_from_slice(&riff.to_le_bytes());
+            bytes[40..44].copy_from_slice(&pcm.to_le_bytes());
+        } else {
+            bytes.drain(..44);
+        }
+        Ok(bytes)
+    }))
 }
 
 pub async fn export_stitched_wav() {
-    let segs = PERSIST.list_segments();
-    if segs.is_empty() {
-        with_state(|s| {
-            s.last_error = Some("No downloaded segments to export".to_string());
-            s.status = "Sync recordings before exporting".to_string();
-        });
-        return;
-    }
-    let refs: Vec<&[u8]> = segs.iter().map(|s| s.wav_bytes.as_slice()).collect();
-    let wav = match persist::stitch_wav_segments(&refs) {
-        Ok(w) => w,
+    let plan = PERSIST.export_rows().and_then(|rows| {
+        let first = rows.first().ok_or("No downloaded segments to export")?;
+        let filename = stitched_name(first.start_ms, rows.len());
+        Ok((filename, stitched_parts(&PERSIST, rows)?))
+    });
+    match plan {
+        Ok((filename, parts)) => export_wav_bytes(&filename, parts).await,
         Err(e) => {
             with_state(|s| {
                 s.last_error = Some(e.clone());
                 s.status = format!("Stitch failed: {e}");
             });
-            return;
         }
-    };
-    let filename = stitched_export_filename(&segs);
-    export_wav_bytes(&filename, wav).await;
+    }
 }
 
 pub async fn export_single_wav(id: [u8; 16]) {
@@ -1085,15 +1130,17 @@ pub async fn export_single_wav(id: [u8; 16]) {
         return;
     };
     let filename = single_export_filename(&seg);
-    export_wav_bytes(&filename, seg.wav_bytes).await;
+    export_wav_bytes(&filename, std::iter::once(Ok(seg.wav_bytes))).await;
 }
 
-async fn export_wav_bytes(default_name: &str, wav_bytes: Vec<u8>) {
-    with_state(|s| {
+async fn export_wav_bytes(default_name: &str, parts: impl Iterator<Item = Result<Vec<u8>, String>>) {
+    if !with_state(|s| {
+        if s.exporting { return false; }
         s.exporting = true;
         s.last_error = None;
         s.status = format!("Saving {default_name}...");
-    });
+        true
+    }) { return; }
     let session = match dialog::save_file_start(FilterConfig {
         multiple: false,
         extensions: vec!["wav".to_string()],
@@ -1113,8 +1160,17 @@ async fn export_wav_bytes(default_name: &str, wav_bytes: Vec<u8>) {
         }
     };
 
-    for chunk in wav_bytes.chunks(65_536) {
-        if let Err(e) = dialog::save_file_write_chunk(session.session_id, chunk.to_vec()).await {
+    let mut written = 0u64;
+    for part in parts {
+        let result: Result<(), String> = async {
+            let bytes = part?;
+            for chunk in bytes.chunks(65_536) {
+                dialog::save_file_write_chunk(session.session_id, chunk.to_vec()).await?;
+                written += chunk.len() as u64;
+            }
+            Ok(())
+        }.await;
+        if let Err(e) = result {
             dialog::save_file_abort(session.session_id).await;
             with_state(|s| {
                 s.exporting = false;
@@ -1129,10 +1185,11 @@ async fn export_wav_bytes(default_name: &str, wav_bytes: Vec<u8>) {
         Ok(()) => {
             with_state(|s| {
                 s.exporting = false;
-                s.status = format!("Exported {} ({} B)", session.name, wav_bytes.len());
+                s.status = format!("Exported {} ({written} B)", session.name);
             });
         }
         Err(e) => {
+            dialog::save_file_abort(session.session_id).await;
             with_state(|s| {
                 s.exporting = false;
                 s.last_error = Some(format!("Save finish failed: {e}"));
@@ -1252,6 +1309,8 @@ mod tests {
         segments: Vec<WatchSeg>,
         snapshot: Vec<[u8; 16]>,
         auto_free: bool,
+        advance_retained: bool,
+        committed: HashSet<[u8; 16]>,
         list_calls: usize,
         commits_received: usize,
         active_token: Option<([u8; 16], [u8; 16], [u8; 32])>,
@@ -1315,6 +1374,8 @@ mod tests {
                 segments,
                 snapshot: Vec::new(),
                 auto_free,
+                advance_retained: false,
+                committed: HashSet::new(),
                 list_calls: 0,
                 commits_received: 0,
                 active_token: None,
@@ -1342,6 +1403,7 @@ mod tests {
             self.last_request = 0;
             self.active_token = None;
             self.snapshot.clear();
+            self.committed.clear();
         }
 
         fn handle(&mut self, req_bytes: &[u8]) -> Option<Vec<u8>> {
@@ -1376,9 +1438,18 @@ mod tests {
                     r.finish().unwrap();
                     if cursor == 0 {
                         self.list_calls += 1;
+                        let start = if self.advance_retained && !self.auto_free
+                            && self.snapshot.iter().all(|id| self.committed.contains(id))
+                        {
+                            self.snapshot.last().and_then(|last| {
+                                self.segments.iter().position(|seg| seg.entry.id == *last)
+                            }).map_or(0, |index| index + 1)
+                        } else { 0 };
+                        self.committed.clear();
                         self.snapshot = self
                             .segments
                             .iter()
+                            .skip(start)
                             .take(32)
                             .map(|s| s.entry.id)
                             .collect();
@@ -1450,6 +1521,7 @@ mod tests {
                     let hash: [u8; 32] = r.bytes().unwrap().try_into().unwrap();
                     r.finish().unwrap();
                     self.commits_received += 1;
+                    self.committed.insert(id);
                     if self.auto_free {
                         self.segments.retain(|s| s.entry.id != id);
                     }
@@ -1545,6 +1617,222 @@ mod tests {
             }
         }
         panic!("sync loop exceeded safety step bound");
+    }
+
+    #[test]
+    fn retained_batches_recommit_verified_copies_after_restart_and_fetch_only_new_audio() {
+        let stage = TempDir::new("retained-stage");
+        let dir = TempDir::new("retained-disk");
+        let mut watch = MiniWatch::new(35, false);
+        watch.advance_retained = true;
+        let mut state = SyncState::new();
+        state.selected_addr = "watch".into();
+        let store = FsPersistStore::new(&dir.0);
+        drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, "watch", |_, _| {});
+        assert_eq!((watch.list_calls, watch.commits_received, store.count()), (3, 35, 35));
+
+        watch.simulate_export_restart();
+        watch.seal_more(1);
+        let mut fresh = SyncState::new();
+        fresh.selected_addr = "watch".into();
+        let reloaded = FsPersistStore::new(&dir.0);
+        let mut reads = 0;
+        drive_sync_to_completion(&mut fresh, &mut watch, &reloaded, &stage.0, "watch", |op, _| {
+            if op == 4 { reads += 1; }
+        });
+        assert_eq!(fresh.last_error, None);
+        assert_eq!((watch.list_calls, watch.commits_received, reads), (6, 71, 1));
+        assert_eq!(reloaded.count(), 36);
+        assert_eq!(reloaded.get_segment(&watch.segments[35].entry.id).unwrap().wav_bytes, watch.segments[35].wav);
+
+        drive_sync_to_completion(&mut fresh, &mut watch, &reloaded, &stage.0, "watch", |op, _| {
+            assert_ne!(op, 4, "a retained segment was downloaded twice");
+        });
+        assert_eq!((watch.list_calls, watch.commits_received), (9, 107));
+        assert!(!fresh.syncing);
+    }
+
+    #[test]
+    fn static_retained_snapshot_stops_after_one_commit_per_object_even_after_restart() {
+        let stage = TempDir::new("static-stage");
+        let dir = TempDir::new("static-disk");
+        let mut watch = MiniWatch::new(32, false);
+        for round in 1..=2 {
+            watch.simulate_export_restart();
+            let mut state = SyncState::new();
+            state.selected_addr = "watch".into();
+            let store = FsPersistStore::new(&dir.0);
+            let mut reads = 0;
+            drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, "watch", |op, _| {
+                if op == 4 { reads += 1; }
+            });
+            assert_eq!(reads, if round == 1 { 32 } else { 0 });
+            assert_eq!((watch.list_calls, watch.commits_received), (2 * round, 32 * round));
+            assert!(!state.syncing);
+        }
+    }
+
+    #[test]
+    fn review_retries_unsent_commit_after_reload_without_downloading_again() {
+        let stage = TempDir::new("commit-stage");
+        let dir = TempDir::new("commit-store");
+        let store = FsPersistStore::new(&dir.0);
+        let mut watch = MiniWatch::new(1, true);
+        let mut state = SyncState::new();
+        state.selected_addr = "watch".into();
+        let mut req = state.start_list_pass("watch".into(), String::new()).unwrap();
+        while wire::decode(&req).unwrap().opcode != 5 {
+            let resp = watch.handle(&req).unwrap();
+            let mut action = state.handle_incoming_frame("watch", &resp, &store, &stage.0);
+            if action == NextAction::StartNextTransfer {
+                action = state.begin_next_transfer(&store, &stage.0);
+            }
+            let NextAction::Send(_, bytes) = action else { panic!("unexpected {action:?}") };
+            req = bytes;
+        }
+        watch.simulate_export_restart();
+        let mut fresh = SyncState::new();
+        fresh.selected_addr = "watch".into();
+        let reloaded = FsPersistStore::new(&dir.0);
+        drive_sync_to_completion(&mut fresh, &mut watch, &reloaded, &stage.0, "watch", |op, _| {
+            assert_ne!(op, 4);
+        });
+        assert!(fresh.last_error.is_none());
+        assert!(watch.segments.is_empty());
+        assert_eq!(reloaded.list_segments().len(), 1);
+    }
+
+    #[test]
+    fn review_rejects_inconsistent_list_before_commit() {
+        let stage = TempDir::new("list-stage");
+        let dir = TempDir::new("list-store");
+        let store = FsPersistStore::new(&dir.0);
+        let mut watch = MiniWatch::new(1, true);
+        watch.segments[0].entry.bytes += 2;
+        let mut state = SyncState::new();
+        state.selected_addr = "watch".into();
+        drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, "watch", |op, _| {
+            assert_ne!(op, 5);
+        });
+        assert!(state.last_error.is_some());
+        assert!(store.list_segments().is_empty());
+    }
+
+    #[test]
+    fn review_corrupt_pcm_is_not_returned_from_cache_or_after_reload() {
+        let dir = TempDir::new("corrupt-pcm");
+        let store = FsPersistStore::new(&dir.0);
+        let id = [1; 16];
+        let mut seg = StoredSegment {
+            id, session: [2; 16], seq: 1, start_ms: 0, duration_ms: 4,
+            wav_bytes: make_wav(64, 1),
+        };
+        store.put_segment(seg.clone()).unwrap();
+        seg.wav_bytes[44] ^= 1;
+        assert!(store.put_segment(seg.clone()).is_err());
+        std::fs::write(dir.0.join(format!("{}.wav", hex_id(&id))), &seg.wav_bytes).unwrap();
+        assert!(store.get_segment(&id).is_none());
+        assert!(FsPersistStore::new(&dir.0).get_segment(&id).is_none());
+    }
+
+    #[test]
+    fn review_export_order_keeps_sessions_contiguous_across_clock_rollback() {
+        let dir = TempDir::new("order");
+        let store = FsPersistStore::new(&dir.0);
+        for (id, session, seq, start_ms) in [(1, 1, 1, 100), (2, 1, 2, 0), (3, 2, 1, 110), (4, 2, 2, 50)] {
+            store.put_segment(StoredSegment {
+                id: [id; 16], session: [session; 16], seq, start_ms, duration_ms: 4,
+                wav_bytes: make_wav(64, id.into()),
+            }).unwrap();
+        }
+        let rows = FsPersistStore::new(&dir.0).list_segments();
+        assert_eq!(rows.iter().map(|row| row.id[0]).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn review_sync_preserves_watch_order_across_sessions_and_clock_rollback() {
+        let dir = TempDir::new("sessions");
+        let stage = TempDir::new("sessions-stage");
+        let store = FsPersistStore::new(&dir.0);
+        let mut watch = MiniWatch::new(4, true);
+        for (idx, seg) in watch.segments.iter_mut().enumerate() {
+            let mut manifest = crate::manifest::parse(&seg.manifest_bytes, &seg.entry.id).unwrap();
+            manifest.start_ms = [100, 0, 50, 0][idx];
+            manifest.session = [if idx < 2 { 9 } else { 1 }; 16];
+            manifest.seq = (idx % 2 + 1) as u64;
+            manifest.segments[0].first = (manifest.seq - 1) * 64;
+            seg.entry.start_ms = manifest.start_ms;
+            seg.entry.session = manifest.session;
+            seg.entry.seq = manifest.seq;
+            seg.manifest_bytes = crate::manifest::encode(&manifest);
+            seg.manifest_hash = crate::storage::sha256(&seg.manifest_bytes);
+        }
+        let ids: Vec<_> = watch.segments.iter().map(|seg| seg.entry.id).collect();
+        let mut state = SyncState::new();
+        state.selected_addr = "watch".into();
+        drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, "watch", |_, _| {});
+        assert!(state.last_error.is_none());
+        assert!(watch.segments.is_empty());
+        let rows = FsPersistStore::new(&dir.0).export_rows().unwrap();
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn review_multi_wav_manifest_never_authorizes_partial_commit() {
+        let dir = TempDir::new("multi");
+        let stage = TempDir::new("multi-stage");
+        let store = FsPersistStore::new(&dir.0);
+        let mut watch = MiniWatch::new(1, true);
+        let seg = &mut watch.segments[0];
+        let mut manifest = crate::manifest::parse(&seg.manifest_bytes, &seg.entry.id).unwrap();
+        let mut second = manifest.segments[0].clone();
+        second.number = 2;
+        second.first = manifest.frames;
+        manifest.frames += second.frames;
+        manifest.segments.push(second);
+        seg.manifest_bytes = crate::manifest::encode(&manifest);
+        seg.manifest_hash = crate::storage::sha256(&seg.manifest_bytes);
+        let mut state = SyncState::new();
+        state.selected_addr = "watch".into();
+        drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, "watch", |op, _| {
+            assert!(!matches!(op, 4 | 5));
+        });
+        assert!(state.last_error.is_some());
+        assert!(store.summaries().is_empty());
+        assert_eq!(watch.segments.len(), 1);
+    }
+
+    #[test]
+    fn review_export_streams_whole_segments_and_fails_if_a_later_file_changes() {
+        let dir = TempDir::new("stream");
+        let store = FsPersistStore::new(&dir.0);
+        for seq in 1..=3 {
+            store.put_segment(StoredSegment {
+                id: [seq; 16], session: [8; 16], seq: seq.into(), start_ms: 0, duration_ms: 4,
+                wav_bytes: make_wav(64, seq.into()),
+            }).unwrap();
+        }
+        let parts: Vec<_> = stitched_parts(&store, store.export_rows().unwrap()).unwrap()
+            .collect::<Result<_, _>>().unwrap();
+        let mut expected = make_wav(192, 0);
+        for (i, samples) in expected[44..].chunks_mut(128).enumerate() {
+            samples.copy_from_slice(&make_wav(64, i as u16 + 1)[44..]);
+        }
+        assert_eq!(parts.concat(), expected);
+        let mut stream = stitched_parts(&store, store.export_rows().unwrap()).unwrap();
+        assert_eq!(stream.next().unwrap().unwrap().len(), 172);
+        std::fs::remove_file(dir.0.join(format!("{}.wav", hex_id(&[2; 16])))).unwrap();
+        assert!(stream.next().unwrap().is_err());
+        assert!(FsPersistStore::new(&dir.0).export_rows().is_err());
+    }
+
+    #[test]
+    fn review_wav_header_and_hex_reject_malformed_input() {
+        assert!(persist::decode_hex_16(&format!("aé{}", "0".repeat(29))).is_none());
+        let mut wav = make_wav(64, 1);
+        wav[40] ^= 2;
+        assert!(!persist::is_valid_wav(&wav));
+        assert!(persist::stitch_wav_segments(&[&wav]).is_err());
     }
 
     #[test]

@@ -58,24 +58,13 @@ pub async fn on_event(event_id: &str, payload: &str) {
         }
         _ => {
             if let Some(hex) = event_id.strip_prefix(EV_EXPORT_SEG_PREFIX) {
-                if let Some(id) = parse_hex_16(hex) {
+                if let Some(id) = persist::decode_hex_16(hex) {
                     sync::export_single_wav(id).await;
                     rerender();
                 }
             }
         }
     }
-}
-
-fn parse_hex_16(hex: &str) -> Option<[u8; 16]> {
-    if hex.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for i in 0..16 {
-        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
 }
 
 fn hex_16(id: &[u8; 16]) -> String {
@@ -242,7 +231,7 @@ fn build_page() -> View {
                             s.seq,
                             s.start_ms,
                             s.duration_ms,
-                            s.wav_bytes.len() as u64,
+                            s.wav_len as u64,
                         )))
                         .child(View::badge("Downloaded"))
                         .child(View::button(

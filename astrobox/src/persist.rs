@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -25,6 +25,13 @@ pub struct StoredSegment {
 /// Abstraction over plugin persistence across reloads.
 pub trait PersistStore: Send + Sync {
     fn put_segment(&self, seg: StoredSegment) -> Result<(), String>;
+    fn put_verified(&self, seg: StoredSegment, _manifest: [u8; 32]) -> Result<(), String> {
+        self.put_segment(seg)
+    }
+    fn verify_existing(&self, _id: &[u8; 16], _digest: &[u8; 32]) -> Result<(), String> {
+        Err("durable recording verification unavailable".into())
+    }
+    fn count(&self) -> usize { self.list_segments().len() }
     fn get_segment(&self, id: &[u8; 16]) -> Option<StoredSegment>;
     fn list_segments(&self) -> Vec<StoredSegment>;
     fn has_segment(&self, id: &[u8; 16]) -> bool;
@@ -81,7 +88,7 @@ impl PersistStore for SessionPersistStore {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct SegmentMeta {
     id_hex: String,
     session_hex: String,
@@ -89,14 +96,52 @@ struct SegmentMeta {
     start_ms: u64,
     duration_ms: u64,
     wav_len: usize,
+    #[serde(default)]
+    sha256: Option<[u8; 32]>,
+    #[serde(default, alias = "pending_manifest")]
+    manifest_digest: Option<[u8; 32]>,
+    #[serde(default)]
+    order: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentSummary {
+    pub id: [u8; 16],
+    pub session: [u8; 16],
+    pub seq: u64,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub wav_len: usize,
+    order: Option<u64>,
+    sha256: Option<[u8; 32]>,
+    manifest_digest: Option<[u8; 32]>,
+}
+
+type Index = BTreeMap<[u8; 16], SegmentSummary>;
+
+fn ordered_rows(index: &Index) -> Vec<SegmentSummary> {
+    // The watch enumerates sessions in seal order. Legacy metadata lacks that
+    // ordinal, so use the first available sequence's timestamp for each session.
+    let mut rows: Vec<_> = index.values().cloned().collect();
+    let mut sessions = BTreeMap::new();
+    for row in &rows {
+        let key = (row.seq, row.order, row.start_ms);
+        let first = sessions.entry(row.session).or_insert(key);
+        *first = (*first).min(key);
+    }
+    rows.sort_by_key(|row| {
+        let (_, order, start) = sessions[&row.session];
+        (order, start, row.session, row.seq)
+    });
+    rows
 }
 
 fn encode_hex_16(bytes: &[u8; 16]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
-    if hex.len() != 32 {
+pub(crate) fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 16];
@@ -106,8 +151,16 @@ fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+pub(crate) const MAX_SEGMENT_BYTES: usize = 256 * 1024;
+
 pub fn is_valid_wav(wav: &[u8]) -> bool {
-    wav.len() >= 44 && &wav[0..4] == b"RIFF" && &wav[8..12] == b"WAVE"
+    (46..=MAX_SEGMENT_BYTES).contains(&wav.len()) && wav.len() % 2 == 0
+        && &wav[..4] == b"RIFF" && &wav[4..8] == &((wav.len() - 8) as u32).to_le_bytes()
+        && &wav[8..16] == b"WAVEfmt " && wav[16..20] == 16u32.to_le_bytes()
+        && wav[20..22] == 1u16.to_le_bytes() && wav[22..24] == 1u16.to_le_bytes()
+        && wav[24..28] == 16_000u32.to_le_bytes() && wav[28..32] == 32_000u32.to_le_bytes()
+        && wav[32..34] == 2u16.to_le_bytes() && wav[34..36] == 16u16.to_le_bytes()
+        && &wav[36..40] == b"data" && wav[40..44] == ((wav.len() - 44) as u32).to_le_bytes()
 }
 
 /// 2020-01-01T00:00:00Z in Unix epoch milliseconds.
@@ -194,7 +247,7 @@ pub const DEFAULT_PERSIST_ROOT: &str = "/data/persist";
 /// WASI persistent `/data` directory (or a temporary directory in unit tests).
 pub struct FsPersistStore {
     root: PathBuf,
-    cache: Mutex<Option<BTreeMap<[u8; 16], StoredSegment>>>,
+    cache: Mutex<Option<Index>>,
 }
 
 impl FsPersistStore {
@@ -205,74 +258,118 @@ impl FsPersistStore {
         }
     }
 
-    fn load_from_disk(&self) -> BTreeMap<[u8; 16], StoredSegment> {
-        let mut map = BTreeMap::new();
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return map;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.ends_with(".meta.json") {
-                continue;
-            }
-            let Ok(meta_bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Ok(meta) = serde_json::from_slice::<SegmentMeta>(&meta_bytes) else {
-                continue;
-            };
-            let Some(id) = decode_hex_16(&meta.id_hex) else {
-                continue;
-            };
-            let Some(session) = decode_hex_16(&meta.session_hex) else {
-                continue;
-            };
-            let wav_path = self.root.join(format!("{}.wav", meta.id_hex));
-            let Ok(wav_bytes) = fs::read(&wav_path) else {
-                continue;
-            };
-            if wav_bytes.len() != meta.wav_len || !is_valid_wav(&wav_bytes) {
-                continue;
-            }
-            map.insert(
-                id,
-                StoredSegment {
-                    id,
-                    session,
-                    seq: meta.seq,
-                    start_ms: meta.start_ms,
-                    duration_ms: meta.duration_ms,
-                    wav_bytes,
-                },
-            );
+    fn read_meta(&self, id: &[u8; 16]) -> Result<SegmentMeta, String> {
+        let hex = encode_hex_16(id);
+        let path = self.root.join(format!("{hex}.meta.json"));
+        let file = fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        file.take(4097).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > 4096 {
+            return Err("oversized metadata".into());
         }
-        map
+        let meta: SegmentMeta = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if meta.id_hex != hex || meta.seq == 0 || meta.wav_len > MAX_SEGMENT_BYTES {
+            return Err(format!("invalid metadata for {hex}"));
+        }
+        Ok(meta)
     }
 
-    fn with_cache<R>(&self, f: impl FnOnce(&mut BTreeMap<[u8; 16], StoredSegment>) -> R) -> Result<R, String> {
+    fn read_segment(&self, id: &[u8; 16]) -> Result<(SegmentSummary, Vec<u8>), String> {
+        let meta = self.read_meta(id)?;
+        let session = decode_hex_16(&meta.session_hex).ok_or("invalid session")?;
+        let file = fs::File::open(self.root.join(format!("{}.wav", meta.id_hex))).map_err(|e| e.to_string())?;
+        let mut wav = Vec::with_capacity(meta.wav_len);
+        file.take(meta.wav_len as u64 + 1).read_to_end(&mut wav).map_err(|e| e.to_string())?;
+        if wav.len() != meta.wav_len || !is_valid_wav(&wav)
+            || meta.sha256.is_some_and(|hash| hash != crate::storage::sha256(&wav)) {
+            return Err(format!("corrupt WAV {}", meta.id_hex));
+        }
+        Ok((SegmentSummary {
+            id: *id, session, seq: meta.seq, start_ms: meta.start_ms, duration_ms: meta.duration_ms,
+            wav_len: meta.wav_len, order: meta.order, sha256: meta.sha256, manifest_digest: meta.manifest_digest,
+        }, wav))
+    }
+
+    fn load_from_disk(&self, strict: bool) -> Result<Index, String> {
+        let mut map = Index::new();
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(map),
+            Err(e) => return Err(e.to_string()),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(hex) = name.strip_suffix(".meta.json").or_else(|| name.strip_suffix(".wav")) else { continue };
+            let Some(id) = decode_hex_16(hex) else { continue };
+            if !map.contains_key(&id) {
+                match self.read_segment(&id) {
+                    Ok((row, _)) => { map.insert(id, row); }
+                    Err(e) if strict => return Err(format!("cannot export {hex}: {e}")),
+                    Err(_) => continue,
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn summaries(&self) -> Vec<SegmentSummary> {
+        self.with_cache(|map| ordered_rows(map)).unwrap_or_default()
+    }
+
+    pub(crate) fn export_rows(&self) -> Result<Vec<SegmentSummary>, String> {
+        let index = self.load_from_disk(true)?;
+        if !self.with_cache(|map| *map == index)? {
+            return Err("recording inventory changed; reload before exporting".into());
+        }
+        Ok(ordered_rows(&index))
+    }
+
+    pub(crate) fn export_wav(&self, expected: &SegmentSummary) -> Result<Vec<u8>, String> {
+        let (row, wav) = self.read_segment(&expected.id)?;
+        if row != *expected { return Err("recording changed during export".into()); }
+        Ok(wav)
+    }
+
+    fn with_cache<R>(&self, f: impl FnOnce(&mut Index) -> R) -> Result<R, String> {
         let mut guard = self
             .cache
             .lock()
             .map_err(|_| "persist lock poisoned".to_string())?;
         if guard.is_none() {
-            *guard = Some(self.load_from_disk());
+            *guard = Some(self.load_from_disk(false)?);
         }
         Ok(f(guard.as_mut().expect("cache initialized")))
     }
-}
 
-impl PersistStore for FsPersistStore {
-    fn put_segment(&self, seg: StoredSegment) -> Result<(), String> {
-        if !is_valid_wav(&seg.wav_bytes) {
+    fn write_meta(&self, meta: &SegmentMeta) -> Result<(), String> {
+        let path = self.root.join(format!("{}.meta.json", meta.id_hex));
+        let tmp = self.root.join(format!("{}.meta.json.tmp", meta.id_hex));
+        let bytes = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
+        atomic_write_file(&path, &tmp, &bytes)?;
+        self.sync_directory()
+    }
+
+    fn sync_directory(&self) -> Result<(), String> {
+        fs::File::open(&self.root).and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("sync persist dir: {e}"))
+    }
+
+    fn save(&self, seg: StoredSegment, manifest_digest: Option<[u8; 32]>) -> Result<(), String> {
+        if seg.seq == 0 || !is_valid_wav(&seg.wav_bytes) {
             return Err("invalid WAV segment".to_string());
         }
         fs::create_dir_all(&self.root)
             .map_err(|e| format!("create persist dir {} failed: {e}", self.root.display()))?;
 
         let id_hex = encode_hex_16(&seg.id);
+        let wav_path = self.root.join(format!("{id_hex}.wav"));
+        let meta_path = self.root.join(format!("{id_hex}.meta.json"));
+        let order = self.with_cache(|map| {
+            if let Some(old) = map.get(&seg.id) { return old.order; }
+            manifest_digest.map(|_| map.values().filter_map(|s| s.order).max().unwrap_or(0).saturating_add(1))
+        })?;
         let meta = SegmentMeta {
             id_hex: id_hex.clone(),
             session_hex: encode_hex_16(&seg.session),
@@ -280,42 +377,60 @@ impl PersistStore for FsPersistStore {
             start_ms: seg.start_ms,
             duration_ms: seg.duration_ms,
             wav_len: seg.wav_bytes.len(),
+            sha256: Some(crate::storage::sha256(&seg.wav_bytes)),
+            manifest_digest,
+            order,
         };
-        let meta_bytes =
-            serde_json::to_vec(&meta).map_err(|e| format!("serialize meta failed: {e}"))?;
-
-        let wav_path = self.root.join(format!("{id_hex}.wav"));
-        let wav_tmp = self.root.join(format!("{id_hex}.wav.tmp"));
-        atomic_write_file(&wav_path, &wav_tmp, &seg.wav_bytes)?;
-
-        let meta_path = self.root.join(format!("{id_hex}.meta.json"));
-        let meta_tmp = self.root.join(format!("{id_hex}.meta.json.tmp"));
-        atomic_write_file(&meta_path, &meta_tmp, &meta_bytes)?;
-
-        // Verify both durable files are present with expected size before acknowledging persistence.
-        let wav_disk_len = fs::metadata(&wav_path)
-            .map_err(|e| format!("verify {} failed: {e}", wav_path.display()))?
-            .len();
-        if wav_disk_len != seg.wav_bytes.len() as u64 || !meta_path.is_file() {
+        if meta_path.try_exists().map_err(|e| e.to_string())? && self.read_meta(&seg.id)? != meta {
+            return Err(format!("conflicting metadata for {id_hex}"));
+        }
+        if wav_path.try_exists().map_err(|e| e.to_string())? {
+            let file = fs::File::open(&wav_path).map_err(|e| e.to_string())?;
+            let mut existing = Vec::new();
+            file.take(meta.wav_len as u64 + 1).read_to_end(&mut existing).map_err(|e| e.to_string())?;
+            if existing != seg.wav_bytes { return Err(format!("conflicting WAV for {id_hex}")); }
+        } else {
+            atomic_write_file(&wav_path, &self.root.join(format!("{id_hex}.wav.tmp")), &seg.wav_bytes)?;
+        }
+        self.write_meta(&meta)?;
+        let (row, wav) = self.read_segment(&seg.id)?;
+        if self.read_meta(&seg.id)? != meta || wav != seg.wav_bytes {
             return Err(format!("verify persisted segment {id_hex} failed"));
         }
 
         self.with_cache(|map| {
-            map.insert(seg.id, seg);
+            map.insert(seg.id, row);
         })
     }
+}
+
+impl PersistStore for FsPersistStore {
+    fn put_segment(&self, seg: StoredSegment) -> Result<(), String> { self.save(seg, None) }
+
+    fn put_verified(&self, seg: StoredSegment, manifest: [u8; 32]) -> Result<(), String> {
+        self.save(seg, Some(manifest))
+    }
+
+    fn verify_existing(&self, id: &[u8; 16], digest: &[u8; 32]) -> Result<(), String> {
+        // A crash can leave the renamed files visible before the directory sync.
+        // Legacy copies predate manifest digests. The caller still compares the
+        // full WAV and recording metadata against the freshly selected manifest.
+        if self.read_meta(id)?.manifest_digest.is_some_and(|saved| saved != *digest) {
+            return Err("saved manifest changed".into());
+        }
+        self.sync_directory()
+    }
+
+    fn count(&self) -> usize { self.with_cache(|map| map.len()).unwrap_or_default() }
 
     fn get_segment(&self, id: &[u8; 16]) -> Option<StoredSegment> {
-        self.with_cache(|map| map.get(id).cloned()).ok().flatten()
+        let (row, wav_bytes) = self.read_segment(id).ok()?;
+        Some(StoredSegment { id: *id, session: row.session, seq: row.seq, start_ms: row.start_ms,
+            duration_ms: row.duration_ms, wav_bytes })
     }
 
     fn list_segments(&self) -> Vec<StoredSegment> {
-        self.with_cache(|map| {
-            let mut items: Vec<StoredSegment> = map.values().cloned().collect();
-            items.sort_by_key(|s| (s.start_ms, s.session, s.seq));
-            items
-        })
-        .unwrap_or_default()
+        self.summaries().iter().filter_map(|row| self.get_segment(&row.id)).collect()
     }
 
     fn has_segment(&self, id: &[u8; 16]) -> bool {
@@ -353,7 +468,7 @@ pub fn stitch_wav_segments(segments: &[&[u8]]) -> Result<Vec<u8>, String> {
     }
     let mut total_pcm: u32 = 0;
     for (idx, wav) in segments.iter().enumerate() {
-        if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        if !is_valid_wav(wav) {
             return Err(format!("segment {} is not a valid WAV", idx + 1));
         }
         let pcm_len = u32::try_from(wav.len() - 44).map_err(|_| "segment too large".to_string())?;
@@ -362,11 +477,13 @@ pub fn stitch_wav_segments(segments: &[&[u8]]) -> Result<Vec<u8>, String> {
             .ok_or_else(|| "stitched WAV exceeds 4 GiB".to_string())?;
     }
 
-    let mut out = Vec::with_capacity(44 + total_pcm as usize);
-    out.extend_from_slice(&segments[0][0..44]);
     let riff_size = 36u32
         .checked_add(total_pcm)
         .ok_or_else(|| "stitched WAV exceeds 4 GiB".to_string())?;
+    let capacity = (total_pcm as usize).checked_add(44).ok_or("WAV too large")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity).map_err(|_| "WAV too large")?;
+    out.extend_from_slice(&segments[0][0..44]);
     out[4..8].copy_from_slice(&riff_size.to_le_bytes());
     out[40..44].copy_from_slice(&total_pcm.to_le_bytes());
     for wav in segments {
@@ -385,6 +502,13 @@ mod tests {
         out[4..8].copy_from_slice(&((36 + pcm.len()) as u32).to_le_bytes());
         out[8..12].copy_from_slice(b"WAVE");
         out[12..16].copy_from_slice(b"fmt ");
+        out[16..20].copy_from_slice(&16u32.to_le_bytes());
+        out[20..22].copy_from_slice(&1u16.to_le_bytes());
+        out[22..24].copy_from_slice(&1u16.to_le_bytes());
+        out[24..28].copy_from_slice(&16_000u32.to_le_bytes());
+        out[28..32].copy_from_slice(&32_000u32.to_le_bytes());
+        out[32..34].copy_from_slice(&2u16.to_le_bytes());
+        out[34..36].copy_from_slice(&16u16.to_le_bytes());
         out[36..40].copy_from_slice(b"data");
         out[40..44].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
         out[44..].copy_from_slice(pcm);

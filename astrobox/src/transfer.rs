@@ -1657,6 +1657,17 @@ impl Transfer {
     #[allow(dead_code)]
     pub(crate) fn is_done(&self) -> bool { self.phase == Phase::Done }
     pub fn is_ready_to_commit(&self) -> bool { matches!(self.phase, Phase::Commit) }
+    pub(crate) fn selected_manifest(&self) -> Option<(&Manifest, [u8; 32])> {
+        Some((self.manifest.as_ref()?, self.hash?))
+    }
+    pub(crate) fn resume_verified_commit(&mut self) -> Result<(), &'static str> {
+        if self.phase != Phase::Read || self.pending.is_some() || self.index != 0 || self.offset != 0 {
+            return Err("invalid commit recovery state");
+        }
+        self.phase = Phase::Commit;
+        self.durable_persisted = true;
+        Ok(())
+    }
     pub fn confirm_durable_persist(&mut self) { self.durable_persisted = true; }
     #[allow(dead_code)]
     pub fn set_require_persist_ack(&mut self, require: bool) { self.require_persist_ack = require; }
