@@ -250,7 +250,7 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
     BUFFERED_PEAK = BUFFERED_PEAK.max(status.buffered_bytes as u32);
     LOW_SPACE = status.low_space_warning as u32;
 
-    if let Err(error) = pipe.poll_drain().and_then(|_| {
+    if let Err(error) = pipe.poll_drain_at((time.monotonic_ms)(ctx)).and_then(|_| {
         if TICKS % 10 == 0 { pipe.checkpoint_open()?; }
         Ok(())
     }) {
@@ -261,7 +261,10 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
     }
 
     if ELAPSED_MS >= LONGRUN_MS {
-        let _ = pipe.stop_and_finalize(REASON_NORMAL);
+        if let Err(error) = pipe.stop_and_finalize(REASON_NORMAL) {
+            DRAIN_ERR = drain_error_code(error);
+        }
+        DROPPED = pipe.status().dropped_bytes;
         finish(ctx, time, id);
         return;
     }
