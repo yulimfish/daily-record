@@ -8,6 +8,7 @@ static const uint32_t header[] = {
 };
 static uint16_t samples[1024];
 static int fd = -1;
+static int32_t active_timer = -1;
 static uint32_t origin, written, count, records[180][4];
 
 static int put(const struct canopus_context_v1 *c, const void *p, uint32_t n) {
@@ -47,7 +48,7 @@ static int drain(const struct canopus_context_v1 *c, uint32_t goal) {
 
 static void tick(const struct canopus_context_v1 *c, int32_t timer, void *unused) {
     (void)unused;
-    if (count >= 180) return;
+    if (timer != active_timer || count >= 180) return;
     uint32_t elapsed = c->time->monotonic_ms(c) - origin;
     uint32_t goal = elapsed >= (TOTAL + 31) / 32 ? TOTAL : elapsed * 32;
     uint32_t *row = records[count++];
@@ -58,23 +59,47 @@ static void tick(const struct canopus_context_v1 *c, int32_t timer, void *unused
     row[3] = c->time->monotonic_ms(c) - origin;
     if (rc || written == TOTAL || count == 180) {
         c->time->timer_stop(c, timer);
-        if (fd >= 0) c->fs->close(c, fd);
-        c->fs->write_all(c, "trace.bin", records, count * sizeof(records[0]));
+        if (fd >= 0) {
+            c->fs->close(c, fd);
+            fd = -1;
+        }
+        if (!rc && written != TOTAL) rc = -5;
+        int32_t size = (int32_t)(count * sizeof(records[0]));
+        if (c->fs->write_all(c, "trace.bin", records, size) != size && !rc) rc = -6;
         c->fs->write_all(c, "rc.bin", &rc, sizeof(rc));
     }
 }
+static int32_t stop(const struct canopus_context_v1 *c) {
+    if (active_timer >= 0) {
+        c->time->timer_stop(c, active_timer);
+        c->time->timer_destroy(c, active_timer);
+        active_timer = -1;
+    }
+    if (fd >= 0) {
+        c->fs->close(c, fd);
+        fd = -1;
+    }
+    return 0;
+}
 static int32_t start(const struct canopus_context_v1 *c) {
-    if (!canopus_services_has(c, CANOPUS_SVC_TIME, 2) || !c->fs || !c->display) return -1;
-    if (c->fs->exists(c, "open.tmp") || c->fs->exists(c, "0.wav")) return -2;
-    int id = c->time->timer_create(c, 250, 1, tick, 0);
-    if (id < 0 || c->time->timer_set_background(c, id, 1)) return -3;
+    if (!canopus_services_has(c, CANOPUS_SVC_TIME, 2) || !canopus_services_has(c, CANOPUS_SVC_FS, 1)
+        || !canopus_services_has(c, CANOPUS_SVC_DISPLAY, 1) || !c->time || !c->fs || !c->display) return -1;
+    if (active_timer >= 0) return 0;
+    if (c->fs->exists(c, "open.tmp") || c->fs->exists(c, "0.wav") || c->fs->exists(c, "1.wav")
+        || c->fs->exists(c, "2.wav") || c->fs->exists(c, "3.wav")) return -2;
+    written = count = 0;
+    active_timer = c->time->timer_create(c, 250, 1, tick, 0);
     origin = c->time->monotonic_ms(c);
-    return c->time->timer_start(c, id);
+    if (active_timer < 0 || c->time->timer_set_background(c, active_timer, 1) || c->time->timer_start(c, active_timer)) {
+        stop(c);
+        return -3;
+    }
+    return 0;
 }
 static int32_t noop(const struct canopus_context_v1 *c) { (void)c; return 0; }
 static int32_t query(struct canopus_status_writer_v1 *w) { (void)w; return 0; }
 static const struct canopus_module_descriptor_v1 descriptor = {
     sizeof(struct canopus_module_descriptor_v1), CANOPUS_ABI_MAJOR, CANOPUS_ABI_MINOR, 0,
-    "pcm179", "1.0.0", "synthetic-pcm", "portable-thumbv8m", noop, start, noop, noop, query, 0, 0
+    "pcm179", "1.0.0", "synthetic-pcm", "portable-thumbv8m", noop, start, stop, stop, query, 0, 0
 };
 CANOPUS_MODULE_ENTRY(descriptor)
