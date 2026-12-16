@@ -9,7 +9,13 @@
    reboot & reload -> verify config.bin survives & UI shows Sleep[Exp]: ON (ui_config_persisted.png).
 5. Anti-brick corrupt-files startup chaos test: inject corrupt config.bin, garbage session.bin,
    truncated 17B open.tmp, stale idx_99.tmp -> reboot & activate -> verify zero panic/boot-loop,
-   clean UI launch (ui_post_chaos.png), and Record -> Stop succeeds cleanly.
+    clean UI launch (ui_post_chaos.png), and Record -> Stop succeeds cleanly.
+6–7. Reboot with a valid DRS1 checkpoint and a damaged renamed WAV or oversized
+    index. Verify quarantine, preservation of prior audio and explicit restart.
+8. Reboot with different audio in open.tmp and the published WAV. Preserve both
+   and verify the recovered segment, interrupted End and next recording.
+9. Shut down Mirage while recording, without tapping Stop. Check that the next
+   boot recovers the exact checkpointed samples and leaves recording idle.
 """
 from __future__ import annotations
 
@@ -45,8 +51,10 @@ CARGO_TARGET = WORK / "cargo-target"
 DEVICE = f"Daily-Q66-AntiBrick-{os.getpid()}"
 
 sys.path.insert(0, str(RUN179 / "canopus/scripts/emu"))
+sys.path.insert(0, str(SCRIPT_DIR.parent))
 from emu_config import wake_panel  # noqa: E402
 from ui_pages import png_rows  # noqa: E402
+from verify_index import verify_index  # noqa: E402
 
 
 class Logger:
@@ -355,6 +363,7 @@ def validate_dri2_segment(raw: bytes, expected_wav_len: int, expected_wav_sha: s
     first_frame, frames, sr, ch, byte_len = struct.unpack("<QQIHQ", raw[29:59])
     wav_sha = raw[59:91].hex()
     reason = raw[91]
+    assert reason in range(5) and frames * 2 + 44 == expected_wav_len, f"{label}: invalid reason or frames"
     record_hash = raw[124:156]
     calc_hash = hashlib.sha256(raw[0:124]).digest()
     assert record_hash == calc_hash, f"{label}: DRI2 record_hash mismatch"
@@ -396,6 +405,168 @@ def validate_config_bin(raw: bytes, expected_sleep: bool, expected_autofree: boo
     assert sleep_on == expected_sleep, f"{label}: sleep_on={sleep_on}, expected {expected_sleep}"
     assert autofree_on == expected_autofree, f"{label}: autofree_on={autofree_on}, expected {expected_autofree}"
     return {"magic": "DRC1", "version": raw[4], "flags": flags, "sleep": sleep_on, "autofree": autofree_on}
+
+
+def verify_session(env, names, prefix, logger, *, end_reason=0):
+    root = '/canopus/m.daily_record'
+    directory = WORK / 'readback' / (prefix or ('interrupted' if end_reason else 'active'))
+    directory.mkdir(parents=True)
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        local = name[len(prefix):]
+        if not re.fullmatch(r'\d+\.wav|idx_\d+\.bin', local):
+            continue
+        raw = ctl_bytes(env, 'fs', 'get', DEVICE, 'nand_data', f'{root}/{name}')
+        assert len(raw) == names[name], f'{name}: short read'
+        (directory / local).write_bytes(raw)
+    count = len(list(directory.glob('*.wav')))
+    assert count > 0, f'{prefix}: missing recorded audio'
+    verify_index(directory, count, end_reason)
+    offset = 0
+    for seq in range(1, count + 1):
+        raw = (directory / f'{seq}.wav').read_bytes()
+        frames, _ = validate_wav(raw, f'{prefix}{seq}.wav')
+        assert all(v == i % 65536 for i, (v,) in enumerate(struct.iter_unpack('<H', raw[44:]), offset)), f'{prefix}{seq}.wav: PCM discontinuity'
+        offset += frames
+    logger.log(f'Checked {directory.name}: {count} WAVs, {offset} continuous frames, End={end_reason}.')
+    return directory
+
+
+def verify_checkpoint_faults(env, abstate, logger, previous_wav, previous_idx):
+    # Only mutate the disposable device created by this invocation, while stopped.
+    assert Path(env['MIRAGE_LIBRARY']).resolve() == (WORK / 'lib').resolve()
+    root = '/canopus/m.daily_record'
+
+    def get(name):
+        return ctl_bytes(env, 'fs', 'get', DEVICE, 'nand_data', f'{root}/{name}')
+
+    def put(name, data):
+        path = WORK / 'chaos_payloads' / name
+        path.write_bytes(data)
+        ctl(env, 'fs', 'put', DEVICE, 'nand_data', path, f'{root}/{name}')
+        assert get(name) == data, f'Fault injection failed for {name}'
+
+    for step, fault in [(6, 'short-wav'), (7, 'oversized-index'), (8, 'conflicting-wav')]:
+        names = fs_ls_dict(env, root)
+        assert names.get('idx_2.bin') == 94 and '2.wav' not in names
+        assert 'open.tmp' not in names and 'session.bin' not in names
+        assert get('1.wav') == previous_wav and get('idx_1.bin') == previous_idx
+        end = get('idx_2.bin')
+        assert end[28:30] == bytes([3, 0]) and end[30:62] == previous_idx[-32:]
+        assert hashlib.sha256(end[:-32]).digest() == end[-32:]
+        (WORK / f'{fault}-original-end.bin').write_bytes(end)
+        frames = (len(previous_wav) - 44) // 2
+        prefix = struct.pack('<4s16sIQQIH2x', b'DRS1', previous_idx[4:20], 2, frames, 4, 16000, 1)
+        checkpoint = prefix + hashlib.sha256(prefix).digest()
+        ctl(env, 'fs', 'rm', DEVICE, 'nand_data', f'{root}/idx_2.bin')
+        put('session.bin', checkpoint)
+        if step == 6:
+            tail = previous_wav[:17]
+            put('2.wav', tail)
+        elif step == 7:
+            tail = previous_wav[:48]
+            put('open.tmp', tail)
+            put('idx_2.bin', bytes(513))
+        else:
+            # Two valid PCM16 frames continue the preceding simulated ramp.
+            source = struct.pack('<HH', frames % 65536, (frames + 1) % 65536)
+            put('open.tmp', bytes(44) + source)
+            header = bytearray(previous_wav[:44])
+            struct.pack_into('<I', header, 4, 40)
+            struct.pack_into('<I', header, 40, 4)
+            expected = bytes(header) + source
+            tail = expected[:-1] + bytes([expected[-1] ^ 1])
+            put('2.wav', tail)
+
+        boot_and_reload(env, abstate, logger, fault)
+        open_daily_record_ui(env, logger, fault)
+        ctl(env, 'tap', DEVICE, 106, 346)
+        time.sleep(4)
+        shot = OUT_DIR / f'{fault}-recording.png'
+        ctl(env, 'screenshot', DEVICE, shot)
+        red, _, blue = pixel_rgb(shot, 106, 318)
+        assert red > 150 and red > blue + 50, f'{fault}: Record did not start'
+        ctl(env, 'tap', DEVICE, 106, 346)
+        time.sleep(3)
+        ctl(env, 'shutdown', DEVICE)
+        time.sleep(2)
+
+        names = fs_ls_dict(env, root)
+        assert not {'open.tmp', 'session.bin', 'session.tmp', 'rot.tmp', '2.wav'} & names.keys()
+        assert get(f'{step - 4}.pcm') == tail
+        if step < 8:
+            assert get(f'{step - 5}.bad') == checkpoint
+        else:
+            assert get('a5_2.wav') == expected
+            recovered = get('a5_idx_2.bin')
+            info = validate_dri2_segment(recovered, len(expected), hashlib.sha256(expected).hexdigest(), fault)
+            assert info['seq'] == 2 and info['first_frame'] == frames and info['reason'] == 1
+            assert recovered[:20] == previous_idx[:20] and recovered[92:124] == previous_idx[-32:]
+            interrupted = get('a5_idx_3.bin')
+            assert interrupted[:20] == recovered[:20] and interrupted[20:30] == struct.pack('<QBB', 3, 3, 1)
+            assert interrupted[30:62] == recovered[-32:] and hashlib.sha256(interrupted[:62]).digest() == interrupted[62:]
+        assert get(f'a{step - 3}_1.wav') == previous_wav
+        assert get(f'a{step - 3}_idx_1.bin') == previous_idx
+        wav, idx, end = get('1.wav'), get('idx_1.bin'), get('idx_2.bin')
+        count, digest = validate_wav(wav, fault)
+        meta = validate_dri2_segment(idx, len(wav), digest, fault)
+        assert meta['seq'] == 1 and meta['first_frame'] == 0 and meta['reason'] == 0
+        assert idx[4:20] != previous_idx[4:20] and idx[92:124] == bytes(32)
+        assert end[:20] == idx[:20] and end[20:30] == struct.pack('<QBB', 2, 3, 0)
+        assert end[30:62] == idx[-32:] and hashlib.sha256(end[:62]).digest() == end[62:]
+        assert all(sample == i % 65536 for i, (sample,) in enumerate(struct.iter_unpack('<H', wav[44:])))
+        logger.log(f'PASS Step {step}: {fault}, verified checkpoint handling, tail and prior WAV; new recording {count} frames, normal End.')
+        previous_wav, previous_idx = wav, idx
+
+
+def verify_recording_interruption(env, abstate, logger):
+    root = '/canopus/m.daily_record'
+    boot_and_reload(env, abstate, logger, 'before-interruption')
+    open_daily_record_ui(env, logger, 'before-interruption')
+    ctl(env, 'tap', DEVICE, 106, 346)
+    for _ in range(3):
+        time.sleep(4.5)
+        ctl(env, 'tap', DEVICE, 106, 30)
+    shot = OUT_DIR / 'before-interruption.png'
+    ctl(env, 'screenshot', DEVICE, shot)
+    red, _, blue = pixel_rgb(shot, 106, 318)
+    assert red > 150 and red > blue + 50, 'Recording stopped before interruption'
+    # QEMU exits without the app finalizing its session. This is not a physical power cut.
+    ctl(env, 'shutdown', DEVICE)
+    before = fs_ls_dict(env, root)
+    assert {'session.bin', 'open.tmp'} <= before.keys(), 'Missing live recording checkpoint'
+    meta = ctl_bytes(env, 'fs', 'get', DEVICE, 'nand_data', f'{root}/session.bin')
+    tail = ctl_bytes(env, 'fs', 'get', DEVICE, 'nand_data', f'{root}/open.tmp')
+    assert len(meta) == 80 and meta[:4] == b'DRS1' and hashlib.sha256(meta[:48]).digest() == meta[48:]
+    seq, first, length, rate, channels = struct.unpack_from('<IQQIH', meta, 20)
+    assert seq >= 2 and first == (seq - 1) * 131050 and (rate, channels) == (16000, 1)
+    assert meta[46:48] == bytes(2) and f'{seq}.wav' not in before
+    sealed = [ctl_bytes(env, 'fs', 'get', DEVICE, 'nand_data', f'{root}/{n}.wav') for n in range(1, seq)]
+    assert length > 0 and length % 2 == 0 and 44 + length <= len(tail) == before['open.tmp']
+    (WORK / 'interrupted-session.bin').write_bytes(meta)
+    (WORK / 'interrupted-open.tmp').write_bytes(tail)
+    boot_and_reload(env, abstate, logger, 'after-interruption')
+    open_daily_record_ui(env, logger, 'after-interruption')
+    shot = OUT_DIR / 'after-interruption.png'
+    ctl(env, 'screenshot', DEVICE, shot)
+    red, _, blue = pixel_rgb(shot, 106, 318)
+    assert blue > 150 and blue > red + 50, 'Unexpected automatic recording after reboot'
+    ctl(env, 'shutdown', DEVICE)
+    after = fs_ls_dict(env, root)
+    assert not {'open.tmp', 'session.bin', 'session.tmp', 'rot.tmp'} & after.keys()
+    directory = verify_session(env, after, '', logger, end_reason=1)
+    assert len(list(directory.glob('*.wav'))) == seq
+    for n, original in enumerate(sealed, 1):
+        assert (directory / f'{n}.wav').read_bytes() == original, f'{n}.wav changed during recovery'
+    idx = (directory / f'idx_{seq}.bin').read_bytes()
+    assert idx[4:20] == meta[4:20] and idx[91] == 1
+    assert (directory / f'{seq}.wav').read_bytes()[44:] == tail[44:44 + length]
+    if len(tail) > 44 + length:
+        preserved = [name for name in after.keys() - before.keys() if name.endswith('.pcm')]
+        assert len(preserved) == 1
+        assert ctl_bytes(env, 'fs', 'get', DEVICE, 'nand_data', f'{root}/{preserved[0]}') == tail
+    logger.log(f'PASS Step 9: recording interrupted, recovered {length // 2} frames in WAV {seq}, idle after reboot.')
 
 
 def main() -> int:
@@ -719,7 +890,11 @@ def main() -> int:
             f"new recording 1.wav ({len(s3_wav)} B, {s3_frames} frames, sid={s3_dri['session_id'][:12]}..., times={s3_st}) "
             f"and archived a1/a2 coexist cleanly!"
         )
-        logger.log("=== ALL 5 VERIFICATION STEPS PASSED ===")
+        for prefix in ('a1_', 'a2_', ''):
+            verify_session(env, files_post_chaos, prefix, logger)
+        verify_checkpoint_faults(env, abstate, logger, s3_wav, s3_idx)
+        verify_recording_interruption(env, abstate, logger)
+        logger.log("=== ALL 9 VERIFICATION STEPS PASSED ===")
         passed = True
         return 0
     finally:
