@@ -11,6 +11,7 @@ Use only Q66CN 4.100.179, isolated Mirage storage and synthetic audio. See [curr
 - [x] Exercise manual recording, archive rotation, preferences, corrupt startup files and denial of export in the production module on Mirage. Test low space and injected sleep/wake separately with probes.
 - [x] Verify conflicting WAV preservation and recording interruption across emulator restart. Fix the stale recovery subtitle and compare all four manual retry outcomes on Mirage.
 - [x] Verify a synthetic test peer with the real AstroBox-NG plugin host, including persisted WAV digests, reload and explicit reclamation. Keep production export denied while the peer identity cannot be verified.
+- [x] Test an empty archive with an interrupted cleanup prefix and duplicate archived sessions on Mirage. Confirm the host reports LIST error 8 and both copies survive with AutoFree enabled.
 - [ ] Verify authenticated production transfer and the native save dialog once their prerequisites are available.
 - [ ] Establish hardware evidence for microphone release, thermal behavior, power use, interrupted writes and wireless reliability before recommending deployment.
 
