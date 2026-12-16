@@ -33,7 +33,7 @@ static RESIDENT: AtomicBool = AtomicBool::new(false);
 static EXPORT_ENABLED: AtomicBool = AtomicBool::new(false);
 static EXPORT_GEN: AtomicU32 = AtomicU32::new(1);
 static SLEEP_PAUSE_EXPERIMENTAL: AtomicBool = AtomicBool::new(false);
-static AUTO_FREE_AFTER_SYNC: AtomicBool = AtomicBool::new(true);
+static AUTO_FREE_AFTER_SYNC: AtomicBool = AtomicBool::new(false);
 static SESSION_SEQ: AtomicU32 = AtomicU32::new(1);
 // 0 available, -38 unavailable; failures from listen are retained verbatim.
 static CONNECT_STATUS: AtomicI32 = AtomicI32::new(-38);
@@ -145,7 +145,17 @@ pub(crate) fn next_export_ui_state(
 }
 
 /// Gate watch-side CanopusConnect export on explicit local user consent/toggle.
+fn synthetic_peer_enabled() -> bool {
+    cfg!(feature = "mirage-test-peer")
+        && (cfg!(test) || option_env!("DAILY_RECORD_MIRAGE_FIXTURE") == Some("1"))
+}
+
 pub fn set_export_enabled(enabled: bool) {
+    // Connect v1 exposes listener presence but no authenticated plugin identity.
+    if enabled && !synthetic_peer_enabled() {
+        ui::set_export_state(ui::ExportUiState::Denied);
+        return;
+    }
     EXPORT_GEN.fetch_add(1, Ordering::AcqRel);
     EXPORT_ENABLED.store(enabled, Ordering::Release);
     if enabled {
@@ -168,20 +178,16 @@ pub fn is_export_enabled() -> bool {
     EXPORT_ENABLED.load(Ordering::Acquire)
 }
 
-fn persist_watch_config(ctx: *const ContextV1) {
-    if ctx.is_null() {
-        return;
-    }
-    if let Some(c) = context(ctx) {
-        if unsafe { services_has(ctx, SVC_FS, 1) } && !c.fs.is_null() {
-            let cfs = storage::CanopusFs::new(ctx, c.fs);
-            let cfg = config::WatchConfig {
-                sleep_pause_experimental: is_sleep_pause_enabled(),
-                auto_free_after_sync: is_auto_free_enabled(),
-            };
-            let _ = cfg.save(&cfs);
-        }
-    }
+fn persist_watch_config(ctx: *const ContextV1, sleep: bool, reclaim: bool) -> bool {
+    let Some(c) = context(ctx) else { return false; };
+    let cfg = config::WatchConfig {
+        sleep_pause_experimental: sleep,
+        auto_free_after_sync: reclaim,
+    };
+    let saved = unsafe { services_has(ctx, SVC_FS, 1) } && !c.fs.is_null()
+        && cfg.save(&storage::CanopusFs::new(ctx, c.fs)).is_ok();
+    if !saved { unsafe { log_info(ctx, b"daily_record: config save failed\0"); } }
+    saved
 }
 
 pub fn is_sleep_pause_enabled() -> bool {
@@ -189,8 +195,8 @@ pub fn is_sleep_pause_enabled() -> bool {
 }
 
 pub fn set_sleep_pause_enabled(ctx: *const ContextV1, enabled: bool) {
+    if !persist_watch_config(ctx, enabled, is_auto_free_enabled()) { return; }
     SLEEP_PAUSE_EXPERIMENTAL.store(enabled, Ordering::Release);
-    persist_watch_config(ctx);
     if !enabled {
         unsafe {
             (*core::ptr::addr_of_mut!(SLEEP_CTRL)).reset();
@@ -208,8 +214,12 @@ pub fn is_auto_free_enabled() -> bool {
 }
 
 pub fn set_auto_free_enabled(ctx: *const ContextV1, enabled: bool) {
+    if !persist_watch_config(ctx, is_sleep_pause_enabled(), enabled) {
+        // A failed opt-out must also block the current export session.
+        if !enabled { set_export_enabled(false); }
+        return;
+    }
     AUTO_FREE_AFTER_SYNC.store(enabled, Ordering::Release);
-    persist_watch_config(ctx);
 }
 
 /// Returns true when an all-day recording session is active, including while paused for sleep.
@@ -291,7 +301,7 @@ pub extern "C" fn canopus_mod_prepare(ctx: *const ContextV1) -> i32 {
     EXPORT_ENABLED.store(false, Ordering::Release);
     EXPORT_GEN.fetch_add(1, Ordering::AcqRel);
     SLEEP_PAUSE_EXPERIMENTAL.store(false, Ordering::Release);
-    AUTO_FREE_AFTER_SYNC.store(true, Ordering::Release);
+    AUTO_FREE_AFTER_SYNC.store(false, Ordering::Release);
     CONNECT_STATUS.store(-38, Ordering::Release);
     TIMER_ID.store(-1, Ordering::Release);
     CHECKPOINT_TICKS.store(0, Ordering::Release);
@@ -385,13 +395,13 @@ pub(crate) fn evaluate_sleep_tick<S: sleep::SleepSource>(
         };
     }
     match ctrl.poll() {
-        Ok(sleep::SleepTransition::EnteredSleep(_)) if pipeline_running => {
+        Ok(_) if pipeline_running && ctrl.is_sleeping() => {
             SleepTickAction::PauseForSleep
         }
         Ok(sleep::SleepTransition::WokeUp(_)) if paused_for_sleep => {
             SleepTickAction::ResumeFromSleep
         }
-        Ok(_) if paused_for_sleep && !ctrl.is_sleeping() => {
+        Ok(_) if paused_for_sleep && ctrl.last_status() == sleep::SleepStatus::Awake => {
             SleepTickAction::ResumeFromSleep
         }
         _ => SleepTickAction::None,
@@ -482,12 +492,24 @@ unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void
     if !ACTIVE.load(Ordering::Acquire) || TIMER_ID.load(Ordering::Acquire) != id {
         return;
     }
+    if !has_active_recording() {
+        // The owner may have stopped from the UI between ticks.
+        if let Some(c) = context(ctx) {
+            ((*c.time).timer_stop)(ctx, id);
+        }
+        return;
+    }
     handle_sleep_tick(ctx);
     let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
     if !pipe.is_running() {
         return;
     }
-    if let Err(err) = pipe.poll_drain() {
+    let drained = pipe.poll_drain().and_then(|_| {
+        let ticks = CHECKPOINT_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if ticks % 20 == 0 { pipe.checkpoint_open()?; }
+        Ok(())
+    });
+    if let Err(err) = drained {
         let reason = match err {
             capture_pipeline::PipelineError::OutOfSpace => {
                 daily_record_core::segment_index::REASON_NO_SPACE
@@ -507,12 +529,32 @@ unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void
                 ((*c.log).info)(ctx, b"daily_record: capture stopped on drain/space error\0".as_ptr().cast());
             }
         }
-        return;
     }
-    let ticks = CHECKPOINT_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    if ticks % 20 == 0 {
-        let _ = pipe.checkpoint_open();
+}
+
+fn start_drain_timer(ctx: *const ContextV1, c: &CanopusContext) -> bool {
+    if !unsafe { services_has(ctx, SVC_TIME, 2) } || c.time.is_null() {
+        return false;
     }
+    unsafe {
+        let time = &*c.time;
+        let mut id = TIMER_ID.load(Ordering::Acquire);
+        if id < 0 {
+            id = (time.timer_create)(ctx, 50, 1, on_timer, null_mut());
+            if id < 0 { return false; }
+            if (time.timer_set_background)(ctx, id, 1) != 0 {
+                (time.timer_destroy)(ctx, id);
+                return false;
+            }
+            TIMER_ID.store(id, Ordering::Release);
+        }
+        if (time.timer_start)(ctx, id) != 0 {
+            TIMER_ID.store(-1, Ordering::Release);
+            (time.timer_destroy)(ctx, id);
+            return false;
+        }
+    }
+    true
 }
 
 /// Starts a recording session on the owner task (ready for UI/control entrypoint).
@@ -525,6 +567,16 @@ pub fn start_recording(ctx: *const ContextV1, session_id: [u8; 16]) -> Result<()
     };
     if !unsafe { services_has(ctx, SVC_FS, 1) } || c.fs.is_null() {
         return Err(capture_pipeline::PipelineError::SinkIo);
+    }
+    if !ACTIVE.load(Ordering::Acquire) || !start_drain_timer(ctx, c) {
+        return Err(capture_pipeline::PipelineError::NotRunning);
+    }
+    if startup_recovery_code() == 3 {
+        // A corrupt marker may already have been quarantined. Retry on explicit
+        // Record, but never rotate over a still-failing recovery.
+        let recovered = storage::recover_pending_session(&storage::CanopusFs::new(ctx, c.fs))
+            .map_err(|_| capture_pipeline::PipelineError::SinkIo)?;
+        STARTUP_RECOVERY.store(recovery_code(recovered), Ordering::Release);
     }
     unsafe {
         *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = Some(session_id);
@@ -593,6 +645,14 @@ pub fn startup_recovery_code() -> u32 {
     STARTUP_RECOVERY.load(Ordering::Acquire)
 }
 
+fn recovery_code(outcome: storage::StartupRecovery) -> u32 {
+    match outcome {
+        storage::StartupRecovery::Clean => 0,
+        storage::StartupRecovery::Recovered { .. } => 1,
+        storage::StartupRecovery::ClosedWithoutOpenTail => 2,
+    }
+}
+
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
     if ctx.is_null() { return -22; }
     #[cfg(feature = "device")]
@@ -608,32 +668,17 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             let cfg = config::WatchConfig::load(&cfs);
             SLEEP_PAUSE_EXPERIMENTAL.store(cfg.sleep_pause_experimental, Ordering::Release);
             AUTO_FREE_AFTER_SYNC.store(cfg.auto_free_after_sync, Ordering::Release);
-            let rec_code = match storage::recover_pending_session(&cfs) {
-                Ok(storage::StartupRecovery::Clean) => 0,
-                Ok(storage::StartupRecovery::Recovered { .. }) => 1,
-                Ok(storage::StartupRecovery::ClosedWithoutOpenTail) => 2,
-                Err(_) => 3,
-            };
+            let rec_code = storage::recover_pending_session(&cfs).map(recovery_code).unwrap_or(3);
             STARTUP_RECOVERY.store(rec_code, Ordering::Release);
-        }
-        if unsafe { services_has(ctx, SVC_TIME, 2) } && !c.time.is_null() {
-            let tid = unsafe { ((*c.time).timer_create)(ctx, 50, 1, on_timer, null_mut()) };
-            if tid >= 0 {
-                let bg = unsafe { ((*c.time).timer_set_background)(ctx, tid, 1) };
-                let st = unsafe { ((*c.time).timer_start)(ctx, tid) };
-                if bg == 0 && st == 0 {
-                    TIMER_ID.store(tid, Ordering::Release);
-                } else {
-                    unsafe { ((*c.time).timer_destroy)(ctx, tid) };
-                }
-            }
         }
         let status = if unsafe { services_has(ctx, SVC_CONNECT, 1) } && !c.connect.is_null() {
             unsafe { ((*c.connect).listen)(ctx, Some(on_message), core::ptr::null_mut()) }
         } else { -38 };
         CONNECT_STATUS.store(status, Ordering::Release);
         if unsafe { services_has(ctx, SVC_LOG, 1) } && !c.log.is_null() {
-            let message: &[u8] = if status == 0 {
+            let message: &[u8] = if status == 0 && synthetic_peer_enabled() {
+                b"daily_record: synthetic Mirage peer only\0"
+            } else if status == 0 {
                 b"E_PEER_UNVERIFIED: sensitive transfer disabled\0"
             } else {
                 b"E_CONNECT_UNAVAILABLE: plugin transfer unavailable\0"
@@ -660,13 +705,11 @@ unsafe extern "C" fn on_message(ctx: *const ContextV1, kind: u32, data: *const c
     let input = core::slice::from_raw_parts(data.cast::<u8>(), len as usize);
     // SAFETY: Canopus serializes module callbacks on its owner task; this is
     // the only access to ENDPOINT and SNAPSHOT_STORE after activation.
-    if EXPORT_ENABLED.load(Ordering::Acquire) && services_has(ctx, SVC_FS, 1) && !c.fs.is_null() {
+    if synthetic_peer_enabled() && EXPORT_ENABLED.load(Ordering::Acquire)
+        && services_has(ctx, SVC_FS, 1) && !c.fs.is_null()
+        && services_has(ctx, SVC_TIME, 1) && !c.time.is_null() {
         let cfs = storage::CanopusFs::new(ctx, c.fs);
-        let now_ms = if services_has(ctx, SVC_TIME, 1) && !c.time.is_null() {
-            ((*c.time).monotonic_ms)(ctx) as u64
-        } else {
-            0
-        };
+        let now_ms = ((*c.time).monotonic_ms)(ctx) as u64;
         let gen = EXPORT_GEN.load(Ordering::Acquire) as u64;
         let peer = consent::Identity {
             device: [0x44; 16],
@@ -704,7 +747,9 @@ unsafe extern "C" fn on_message(ctx: *const ContextV1, kind: u32, data: *const c
             last_send_rc: 0,
         };
         (*core::ptr::addr_of_mut!(ENDPOINT)).on_message(&mut UnverifiedBackend, &mut transport, None, kind, input);
-        ui::set_export_state(ui::ExportUiState::Idle);
+        if ui::export_state() != ui::ExportUiState::Denied {
+            ui::set_export_state(ui::ExportUiState::Idle);
+        }
     }
 }
 
@@ -717,7 +762,8 @@ extern "C" fn query(w: *mut StatusWriterV1) -> i32 {
         || !unsafe { status_put_u32(w, ACTIVE.load(Ordering::Acquire) as u32) }
         || !unsafe { status_put_u32(w, RESIDENT.load(Ordering::Acquire) as u32) }
         || !unsafe { status_put_u32(w, CONNECT_STATUS.load(Ordering::Acquire) as u32) }
-        || !unsafe { status_put_u32(w, 1) } // direct mic + statfs pipeline ready
+        || !unsafe { status_put_u32(w, (ACTIVE.load(Ordering::Acquire)
+            && TIMER_ID.load(Ordering::Acquire) >= 0 && startup_recovery_code() != 3) as u32) }
         || !unsafe { status_put_u32(w, st.running as u32) }
         || !unsafe { status_put_u32(w, STARTUP_RECOVERY.load(Ordering::Acquire)) }
         || !unsafe { status_put_u32(w, st.persisted_frames as u32) } {
@@ -872,7 +918,7 @@ mod tests {
 
         // Defaults after prepare
         assert!(!is_sleep_pause_enabled());
-        assert!(is_auto_free_enabled());
+        assert!(!is_auto_free_enabled());
         assert!(!is_export_enabled());
         assert!(!has_active_recording());
         assert!(!ui::sleep_paused());
@@ -880,26 +926,34 @@ mod tests {
 
         // Export toggle updates UI export state
         set_export_enabled(true);
-        assert!(is_export_enabled());
-        assert_eq!(ui::export_state(), ui::ExportUiState::AwaitingConsent);
+        if cfg!(feature = "mirage-test-peer") {
+            assert!(is_export_enabled());
+            assert_eq!(ui::export_state(), ui::ExportUiState::AwaitingConsent);
+        } else {
+            assert!(!is_export_enabled());
+            assert_eq!(ui::export_state(), ui::ExportUiState::Denied);
+        }
         set_export_enabled(false);
         assert!(!is_export_enabled());
         assert_eq!(ui::export_state(), ui::ExportUiState::Idle);
 
-        // Auto-free toggle updates atomic state
+        // A missing filesystem must never enable reclamation.
         set_auto_free_enabled(core::ptr::null(), false);
         assert!(!is_auto_free_enabled());
         set_auto_free_enabled(core::ptr::null(), true);
-        assert!(is_auto_free_enabled());
+        assert!(!is_auto_free_enabled());
 
         // Turning OFF sleep pause while PAUSED_FOR_SLEEP clears pause & UI hook immediately
-        set_sleep_pause_enabled(core::ptr::null(), true);
+        let (services, mut ctx) = make_mock_context();
+        ctx.services = core::ptr::from_ref(&services).cast();
+        let ptr = core::ptr::from_ref(&ctx).cast();
+        set_sleep_pause_enabled(ptr, true);
         assert!(is_sleep_pause_enabled());
         PAUSED_FOR_SLEEP.store(true, Ordering::Release);
         ui::set_sleep_paused(true);
         assert!(has_active_recording());
 
-        set_sleep_pause_enabled(core::ptr::null(), false);
+        set_sleep_pause_enabled(ptr, false);
         assert!(!is_sleep_pause_enabled());
         assert!(!PAUSED_FOR_SLEEP.load(Ordering::Acquire));
         assert!(!ui::sleep_paused());
@@ -1084,15 +1138,14 @@ mod tests {
         assert_eq!(canopus_mod_prepare(core::ptr::null()), 0);
 
         // Simulate recording started while sleeping (PAUSED_FOR_SLEEP = true, ACTIVE_SESSION_ID = Some)
-        set_sleep_pause_enabled(core::ptr::null(), true);
         unsafe { *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = Some([0x77; 16]); }
         PAUSED_FOR_SLEEP.store(true, Ordering::Release);
         ui::set_sleep_paused(true);
         assert!(has_active_recording());
 
-        // Turning sleep pause OFF with null ctx causes deferred start_recording to fail:
+        // Resuming with null ctx causes deferred start_recording to fail:
         // must clear pause, clear ACTIVE_SESSION_ID, and surface RecordingUiState::Error (no zombie Recording).
-        set_sleep_pause_enabled(core::ptr::null(), false);
+        assert!(unsafe { resume_from_sleep_pause(core::ptr::null()) }.is_err());
         assert!(!PAUSED_FOR_SLEEP.load(Ordering::Acquire));
         assert!(!ui::sleep_paused());
         assert!(!has_active_recording());
@@ -1411,6 +1464,22 @@ mod tests {
     }
 
     #[test]
+    fn missing_drain_timer_rejects_start_before_touching_storage() {
+        let _guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        MOCK_VFS.with(|c| *c.borrow_mut() = MockVfsState::new());
+        let (mut services, mut ctx) = make_mock_context();
+        services.group_version[SVC_TIME as usize] = 2;
+        ctx.services = core::ptr::from_ref(&services).cast();
+        let ptr = core::ptr::from_ref(&ctx).cast();
+        assert_eq!(canopus_mod_prepare(ptr), 0);
+        assert_eq!(activate(ptr), 0);
+        let result = start_recording(ptr, [7; 16]);
+        let _ = canopus_mod_stop(ptr);
+        assert_eq!(result, Err(capture_pipeline::PipelineError::NotRunning));
+        assert!(MOCK_VFS.with(|c| c.borrow().files.is_empty()));
+    }
+
+    #[test]
     fn activate_loads_config_and_toggles_persist_via_canopus_fs_vtable() {
         let _guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         MOCK_VFS.with(|c| *c.borrow_mut() = MockVfsState::new());
@@ -1422,11 +1491,11 @@ mod tests {
         assert_eq!(activate(ctx_ptr), 0);
         // Missing config.bin -> defaults
         assert!(!is_sleep_pause_enabled());
-        assert!(is_auto_free_enabled());
+        assert!(!is_auto_free_enabled());
 
         // Toggle both settings -> persists config.bin through CanopusFsObj
         set_sleep_pause_enabled(ctx_ptr, true);
-        set_auto_free_enabled(ctx_ptr, false);
+        set_auto_free_enabled(ctx_ptr, true);
         assert!(MOCK_VFS.with(|c| c.borrow().files.contains_key("config.bin")));
         assert!(!MOCK_VFS.with(|c| c.borrow().files.contains_key("config.tmp")));
 
@@ -1434,10 +1503,10 @@ mod tests {
         let _ = canopus_mod_stop(ctx_ptr);
         assert_eq!(canopus_mod_prepare(ctx_ptr), 0);
         assert!(!is_sleep_pause_enabled());
-        assert!(is_auto_free_enabled());
+        assert!(!is_auto_free_enabled());
         assert_eq!(activate(ctx_ptr), 0);
         assert!(is_sleep_pause_enabled());
-        assert!(!is_auto_free_enabled());
+        assert!(is_auto_free_enabled());
 
         // Corrupt config.bin -> activate safely falls back to defaults without panicking
         MOCK_VFS.with(|c| {
@@ -1447,7 +1516,7 @@ mod tests {
         assert_eq!(canopus_mod_prepare(ctx_ptr), 0);
         assert_eq!(activate(ctx_ptr), 0);
         assert!(!is_sleep_pause_enabled());
-        assert!(is_auto_free_enabled());
+        assert!(!is_auto_free_enabled());
 
         let _ = canopus_mod_stop(ctx_ptr);
     }
@@ -1511,10 +1580,9 @@ mod tests {
 
         assert_eq!(pending_wav_count(ctx_ptr), 1);
 
-        // Enable export (auto_free_after_sync is true by default)
+        // Export and destructive reclamation require distinct decisions.
+        set_auto_free_enabled(ctx_ptr, true);
         set_export_enabled(true);
-        assert_eq!(ui::export_state(), ui::ExportUiState::AwaitingConsent);
-
         let send_req = |op: u8, req: u32, seg: u32, off: u32, payload: &[u8]| -> std::vec::Vec<u8> {
             let mut frame = [0u8; 480];
             let n = protocol::encode(op, 7, req, seg, off, payload, &mut frame).unwrap();
@@ -1528,6 +1596,14 @@ mod tests {
         // 1. HELLO
         let r1 = send_req(1, 1, 0, 0, &[0x83, 1, 0x19, 1, 0xc0, 1]);
         assert_eq!(r1[3], 129);
+        if !cfg!(feature = "mirage-test-peer") {
+            assert_eq!(ui::export_state(), ui::ExportUiState::Denied);
+            let denied = send_req(2, 2, 0, 0, &[0x81, 0]);
+            assert_eq!(denied[3], 255);
+            assert_eq!(pending_wav_count(ctx_ptr), 1);
+            let _ = canopus_mod_stop(ctx_ptr);
+            return;
+        }
         assert_eq!(ui::export_state(), ui::ExportUiState::AwaitingConsent);
 
         // 2. LIST -> Transferring

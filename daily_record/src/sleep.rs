@@ -147,6 +147,9 @@ impl<S: SleepSource> SleepController<S> {
     pub fn poll(&mut self) -> Result<SleepTransition, SleepError> {
         let status = self.source.probe()?;
         self.last_status = status;
+        if status == SleepStatus::Unknown {
+            return Ok(SleepTransition::None);
+        }
         let now_sleeping = status.is_sleeping();
         let transition = match (self.sleeping, now_sleeping) {
             (false, true) => SleepTransition::EnteredSleep(status),
@@ -228,6 +231,9 @@ mod tests {
         assert!(ctrl.is_sleeping());
 
         // Waking up emits WokeUp.
+        ctrl.source.set(Ok(SleepStatus::Unknown));
+        assert_eq!(ctrl.poll(), Ok(SleepTransition::None));
+        assert!(ctrl.is_sleeping());
         ctrl.source.set(Ok(SleepStatus::Awake));
         assert_eq!(
             ctrl.poll(),

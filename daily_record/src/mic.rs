@@ -94,7 +94,7 @@ pub struct NuttxAudioCfg {
 pub type AfStreamHandler = unsafe extern "C" fn(buf: *mut u8, len: u32) -> u32;
 
 /// Lock-free single-producer (af_thread) / single-consumer (Canopus owner task) ring buffer.
-pub struct SpscRing<const N: usize> {
+struct SpscRing<const N: usize> {
     buf: UnsafeCell<[u8; N]>,
     head: AtomicUsize, // consumer read cursor
     tail: AtomicUsize, // producer write cursor
@@ -123,10 +123,6 @@ impl<const N: usize> SpscRing<N> {
         tail.wrapping_sub(head)
     }
 
-    pub fn free_space(&self) -> usize {
-        N.saturating_sub(self.len())
-    }
-
     /// Producer side (called from `af_thread` DMA callback).
     /// Drops incoming bytes beyond free space and returns `(written, dropped)`.
     pub fn push(&self, src: &[u8]) -> (usize, usize) {
@@ -140,7 +136,7 @@ impl<const N: usize> SpscRing<N> {
             let start = tail & mask;
             let first = to_write.min(N - start);
             unsafe {
-                let dst = (*self.buf.get()).as_mut_ptr();
+                let dst = self.buf.get().cast::<u8>();
                 core::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(start), first);
                 if to_write > first {
                     core::ptr::copy_nonoverlapping(src.as_ptr().add(first), dst, to_write - first);
@@ -162,7 +158,7 @@ impl<const N: usize> SpscRing<N> {
             let start = head & mask;
             let first = to_read.min(N - start);
             unsafe {
-                let src = (*self.buf.get()).as_ptr();
+                let src = self.buf.get().cast::<u8>();
                 core::ptr::copy_nonoverlapping(src.add(start), dst.as_mut_ptr(), first);
                 if to_read > first {
                     core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr().add(first), to_read - first);
@@ -175,6 +171,12 @@ impl<const N: usize> SpscRing<N> {
 }
 
 static RING: SpscRing<RING_CAPACITY> = SpscRing::new();
+// A failed firmware close leaves ownership uncertain until reboot. Keep the slot
+// reserved in that case, even if a different controller tries to open it.
+static RESERVED: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+static READING: AtomicBool = AtomicBool::new(false);
+static WRITING: AtomicBool = AtomicBool::new(false);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 static CB_COUNT: AtomicU32 = AtomicU32::new(0);
 static CB_RECEIVED: AtomicU32 = AtomicU32::new(0);
@@ -182,7 +184,20 @@ static CB_DROPPED: AtomicU32 = AtomicU32::new(0);
 
 /// DMA half-buffer callback executed on BES `af_thread`.
 pub unsafe extern "C" fn af_capture_callback(buf: *mut u8, len: u32) -> u32 {
-    if !CAPTURING.load(Ordering::Acquire) || buf.is_null() || len == 0 {
+    if len == 0 { return 0; }
+    if WRITING.swap(true, Ordering::Acquire) {
+        if CAPTURING.load(Ordering::Acquire) { CB_DROPPED.fetch_max(len, Ordering::Release); }
+        return 0;
+    }
+    if !CAPTURING.load(Ordering::Acquire) {
+        WRITING.store(false, Ordering::Release);
+        return 0;
+    }
+    // Freeze at the first discontinuity, even if the consumer frees space
+    // before it notices the gap. Never slice a malformed DMA buffer.
+    if buf.is_null() || len as usize > RING_CAPACITY || CB_DROPPED.load(Ordering::Acquire) != 0 {
+        CB_DROPPED.update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_add(len));
+        WRITING.store(false, Ordering::Release);
         return 0;
     }
     let slice = core::slice::from_raw_parts(buf, len as usize);
@@ -190,8 +205,9 @@ pub unsafe extern "C" fn af_capture_callback(buf: *mut u8, len: u32) -> u32 {
     CB_COUNT.fetch_add(1, Ordering::Relaxed);
     CB_RECEIVED.fetch_add(len, Ordering::Relaxed);
     if dropped > 0 {
-        CB_DROPPED.fetch_add(dropped as u32, Ordering::Relaxed);
+        CB_DROPPED.fetch_add(dropped as u32, Ordering::Release);
     }
+    WRITING.store(false, Ordering::Release);
     0
 }
 
@@ -293,17 +309,18 @@ impl FirmwareMicOps for Q66cn179FirmwareMic {
 pub struct MicCapture<O: FirmwareMicOps = Q66cn179FirmwareMic> {
     ops: O,
     handle: *mut c_void,
+    generation: Option<u32>,
 }
 
 impl MicCapture<Q66cn179FirmwareMic> {
     pub const fn new_q66cn_179() -> Self {
-        Self { ops: Q66cn179FirmwareMic::new(), handle: null_mut() }
+        Self::with_ops(Q66cn179FirmwareMic::new())
     }
 }
 
 impl<O: FirmwareMicOps> MicCapture<O> {
     pub const fn with_ops(ops: O) -> Self {
-        Self { ops, handle: null_mut() }
+        Self { ops, handle: null_mut(), generation: None }
     }
 
     pub fn is_running(&self) -> bool {
@@ -315,8 +332,17 @@ impl<O: FirmwareMicOps> MicCapture<O> {
             return Err(MicError::AlreadyRunning);
         }
         self.ops.verify_firmware()?;
-
+        if RESERVED.swap(true, Ordering::AcqRel) {
+            return Err(MicError::AlreadyRunning);
+        }
+        if WRITING.load(Ordering::Acquire) || READING.swap(true, Ordering::Acquire) {
+            RESERVED.store(false, Ordering::Release);
+            return Err(MicError::AlreadyRunning);
+        }
+        self.generation = None;
+        let generation = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         RING.reset();
+        READING.store(false, Ordering::Release);
         CB_COUNT.store(0, Ordering::Relaxed);
         CB_RECEIVED.store(0, Ordering::Relaxed);
         CB_DROPPED.store(0, Ordering::Relaxed);
@@ -336,34 +362,47 @@ impl<O: FirmwareMicOps> MicCapture<O> {
 
         let handle = unsafe { self.ops.open(&cfg) };
         if handle.is_null() {
+            RESERVED.store(false, Ordering::Release);
             return Err(MicError::OpenFailed);
         }
         CAPTURING.store(true, Ordering::Release);
         let ret = unsafe { self.ops.start(handle) };
         if ret != 0 {
             CAPTURING.store(false, Ordering::Release);
-            unsafe { let _ = self.ops.close(handle); }
+            let close_ret = unsafe { self.ops.close(handle) };
+            if close_ret != 0 {
+                return Err(MicError::CloseFailed(close_ret));
+            }
+            RESERVED.store(false, Ordering::Release);
             return Err(MicError::StartFailed(ret));
         }
+        self.generation = Some(generation);
         self.handle = handle;
         Ok(())
     }
 
     /// Drain captured PCM16 bytes from the SPSC ring buffer on the owner task.
     pub fn drain(&self, out: &mut [u8]) -> usize {
-        RING.pop(out)
+        if READING.swap(true, Ordering::Acquire) { return 0; }
+        let n = if self.generation == Some(GENERATION.load(Ordering::Relaxed)) {
+            RING.pop(out)
+        } else { 0 };
+        READING.store(false, Ordering::Release);
+        n
     }
 
     /// Stop and close the firmware capture stream before returning.
     pub fn stop(&mut self) -> Result<(), MicError> {
         if self.handle.is_null() {
-            CAPTURING.store(false, Ordering::Release);
             return Err(MicError::NotRunning);
         }
         CAPTURING.store(false, Ordering::Release);
         let handle = core::mem::replace(&mut self.handle, null_mut());
         let stop_ret = unsafe { self.ops.stop(handle) };
         let close_ret = unsafe { self.ops.close(handle) };
+        if stop_ret == 0 && close_ret == 0 {
+            RESERVED.store(false, Ordering::Release);
+        }
         if stop_ret != 0 {
             return Err(MicError::StopFailed(stop_ret));
         }
@@ -380,8 +419,14 @@ impl<O: FirmwareMicOps> MicCapture<O> {
             capacity_bytes: RING_CAPACITY,
             callback_count: CB_COUNT.load(Ordering::Relaxed),
             received_bytes: CB_RECEIVED.load(Ordering::Relaxed),
-            dropped_bytes: CB_DROPPED.load(Ordering::Relaxed),
+            dropped_bytes: CB_DROPPED.load(Ordering::Acquire),
         }
+    }
+}
+
+impl<O: FirmwareMicOps> Drop for MicCapture<O> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() { let _ = self.stop(); }
     }
 }
 
@@ -462,7 +507,7 @@ mod tests {
         // 4 bytes remain, 12 bytes free -> push 14 wraps around and drops 2
         assert_eq!(ring.push(&[11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]), (12, 2));
         assert_eq!(ring.len(), 16);
-        assert_eq!(ring.free_space(), 0);
+        assert_eq!(ring.push(&[25]), (0, 1));
         let mut all = [0u8; 16];
         assert_eq!(ring.pop(&mut all), 16);
         assert_eq!(all, [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
@@ -519,6 +564,59 @@ mod tests {
         assert_eq!(mic2.ops.opened.load(Ordering::Relaxed), 1);
         assert_eq!(mic2.ops.closed.load(Ordering::Relaxed), 1);
         assert!(!mic2.is_running());
+    }
+
+    #[test]
+    fn idle_controller_cannot_stop_or_drain_the_live_owner() {
+        let _g = lock_mic();
+        let mut owner = MicCapture::with_ops(MockOps::ok());
+        let mut idle = MicCapture::with_ops(MockOps::ok());
+        owner.start().unwrap();
+        let mut samples = [1, 2, 3, 4];
+        unsafe { af_capture_callback(samples.as_mut_ptr(), 4); }
+        let stolen = idle.drain(&mut [0; 4]);
+        assert_eq!(idle.stop(), Err(MicError::NotRunning));
+        let still_running = owner.is_running();
+        owner.stop().unwrap();
+        assert!(still_running);
+        assert_eq!(stolen, 0);
+        let mut out = [0; 4];
+        assert_eq!(owner.drain(&mut out), 4);
+        assert_eq!(out, samples);
+    }
+
+    #[test]
+    fn invalid_dma_length_freezes_audio_until_restart() {
+        let _g = lock_mic();
+        let mut mic = MicCapture::with_ops(MockOps::ok());
+        mic.start().unwrap();
+        let mut frame = [1, 2];
+        unsafe {
+            af_capture_callback(frame.as_mut_ptr(), 2);
+            af_capture_callback(frame.as_mut_ptr(), u32::MAX);
+            af_capture_callback(frame.as_mut_ptr(), 2);
+        }
+        assert_eq!(mic.stats().dropped_bytes, u32::MAX);
+        assert_eq!(mic.drain(&mut [0; 8]), 2);
+        drop(mic);
+        let mut next = MicCapture::with_ops(MockOps::ok());
+        next.start().unwrap();
+        assert_eq!(next.stats().dropped_bytes, 0);
+    }
+
+    #[test]
+    fn close_failure_prevents_reopening_an_uncertain_stream() {
+        let _g = lock_mic();
+        let mut ops = MockOps::ok();
+        ops.close_ret = 7;
+        let mut mic = MicCapture::with_ops(ops);
+        mic.start().unwrap();
+        assert_eq!(mic.stop(), Err(MicError::CloseFailed(7)));
+        let restart = mic.start();
+        // Reset the fake firmware between tests, equivalent to a cold boot.
+        RESERVED.store(false, Ordering::Release);
+        assert!(restart.is_err());
+        assert_eq!(mic.ops.opened.load(Ordering::Relaxed), 1);
     }
 
     #[test]

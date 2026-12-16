@@ -49,6 +49,10 @@ impl Consent {
         self.grant.is_some()
     }
 
+    pub(crate) fn session(&self) -> Option<[u8; 16]> {
+        self.grant.map(|grant| grant.session)
+    }
+
     /// Check whether `identity` matches the consented peer without naming a segment.
     /// Returns `false` without revoking when `identity` is `None`, and revokes on mismatch.
     pub fn matches_peer(&mut self, identity: Option<Identity>) -> bool {

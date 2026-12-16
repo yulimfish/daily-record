@@ -3,7 +3,7 @@
 //! Binary layout (16 bytes, little-endian):
 //! - `[0..4]`  : magic `b"DRC1"`
 //! - `[4]`     : format version (`1`)
-//! - `[5]`     : flags bitmask (`BIT_SLEEP_PAUSE_EXP = 1`, `BIT_AUTO_FREE = 2`)
+//! - `[5]`     : flags bitmask (sleep = 1, reclaim = 2, explicit opt-in = 4)
 //! - `[6..12]` : reserved zero bytes
 //! - `[12..16]`: IEEE 802.3 CRC32 over `[0..12]`
 
@@ -17,14 +17,17 @@ pub const CONFIG_LEN: usize = 16;
 
 pub const BIT_SLEEP_PAUSE_EXP: u8 = 1 << 0;
 pub const BIT_AUTO_FREE: u8 = 1 << 1;
-const KNOWN_FLAGS_MASK: u8 = BIT_SLEEP_PAUSE_EXP | BIT_AUTO_FREE;
+// Older builds wrote BIT_AUTO_FREE when saving unrelated settings by default.
+const BIT_AUTO_FREE_CONFIRMED: u8 = 1 << 2;
+const RECLAIM_FLAGS: u8 = BIT_AUTO_FREE | BIT_AUTO_FREE_CONFIRMED;
+const KNOWN_FLAGS_MASK: u8 = BIT_SLEEP_PAUSE_EXP | RECLAIM_FLAGS;
 
 /// Persistent Watch runtime configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WatchConfig {
     /// Experimental: pause recording while firmware reports sleeping. OFF by default.
     pub sleep_pause_experimental: bool,
-    /// Delete watch segment immediately after verified plugin commit. ON by default.
+    /// Reclaim a segment after verified plugin commit only with explicit opt-in.
     pub auto_free_after_sync: bool,
 }
 
@@ -38,7 +41,7 @@ impl WatchConfig {
     pub const fn default_config() -> Self {
         Self {
             sleep_pause_experimental: false,
-            auto_free_after_sync: true,
+            auto_free_after_sync: false,
         }
     }
 
@@ -51,7 +54,7 @@ impl WatchConfig {
             flags |= BIT_SLEEP_PAUSE_EXP;
         }
         if self.auto_free_after_sync {
-            flags |= BIT_AUTO_FREE;
+            flags |= RECLAIM_FLAGS;
         }
         buf[5] = flags;
         // buf[6..12] remain 0 (reserved)
@@ -81,7 +84,7 @@ impl WatchConfig {
         }
         Ok(Self {
             sleep_pause_experimental: (flags & BIT_SLEEP_PAUSE_EXP) != 0,
-            auto_free_after_sync: (flags & BIT_AUTO_FREE) != 0,
+            auto_free_after_sync: (flags & RECLAIM_FLAGS) == RECLAIM_FLAGS,
         })
     }
 
@@ -253,7 +256,18 @@ mod tests {
     fn default_config_values_match_requirements() {
         let def = WatchConfig::default();
         assert!(!def.sleep_pause_experimental);
-        assert!(def.auto_free_after_sync);
+        assert!(!def.auto_free_after_sync);
+    }
+
+    #[test]
+    fn legacy_default_does_not_authorize_reclamation() {
+        let mut raw = WatchConfig::default().encode();
+        raw[5] = BIT_SLEEP_PAUSE_EXP | BIT_AUTO_FREE;
+        let crc = crc32_ieee(&raw[..12]);
+        raw[12..].copy_from_slice(&crc.to_le_bytes());
+        let decoded = WatchConfig::decode(&raw).unwrap();
+        assert!(decoded.sleep_pause_experimental);
+        assert!(!decoded.auto_free_after_sync);
     }
 
     #[test]

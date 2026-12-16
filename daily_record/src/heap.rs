@@ -54,7 +54,7 @@ impl StaticPool {
 
     unsafe fn ensure_init(&self) {
         if !self.inited.load(Ordering::Relaxed) {
-            let base = (*self.buf.get()).as_mut_ptr() as *mut BlockHeader;
+            let base = self.buf.get().cast::<BlockHeader>();
             base.write(BlockHeader {
                 size: POOL_SIZE,
                 free: true,
@@ -64,7 +64,7 @@ impl StaticPool {
     }
 
     unsafe fn coalesce(&self) {
-        let base = (*self.buf.get()).as_mut_ptr();
+        let base = self.buf.get().cast::<u8>();
         let end = base.add(POOL_SIZE);
         let mut cur = base;
         while cur < end {
@@ -101,7 +101,7 @@ unsafe impl GlobalAlloc for StaticPool {
         self.acquire();
         self.ensure_init();
 
-        let base = (*self.buf.get()).as_mut_ptr();
+        let base = self.buf.get().cast::<u8>();
         let end = base.add(POOL_SIZE);
         let mut cur = base;
         let mut result = null_mut();
@@ -134,7 +134,7 @@ unsafe impl GlobalAlloc for StaticPool {
             return;
         }
         self.acquire();
-        let base = (*self.buf.get()).as_mut_ptr();
+        let base = self.buf.get().cast::<u8>();
         let end = base.add(POOL_SIZE);
         let hdr_ptr = ptr.sub(HDR_SIZE);
         if hdr_ptr >= base && hdr_ptr < end {

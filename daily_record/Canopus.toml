@@ -13,4 +13,4 @@ canopus_abi = "2"
 sources = ["Cargo.toml"]
 
 [targets]
-include = ["xiaomi-band-11-4.100.139"]
+include = ["xiaomi-band-11-4.100.179"]

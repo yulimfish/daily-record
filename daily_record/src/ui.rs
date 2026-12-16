@@ -140,6 +140,7 @@ pub const fn derive_recording_state(
         3 => RecordingUiState::Saving,
         4 => RecordingUiState::Error,
         _ if running => RecordingUiState::Recording,
+        _ if startup_recovery == 3 => RecordingUiState::Error,
         _ if startup_recovery != 0 => RecordingUiState::InterruptedRecovery,
         _ => RecordingUiState::Idle,
     }
@@ -153,19 +154,9 @@ pub fn snapshot() -> UiSnapshot {
     let phase = UI_PHASE.load(Ordering::Acquire);
     let recording = derive_recording_state(active, rec_code, phase);
 
-    let frames = if st.persisted_frames > 0 {
-        st.persisted_frames
-    } else {
-        st.written_frames
-    };
+    let frames = st.written_frames;
     let duration_secs = (frames / u64::from(crate::mic::SAMPLE_RATE_HZ)) as u32;
-    let segment_count = if frames > 0 {
-        ((frames + 131_049) / 131_050) as u32
-    } else if st.running {
-        1
-    } else {
-        0
-    };
+    let segment_count = st.segment_count;
 
     let space = crate::fs_space::SpaceQuery::query_data_space(&crate::fs_space::Q66cn179SpaceQuery::new());
     let (free_kb, low_space) = match space {
@@ -761,10 +752,11 @@ mod device_ui {
                 );
                 let _banner_sub = cards::text_font(
                     banner,
-                    if snap.startup_recovery != 0 {
-                        "Recovered tail"
-                    } else {
-                        "Q66CN 16kHz"
+                    match snap.startup_recovery {
+                        1 => "Recovered tail",
+                        2 => "Session closed",
+                        3 => "Recovery error",
+                        _ => "Q66CN 16kHz",
                     },
                     14,
                     50,
@@ -980,6 +972,7 @@ mod tests {
         assert_eq!(derive_recording_state(false, 0, 0), RecordingUiState::Idle);
         assert_eq!(derive_recording_state(true, 0, 0), RecordingUiState::Recording);
         assert_eq!(derive_recording_state(false, 1, 0), RecordingUiState::InterruptedRecovery);
+        assert_eq!(derive_recording_state(false, 3, 0), RecordingUiState::Error);
         assert_eq!(derive_recording_state(false, 0, 1), RecordingUiState::Starting);
         assert_eq!(derive_recording_state(true, 0, 3), RecordingUiState::Saving);
         assert_eq!(derive_recording_state(false, 0, 4), RecordingUiState::Error);

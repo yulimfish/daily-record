@@ -14,7 +14,7 @@ use crate::fs_space::{Q66cn179SpaceQuery, SpaceQuery, LOW_SPACE_WARN_BYTES};
 use crate::mic::{FirmwareMicOps, MicCapture, MicError, Q66cn179FirmwareMic, CHANNELS, SAMPLE_RATE_HZ};
 use crate::storage::{
     checkpoint_session, finalize_session, record_sealed_segment, record_segment_time,
-    rotate_previous_session, CanopusFs, FsIndexIo, FsOps, SessionMeta, OPEN_TMP,
+    rotate_previous_session, CanopusFs, FsIndexIo, FsOps, SessionMeta, OPEN_TMP, SESSION_FILE,
 };
 
 const WAV_HEADER_BYTES: u64 = 44;
@@ -27,6 +27,7 @@ pub enum PipelineError {
     SpaceUnavailable,
     OutOfSpace,
     Mic(MicError),
+    CaptureDiscontinuity,
     RecorderConfig,
     SinkIo,
 }
@@ -37,6 +38,7 @@ pub struct PipelineStatus {
     pub low_space_warning: bool,
     pub persisted_frames: u64,
     pub written_frames: u64,
+    pub segment_count: u32,
     pub buffered_bytes: usize,
     pub dropped_bytes: u32,
 }
@@ -100,6 +102,11 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
         session_id: [u8; 16],
         start_epoch_ms: u64,
     ) -> Result<Self, ()> {
+        if ctx.is_null() || fs.is_null() { return Err(()); }
+        // A failed save must be recovered before rotation can touch its files.
+        for path in [OPEN_TMP, SESSION_FILE] {
+            if unsafe { ((*fs).exists)(ctx, path.as_ptr().cast()) } != 0 { return Err(()); }
+        }
         let cfs = CanopusFs::new(ctx, fs);
         rotate_previous_session(&cfs).map_err(|_| ())?;
         let mut idx_io = FsIndexIo::new(&cfs);
@@ -185,11 +192,13 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
 
     pub fn finalize(&mut self, reason: u8) -> Result<(), ()> {
         if self.fd >= 0 {
+            if self.pcm_written != 0 { return Err(()); }
             let fd = core::mem::replace(&mut self.fd, -1);
             unsafe {
                 let fs = &*self.fs;
-                let _ = (fs.close)(self.ctx, fd);
-                let _ = (fs.remove)(self.ctx, OPEN_TMP.as_ptr().cast());
+                if (fs.close)(self.ctx, fd) != 0 || (fs.remove)(self.ctx, OPEN_TMP.as_ptr().cast()) != 0 {
+                    return Err(());
+                }
             }
         }
         let cfs = CanopusFs::new(self.ctx, self.fs);
@@ -216,7 +225,13 @@ impl<Q: SpaceQuery> Drop for CanopusFsSink<Q> {
     fn drop(&mut self) {
         if self.fd >= 0 {
             unsafe {
-                ((*self.fs).close)(self.ctx, self.fd);
+                let fs = &*self.fs;
+                if (fs.close)(self.ctx, self.fd) == 0 && self.pcm_written == 0 {
+                    // No PCM was admitted, e.g. microphone start failed.
+                    if (fs.remove)(self.ctx, OPEN_TMP.as_ptr().cast()) == 0 {
+                        let _ = (fs.remove)(self.ctx, SESSION_FILE.as_ptr().cast());
+                    }
+                }
             }
             self.fd = -1;
         }
@@ -259,8 +274,7 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
         }
         self.write_all_fd(&[0u8; 44])?;
         self.header_written = true;
-        let _ = self.checkpoint();
-        Ok(())
+        self.checkpoint()
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<usize, ()> {
@@ -294,6 +308,7 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
             ((*self.fs).write)(self.ctx, self.fd, bytes.as_ptr().cast(), bytes.len() as u32)
         };
         let written = usize::try_from(n).map_err(|_| ())?;
+        if written > bytes.len() { return Err(()); }
         if self.header_written {
             self.pcm_written = self.pcm_written.saturating_add(written as u64);
         }
@@ -301,7 +316,9 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
     }
 
     fn seal(&mut self, segment: u32, first_frame: u64, frames: u64) -> Result<(), ()> {
-        if self.fd < 0 {
+        if self.fd < 0 || segment != self.active_segment || first_frame != self.first_frame
+            || frames.checked_mul(BYTES_PER_FRAME as u64) != Some(self.pcm_written)
+        {
             return Err(());
         }
         let header = pcm16_header(u32::from(SAMPLE_RATE_HZ), CHANNELS, frames).map_err(|_| ())?;
@@ -316,9 +333,10 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
                 return Err(());
             }
             self.write_all_fd(&header)?;
-            if (fs.size)(self.ctx, self.fd) != expected_size || (fs.sync)(self.ctx, self.fd) != 0 {
+            if (fs.size)(self.ctx, self.fd) != expected_size {
                 return Err(());
             }
+            self.checkpoint()?;
             let fd = core::mem::replace(&mut self.fd, -1);
             if (fs.close)(self.ctx, fd) != 0
                 || (fs.exists)(self.ctx, name_buf.as_ptr().cast()) != 0
@@ -351,7 +369,10 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
 pub struct CapturePipeline<S: Sink, O: FirmwareMicOps = Q66cn179FirmwareMic> {
     mic: MicCapture<O>,
     recorder: Option<Recorder<S>>,
-    next_frame: u64,
+    written_frames: u64,
+    persisted_frames: u64,
+    segment_count: u32,
+    fault: Option<PipelineError>,
     carry_byte: Option<u8>,
     low_space_warning: bool,
     reserve_bytes: u64,
@@ -362,7 +383,10 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         Self {
             mic,
             recorder: None,
-            next_frame: 0,
+            written_frames: 0,
+            persisted_frames: 0,
+            segment_count: 0,
+            fault: None,
             carry_byte: None,
             low_space_warning: false,
             reserve_bytes,
@@ -398,23 +422,36 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
             WAV_HEADER_BYTES,
             self.reserve_bytes,
         )
-        .map_err(|_| PipelineError::RecorderConfig)?;
+        .map_err(|err| match err {
+            RecordingError::NoSpace => PipelineError::OutOfSpace,
+            RecordingError::CapacityUnknown => PipelineError::SpaceUnavailable,
+            RecordingError::Storage => PipelineError::SinkIo,
+            _ => PipelineError::RecorderConfig,
+        })?;
 
         self.mic.start().map_err(PipelineError::Mic)?;
         self.recorder = Some(recorder);
-        self.next_frame = 0;
+        self.written_frames = 0;
+        self.persisted_frames = 0;
+        self.segment_count = 0;
+        self.fault = None;
         self.carry_byte = None;
         Ok(())
     }
 
     fn drain_into_recorder(&mut self) -> Result<usize, PipelineError> {
-        let Some(rec) = self.recorder.as_mut() else {
-            return Err(PipelineError::NotRunning);
-        };
         let mut total_bytes = 0usize;
         let mut buf = [0u8; 1024];
+        let mut capture_error = None;
 
         loop {
+            if self.mic.stats().dropped_bytes != 0 && capture_error.is_none() {
+                // Freeze the ring at the first gap before draining its intact prefix.
+                capture_error = Some(self.stop_capture().err().unwrap_or(PipelineError::CaptureDiscontinuity));
+            }
+            // Bound time on the owner task even when callbacks keep refilling
+            // the ring. After stopping, consume the remaining finite prefix.
+            if self.mic.is_running() && total_bytes >= crate::mic::RING_CAPACITY { break; }
             let start = if let Some(carry) = self.carry_byte.take() {
                 buf[0] = carry;
                 1
@@ -434,28 +471,22 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
                 self.carry_byte = Some(buf[aligned]);
             }
             if aligned > 0 {
-                match rec.accept(self.next_frame, &buf[..aligned]) {
-                    Ok(()) => {
-                        self.next_frame += (aligned / 2) as u64;
-                        total_bytes += aligned;
-                    }
-                    Err(RecordingError::NoSpace) => {
+                let rec = self.recorder.as_mut().ok_or(PipelineError::NotRunning)?;
+                rec.accept(rec.written_frames(), &buf[..aligned]).map_err(|err| match err {
+                    RecordingError::NoSpace => {
                         self.low_space_warning = true;
-                        self.stop_mic_only();
-                        return Err(PipelineError::OutOfSpace);
+                        PipelineError::OutOfSpace
                     }
-                    Err(RecordingError::CapacityUnknown) => {
-                        self.stop_mic_only();
-                        return Err(PipelineError::SpaceUnavailable);
-                    }
-                    Err(_) => {
-                        self.stop_mic_only();
-                        return Err(PipelineError::SinkIo);
-                    }
-                }
+                    RecordingError::CapacityUnknown => PipelineError::SpaceUnavailable,
+                    _ => PipelineError::SinkIo,
+                })?;
+                total_bytes += aligned;
             }
         }
-        Ok(total_bytes)
+        if !self.mic.is_running() && self.carry_byte.take().is_some() {
+            capture_error.get_or_insert(PipelineError::CaptureDiscontinuity);
+        }
+        capture_error.map_or(Ok(total_bytes), Err)
     }
 
     /// Periodically called from the Canopus owner task timer to flush mic PCM16 to storage.
@@ -463,48 +494,42 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         if !self.is_running() {
             return Err(PipelineError::NotRunning);
         }
-        self.drain_into_recorder()
+        self.drain_into_recorder().map_err(|err| {
+            let err = self.stop_capture().err().unwrap_or(err);
+            self.fault = Some(err);
+            err
+        })
     }
 
-    fn stop_mic_only(&mut self) {
+    fn stop_capture(&mut self) -> Result<(), PipelineError> {
         if self.mic.is_running() {
-            let _ = self.mic.stop();
-        }
-        self.carry_byte = None;
-    }
-
-    fn drain_into_recorder_no_recurse(&mut self) -> Result<(), PipelineError> {
-        let Some(rec) = self.recorder.as_mut() else {
-            return Ok(());
-        };
-        let mut buf = [0u8; 1024];
-        loop {
-            let start = if let Some(carry) = self.carry_byte.take() {
-                buf[0] = carry;
-                1
-            } else {
-                0
-            };
-            let n = self.mic.drain(&mut buf[start..]);
-            let len = start + n;
-            if n == 0 {
-                if start == 1 {
-                    self.carry_byte = Some(buf[0]);
-                }
-                break;
-            }
-            let aligned = len & !1;
-            if len & 1 == 1 {
-                self.carry_byte = Some(buf[aligned]);
-            }
-            if aligned > 0 {
-                if rec.accept(self.next_frame, &buf[..aligned]).is_err() {
-                    break;
-                }
-                self.next_frame += (aligned / 2) as u64;
-            }
+            self.mic.stop().map_err(PipelineError::Mic)?;
         }
         Ok(())
+    }
+
+    fn stop_and_drain(&mut self) -> Result<(), PipelineError> {
+        // MicCapture disables callbacks before stopping firmware, even on close failure.
+        let closed = self.stop_capture();
+        let drained = self.drain_into_recorder();
+        closed.and(drained.map(|_| ()))
+    }
+
+    fn finish(&mut self) -> Result<(Recorder<S>, Option<PipelineError>), PipelineError> {
+        if self.recorder.is_none() { return Err(PipelineError::NotRunning); }
+        // A failed poll already consumed its batch. Do not replay remaining ring data.
+        let error = if self.fault.is_none() { self.stop_and_drain().err() } else { None };
+        let mut rec = self.recorder.take().ok_or(PipelineError::NotRunning)?;
+        self.carry_byte = None;
+        let sealed = rec.stop();
+        self.written_frames = rec.written_frames();
+        self.persisted_frames = rec.persisted_frames();
+        self.segment_count = rec.segment_count();
+        if sealed.is_err() {
+            self.recorder = Some(rec);
+            return Err(PipelineError::SinkIo);
+        }
+        Ok((rec, error))
     }
 
     /// Pauses mic capture for sleep, draining buffered audio and sealing any active
@@ -513,19 +538,23 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         let Some(_) = self.recorder.as_ref() else {
             return Err(PipelineError::NotRunning);
         };
-        if self.mic.is_running() {
-            self.mic.stop().map_err(PipelineError::Mic)?;
+        if let Some(err) = self.fault { return Err(err); }
+        if let Err(err) = self.stop_and_drain() {
+            self.fault = Some(err);
+            return Err(err);
         }
-        let _ = self.drain_into_recorder_no_recurse();
-        self.carry_byte = None;
         let Some(rec) = self.recorder.as_mut() else {
             return Err(PipelineError::NotRunning);
         };
-        rec.seal_current_segment().map_err(|_| PipelineError::SinkIo)
+        rec.seal_current_segment().map_err(|_| {
+            self.fault = Some(PipelineError::SinkIo);
+            PipelineError::SinkIo
+        })
     }
 
     /// Resumes mic capture after sleep using the existing `Recorder` and `SegmentIndex`.
     pub fn resume_from_sleep(&mut self) -> Result<(), PipelineError> {
+        if let Some(err) = self.fault { return Err(err); }
         if self.mic.is_running() {
             return Ok(());
         }
@@ -537,17 +566,10 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
 
     /// Cleanly stops mic capture, drains remaining frames, and seals the final partial segment.
     pub fn stop(&mut self) -> Result<Option<Recorder<S>>, PipelineError> {
-        if self.recorder.is_none() && !self.mic.is_running() {
-            return Err(PipelineError::NotRunning);
-        }
-        if self.mic.is_running() {
-            self.mic.stop().map_err(PipelineError::Mic)?;
-        }
-        let _ = self.drain_into_recorder_no_recurse();
-        let mut rec = self.recorder.take().ok_or(PipelineError::NotRunning)?;
-        self.carry_byte = None;
-        rec.stop().map_err(|_| PipelineError::SinkIo)?;
-        Ok(Some(rec))
+        let result = self.finish();
+        self.recorder = None;
+        let (rec, error) = result?;
+        error.map_or(Ok(Some(rec)), Err)
     }
 
     pub fn recorder(&self) -> Option<&Recorder<S>> {
@@ -562,15 +584,16 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
 
     pub fn status(&self) -> PipelineStatus {
         let mst = self.mic.stats();
-        let (persisted, written) = match self.recorder.as_ref() {
-            Some(r) => (r.persisted_frames(), r.written_frames()),
-            None => (0, self.next_frame),
+        let (persisted, written, segment_count) = match self.recorder.as_ref() {
+            Some(r) => (r.persisted_frames(), r.written_frames(), r.segment_count()),
+            None => (self.persisted_frames, self.written_frames, self.segment_count),
         };
         PipelineStatus {
             running: self.is_running(),
             low_space_warning: self.low_space_warning,
             persisted_frames: persisted,
             written_frames: written,
+            segment_count,
             buffered_bytes: mst.buffered_bytes,
             dropped_bytes: mst.dropped_bytes,
         }
@@ -600,23 +623,23 @@ impl<Q: SpaceQuery, O: FirmwareMicOps> CapturePipeline<CanopusFsSink<Q>, O> {
     }
 
     pub fn stop_and_finalize(&mut self, reason: u8) -> Result<(), PipelineError> {
-        if self.recorder.is_none() && !self.mic.is_running() {
-            return Err(PipelineError::NotRunning);
-        }
-        if self.mic.is_running() {
-            self.mic.stop().map_err(PipelineError::Mic)?;
-        }
-        let _ = self.drain_into_recorder_no_recurse();
-        let Some(mut rec) = self.recorder.take() else {
-            return Err(PipelineError::NotRunning);
+        let (rec, error) = match self.finish() {
+            Ok(finished) => finished,
+            Err(err) => {
+                // Never append End or remove the recovery marker after a failed seal.
+                if let Some(rec) = self.recorder.take() { let _ = rec.sink().checkpoint(); }
+                return Err(err);
+            }
         };
-        self.carry_byte = None;
-        let stop_res = rec.stop();
-        let mut sink = rec.into_inner();
-        let fin_res = sink.finalize(reason);
-        stop_res.map_err(|_| PipelineError::SinkIo)?;
-        fin_res.map_err(|_| PipelineError::SinkIo)?;
-        Ok(())
+        let error = error.or(self.fault);
+        let reason = match error {
+            Some(PipelineError::OutOfSpace) => segment_index::REASON_NO_SPACE,
+            Some(PipelineError::Mic(_) | PipelineError::CaptureDiscontinuity) => segment_index::REASON_CAPTURE_ERROR,
+            Some(_) => segment_index::REASON_WRITE_ERROR,
+            None => reason,
+        };
+        rec.into_inner().finalize(reason).map_err(|_| PipelineError::SinkIo)?;
+        error.map_or(Ok(()), Err)
     }
 }
 
@@ -803,6 +826,7 @@ mod tests {
         assert!(!pipe.is_running());
         assert!(pipe.has_active_session());
         assert_eq!(pipe.status().persisted_frames, 320);
+        assert_eq!(pipe.status().segment_count, 1);
 
         pipe.resume_from_sleep().unwrap();
         assert!(pipe.is_running());
@@ -815,8 +839,12 @@ mod tests {
         unsafe { af_capture_callback(raw.as_mut_ptr(), 640); }
         pipe.poll_drain().unwrap();
 
+        assert_eq!(pipe.status().written_frames, 640);
+        assert_eq!(pipe.status().segment_count, 1);
         let rec = pipe.stop().unwrap().unwrap();
         assert_eq!(rec.persisted_frames(), 640);
+        assert_eq!(pipe.status().persisted_frames, 640);
+        assert_eq!(pipe.status().segment_count, 2);
         let sink = rec.into_inner();
         assert_eq!(sink.sealed.len(), 2);
         assert_eq!(sink.sealed[0].0, 1);
@@ -1011,6 +1039,117 @@ mod tests {
     }
 
     #[test]
+    fn close_error_still_seals_pending_pcm_as_interrupted() {
+        // A failed close latches the process-wide microphone reservation until restart.
+        // Isolate this failure so other tests can keep using the simulated device.
+        const CHILD: &str = "DAILY_RECORD_CLOSE_FAILURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, "1")
+                .status().unwrap();
+            assert!(child.success());
+            return;
+        }
+        struct BadClose;
+        impl FirmwareMicOps for BadClose {
+            fn verify_firmware(&self) -> Result<(), MicError> { Ok(()) }
+            unsafe fn open(&self, _: &NuttxAudioCfg) -> *mut c_void { 1 as *mut c_void }
+            unsafe fn start(&self, _: *mut c_void) -> u32 { 0 }
+            unsafe fn stop(&self, _: *mut c_void) -> u32 { 0 }
+            unsafe fn close(&self, _: *mut c_void) -> u32 { 7 }
+        }
+        let _g = lock_mic();
+        let host_fs = HostCanopusFs::new();
+        let vtable = HostCanopusFs::vtable();
+        let ctx = (&host_fs as *const HostCanopusFs).cast::<ContextV1>();
+        let mut pipe = CapturePipeline::new(MicCapture::with_ops(BadClose), DEFAULT_RESERVE_BYTES);
+        let id = [6; 16];
+        pipe.start(CanopusFsSink::new(ctx, &vtable, FixedSpace(32 * 1024 * 1024), id).unwrap()).unwrap();
+        let mut pcm = [1, 2, 3, 4];
+        unsafe { af_capture_callback(pcm.as_mut_ptr(), 4); }
+        assert_eq!(pipe.stop_and_finalize(REASON_NORMAL), Err(PipelineError::Mic(MicError::CloseFailed(7))));
+        assert_eq!(&host_fs.files.borrow()["1.wav"][44..], &pcm);
+        let cfs = CanopusFs::new(ctx, &vtable);
+        let cursor = segment_index::scan(&mut FsIndexIo::new(&cfs), id, |_, _| {}).unwrap();
+        assert_eq!(cursor.end_reason(), Some(segment_index::REASON_CAPTURE_ERROR));
+    }
+
+    #[test]
+    fn failed_seal_keeps_recoverable_pcm_and_session_marker() {
+        let _g = lock_mic();
+        let host_fs = HostCanopusFs::new();
+        let mut vtable = HostCanopusFs::vtable();
+        unsafe extern "C" fn fail_seek(_: *const ContextV1, _: i32, _: i64, _: i32) -> i64 { -1 }
+        vtable.seek = fail_seek;
+        let ctx = (&host_fs as *const HostCanopusFs).cast::<ContextV1>();
+        let mut pipe = CapturePipeline::new(MicCapture::with_ops(FakeMicOps), DEFAULT_RESERVE_BYTES);
+        pipe.start(CanopusFsSink::new(ctx, &vtable, FixedSpace(32 * 1024 * 1024), [4; 16]).unwrap()).unwrap();
+        let mut pcm = [1, 2, 3, 4];
+        unsafe { af_capture_callback(pcm.as_mut_ptr(), 4); }
+        pipe.poll_drain().unwrap();
+        pipe.checkpoint_open().unwrap();
+        assert_eq!(pipe.stop_and_finalize(REASON_NORMAL), Err(PipelineError::SinkIo));
+        assert!(host_fs.files.borrow().contains_key("session.bin"));
+        assert_eq!(&host_fs.files.borrow()["open.tmp"][44..], &pcm);
+        assert!(!host_fs.files.borrow().contains_key("idx_1.bin"));
+        assert!(CanopusFsSink::new(ctx, &vtable, FixedSpace(32 * 1024 * 1024), [9; 16]).is_err());
+        vtable.seek = HostCanopusFs::seek;
+        let cfs = CanopusFs::new(ctx, &vtable);
+        crate::storage::recover_pending_session(&cfs).unwrap();
+        assert_eq!(&host_fs.files.borrow()["1.wav"][44..], &pcm);
+    }
+
+    #[test]
+    fn final_drain_reports_capacity_loss_and_seals_only_the_accepted_prefix() {
+        let _g = lock_mic();
+        struct ShrinkingSpace<'a>(&'a Cell<u64>);
+        impl SpaceQuery for ShrinkingSpace<'_> {
+            fn query_data_space(&self) -> Option<crate::fs_space::SpaceReport> {
+                FixedSpace(self.0.get()).query_data_space()
+            }
+        }
+        let host_fs = HostCanopusFs::new();
+        let vtable = HostCanopusFs::vtable();
+        let ctx = (&host_fs as *const HostCanopusFs).cast::<ContextV1>();
+        let available = Cell::new(32 * 1024 * 1024);
+        let mut pipe = CapturePipeline::new(MicCapture::with_ops(FakeMicOps), DEFAULT_RESERVE_BYTES);
+        let id = [5; 16];
+        pipe.start(CanopusFsSink::new(ctx, &vtable, ShrinkingSpace(&available), id).unwrap()).unwrap();
+        let mut pcm = [1, 2, 3, 4];
+        unsafe { af_capture_callback(pcm.as_mut_ptr(), 4); }
+        pipe.poll_drain().unwrap();
+        available.set(DEFAULT_RESERVE_BYTES);
+        unsafe { af_capture_callback(pcm.as_mut_ptr(), 4); }
+        assert_eq!(pipe.stop_and_finalize(REASON_NORMAL), Err(PipelineError::OutOfSpace));
+        assert_eq!(&host_fs.files.borrow()["1.wav"][44..], &pcm);
+        let cfs = CanopusFs::new(ctx, &vtable);
+        let cursor = segment_index::scan(&mut FsIndexIo::new(&cfs), id, |_, _| {}).unwrap();
+        assert_eq!(cursor.end_reason(), Some(segment_index::REASON_NO_SPACE));
+        assert_eq!(pipe.status().persisted_frames, 2);
+    }
+
+    #[test]
+    fn capture_overflow_interrupts_instead_of_splicing_audio() {
+        let _g = lock_mic();
+        let mut pipe = CapturePipeline::new(MicCapture::with_ops(FakeMicOps), DEFAULT_RESERVE_BYTES);
+        pipe.start(MemSink::new(Some(32 * 1024 * 1024))).unwrap();
+        let mut pcm = [0x5a; crate::mic::RING_CAPACITY];
+        unsafe {
+            af_capture_callback(pcm.as_mut_ptr(), pcm.len() as u32);
+            af_capture_callback(pcm.as_mut_ptr(), 2);
+        }
+        let drained = pipe.poll_drain();
+        let running = pipe.is_running();
+        let rec = pipe.stop().unwrap().unwrap();
+        assert!(drained.is_err());
+        assert!(!running);
+        assert_eq!(rec.persisted_frames(), (crate::mic::RING_CAPACITY / 2) as u64);
+        assert_eq!(pipe.status().dropped_bytes, 2);
+    }
+
+    #[test]
     fn canopus_sink_multi_session_rotation_and_sleep_wall_clock_timestamps() {
         use crate::sender::{Backend, Entry, FsBackend, SnapshotStore};
         use crate::storage::{pending_wav_count, CanopusFs};
@@ -1048,6 +1187,8 @@ mod tests {
         pipe.stop_and_finalize(REASON_NORMAL).unwrap();
 
         // Active flat filenames must be preserved for Session 1 before rotation.
+        assert_eq!(pipe.status().segment_count, 2);
+        assert_eq!(pipe.status().written_frames, 640);
         assert!(cfs.exists(b"1.wav\0"));
         assert!(cfs.exists(b"2.wav\0"));
         assert!(cfs.exists(b"idx_1.bin\0"));
@@ -1058,6 +1199,8 @@ mod tests {
         let sid2 = [0x22u8; 16];
         let sink2 = CanopusFsSink::new_with_epoch(ctx, fs_ptr, FixedSpace(32 * 1024 * 1024), sid2, t_s2).unwrap();
         pipe.start(sink2).unwrap();
+        assert_eq!(pipe.status().segment_count, 0);
+        assert_eq!(pipe.status().written_frames, 0);
         unsafe { af_capture_callback(raw.as_mut_ptr(), 640); }
         pipe.poll_drain().unwrap();
         pipe.stop_and_finalize(REASON_NORMAL).unwrap();

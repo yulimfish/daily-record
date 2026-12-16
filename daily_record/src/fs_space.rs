@@ -52,7 +52,9 @@ pub struct SpaceReport {
 
 impl SpaceReport {
     pub fn from_statfs(s: &NuttxStatFs) -> Option<Self> {
-        if s.f_type != q66cn_179::LITTLEFS_SUPER_MAGIC || s.f_bsize == 0 {
+        if s.f_type != q66cn_179::LITTLEFS_SUPER_MAGIC || s.f_bsize == 0
+            || s.f_blocks == 0 || s.f_bfree > s.f_blocks || s.f_bavail > s.f_bfree
+        {
             return None;
         }
         let bsize = u64::from(s.f_bsize);
@@ -183,6 +185,17 @@ mod tests {
         // Non-LittleFS magic must be rejected
         raw.f_type = 0x9FA0;
         assert!(SpaceReport::from_statfs(&raw).is_none());
+    }
+
+    #[test]
+    fn rejects_inconsistent_free_space_and_unknown_sentinel() {
+        for (blocks, free, available) in [(0, 0, 0), (1024, 1025, 1), (1024, 1, 1024), (1024, u32::MAX as u64, u32::MAX as u64)] {
+            let raw = NuttxStatFs {
+                f_type: q66cn_179::LITTLEFS_SUPER_MAGIC, f_bsize: 131_072,
+                f_blocks: blocks, f_bfree: free, f_bavail: available, ..Default::default()
+            };
+            assert!(SpaceReport::from_statfs(&raw).is_none());
+        }
     }
 
     #[test]

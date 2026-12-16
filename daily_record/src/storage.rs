@@ -43,6 +43,8 @@ pub trait FsOps {
     fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), ()>;
     fn remove(&self, path: &[u8]) -> Result<(), ()>;
     fn has_index_after(&self, seq: u64) -> Result<bool, ()>;
+    /// Only minimal backends without directory support may fall back to probing.
+    fn probe_only(&self) -> bool { false }
     /// Visits each non-directory filename (without NUL terminator) in the module data directory.
     /// Return `false` from `visit` to stop early. Default returns `Err(())` for minimal test mocks.
     fn for_each_file(&self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), ()> {
@@ -250,18 +252,7 @@ pub fn format_segment_tmp_name(segment: u32, out: &mut [u8; 24]) -> usize {
 }
 
 pub fn parse_index_filename(name: &[u8]) -> Option<u64> {
-    let rest = name.strip_prefix(b"idx_")?.strip_suffix(b".bin")?;
-    if rest.is_empty() {
-        return None;
-    }
-    let mut val = 0u64;
-    for &b in rest {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    Some(val)
+    parse_pos_u64(name.strip_prefix(b"idx_")?.strip_suffix(b".bin")?)
 }
 
 fn push_u64_digits(mut n: u64, out: &mut [u8], mut pos: usize) -> usize {
@@ -472,14 +463,19 @@ pub fn write_atomic_replace<F: FsOps>(fs: &F, tmp: &[u8], dest: &[u8], data: &[u
 }
 
 pub fn read_exact_file<F: FsOps, const N: usize>(fs: &F, path: &[u8]) -> Result<[u8; N], ()> {
+    read_fixed_file(fs, path)?.ok_or(())
+}
+
+// A wrong-sized record is structurally invalid. I/O errors must remain retryable.
+fn read_fixed_file<F: FsOps, const N: usize>(fs: &F, path: &[u8]) -> Result<Option<[u8; N]>, ()> {
     let fd = fs.open(path, FS_READ)?;
     let Ok(sz) = fs.size(fd) else {
         let _ = fs.close(fd);
         return Err(());
     };
     if sz != N as u64 {
-        let _ = fs.close(fd);
-        return Err(());
+        fs.close(fd)?;
+        return Ok(None);
     }
     let mut buf = [0u8; N];
     let mut off = 0usize;
@@ -495,7 +491,14 @@ pub fn read_exact_file<F: FsOps, const N: usize>(fs: &F, path: &[u8]) -> Result<
         off += n;
     }
     fs.close(fd)?;
-    Ok(buf)
+    Ok(Some(buf))
+}
+
+fn file_size<F: FsOps>(fs: &F, path: &[u8]) -> Result<u64, ()> {
+    let fd = fs.open(path, FS_READ)?;
+    let size = fs.size(fd);
+    fs.close(fd)?;
+    size
 }
 
 pub fn hash_file<F: FsOps>(fs: &F, path: &[u8]) -> Result<Option<(u64, [u8; 32])>, ()> {
@@ -739,7 +742,7 @@ impl<'a, F: FsOps> RecoveryIo for FsRecoveryIo<'a, F> {
         if self.scratch_read_fd < 0 {
             let scratch = &self.scratch_path[..self.scratch_len];
             let fd = self.fs.open(scratch, FS_READ)?;
-            if self.fs.size(fd)? != self.scratch_written {
+            if self.fs.size(fd) != Ok(self.scratch_written) {
                 let _ = self.fs.close(fd);
                 return Err(());
             }
@@ -781,27 +784,6 @@ pub enum StorageError {
     Index(IndexError),
     Recovery(RecoveryError),
     Io,
-}
-
-fn cleanup_transient_session_files<F: FsOps>(fs: &F, active_segment: Option<u32>) {
-    if fs.exists(OPEN_TMP) {
-        let _ = fs.remove(OPEN_TMP);
-    }
-    if fs.exists(SESSION_FILE) {
-        let _ = fs.remove(SESSION_FILE);
-    }
-    if fs.exists(SESSION_TMP) {
-        let _ = fs.remove(SESSION_TMP);
-    }
-    if let Some(seg) = active_segment {
-        if seg > 0 {
-            let mut tmp_path = [0u8; 24];
-            let n = format_segment_tmp_name(seg, &mut tmp_path);
-            if fs.exists(&tmp_path[..n]) {
-                let _ = fs.remove(&tmp_path[..n]);
-            }
-        }
-    }
 }
 
 /// `IndexIo` wrapper used only while scanning an active session during startup recovery.
@@ -863,6 +845,57 @@ impl<'a, F: FsOps> IndexIo for ReclaimedAwareIndexIo<'a, F> {
     }
 }
 
+// Keep unidentifiable audio out of the active namespace without destroying it.
+fn quarantine_tail<F: FsOps>(fs: &F) -> Result<(), StorageError> {
+    if fs.exists(OPEN_TMP) {
+        let mut dest = [0u8; 24];
+        for slot in 1..=64 {
+            let pos = push_u64_digits(slot, &mut dest, 0);
+            let n = push_bytes(b".pcm\0", &mut dest, pos);
+            if !fs.exists(&dest[..n]) {
+                fs.rename(OPEN_TMP, &dest[..n]).map_err(|_| StorageError::Io)?;
+                break;
+            }
+        }
+        if fs.exists(OPEN_TMP) { return Err(StorageError::Io); }
+    }
+    if fs.exists(SESSION_FILE) { fs.remove(SESSION_FILE).map_err(|_| StorageError::Io)?; }
+    Ok(())
+}
+
+// The recorder syncs and closes a complete WAV before it renames open.tmp.
+// A power cut may leave that rename as the last successful operation.
+fn recover_renamed_wav<F: FsOps>(fs: &F, meta: &SessionMeta, cursor: &mut Cursor) -> Result<StartupRecovery, StorageError> {
+    let mut path = [0u8; 24];
+    let n = format_segment_name(meta.active_segment, &mut path);
+    let path = &path[..n];
+    if !fs.exists(path) { return Ok(StartupRecovery::ClosedWithoutOpenTail); }
+    let fd = fs.open(path, FS_READ).map_err(|_| StorageError::Io)?;
+    let mut header = [0; 44];
+    let read = (|| {
+        let size = fs.size(fd)?;
+        let mut offset = 0;
+        while offset < header.len() {
+            let got = fs.read(fd, &mut header[offset..])?;
+            if got == 0 || got > header.len() - offset { return Err(()); }
+            offset += got;
+        }
+        Ok(size)
+    })();
+    fs.close(fd).map_err(|_| StorageError::Io)?;
+    let size = read.map_err(|_| StorageError::Io)?;
+    let frame_bytes = 2 * u64::from(meta.channels);
+    let pcm = size.saturating_sub(44);
+    let frames = pcm / frame_bytes;
+    if pcm % frame_bytes != 0 || pcm < meta.verified_pcm_len || size > u64::from(u32::MAX)
+        || daily_record_core::recovery::pcm16_header(meta.sample_rate, meta.channels, frames) != Ok(header)
+    {
+        return Err(StorageError::Recovery(RecoveryError::Verification));
+    }
+    record_sealed_segment(fs, cursor, meta.active_segment, meta.first_frame, frames, meta.sample_rate, meta.channels, REASON_INTERRUPTED)?;
+    Ok(StartupRecovery::Recovered { segment: meta.active_segment, frames, discarded_tail_bytes: 0 })
+}
+
 /// Runs on module `activate`: if a prior session left `session.bin` (and optional `open.tmp`),
 /// recovers any verified PCM prefix into `<active_segment>.wav`, commits it to `SegmentIndex`,
 /// appends `End { REASON_INTERRUPTED }`, and cleans up `open.tmp` + `session.bin`.
@@ -871,43 +904,32 @@ impl<'a, F: FsOps> IndexIo for ReclaimedAwareIndexIo<'a, F> {
 /// or stale/truncated `open.tmp`; quarantines/removes broken transient files before returning error.
 pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, StorageError> {
     // Finish any interrupted session rotation before checking active session state.
-    let _ = finish_pending_rotation(fs);
+    finish_pending_rotation(fs)?;
     if fs.exists(SEG_TIMES_TMP) {
         let _ = fs.remove(SEG_TIMES_TMP);
     }
 
     if !fs.exists(SESSION_FILE) {
-        // Clean up any stale unreferenced open.tmp / session.tmp so future recordings are never blocked.
-        if fs.exists(OPEN_TMP) {
-            let _ = fs.remove(OPEN_TMP);
+        if fs.exists(SESSION_TMP) && read_fixed_file::<F, 80>(fs, SESSION_TMP)
+            .map_err(|_| StorageError::Io)?.and_then(|raw| SessionMeta::decode(&raw).ok()).is_some() {
+            fs.rename(SESSION_TMP, SESSION_FILE).map_err(|_| StorageError::Io)?;
+        } else {
+            quarantine_tail(fs)?;
+            if fs.exists(SESSION_TMP) { fs.remove(SESSION_TMP).map_err(|_| StorageError::Io)?; }
+            return Ok(StartupRecovery::Clean);
         }
-        if fs.exists(SESSION_TMP) {
-            let _ = fs.remove(SESSION_TMP);
-        }
-        return Ok(StartupRecovery::Clean);
     }
-    let raw = match read_exact_file::<F, 80>(fs, SESSION_FILE) {
-        Ok(r) => r,
-        Err(()) => {
-            cleanup_transient_session_files(fs, None);
-            remove_active_tmp_files(fs);
-            return Err(StorageError::MetaCorrupt);
-        }
-    };
-    let meta = match SessionMeta::decode(&raw) {
-        Ok(m) => m,
-        Err(()) => {
-            cleanup_transient_session_files(fs, None);
-            remove_active_tmp_files(fs);
-            return Err(StorageError::MetaCorrupt);
-        }
+    let Some(meta) = read_fixed_file::<F, 80>(fs, SESSION_FILE).map_err(|_| StorageError::Io)?
+        .and_then(|raw| SessionMeta::decode(&raw).ok()) else {
+        quarantine_tail(fs)?;
+        return Err(StorageError::MetaCorrupt);
     };
 
     let mut scan_io = ReclaimedAwareIndexIo::new(fs);
     let mut cursor = match segment_index::scan(&mut scan_io, meta.session_id, |_, _| {}) {
         Ok(c) => c,
         Err(err) => {
-            cleanup_transient_session_files(fs, Some(meta.active_segment));
+            if err != IndexError::Storage { quarantine_tail(fs)?; }
             return Err(StorageError::Index(err));
         }
     };
@@ -931,51 +953,47 @@ pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, Stor
     // If the session index already has an End record (e.g. crash between append_end and
     // removing session.bin), never write a new segment past End; just remove transient files.
     if cursor.end_reason().is_some() {
-        if fs.exists(OPEN_TMP) {
-            fs.remove(OPEN_TMP).map_err(|_| StorageError::Io)?;
-        }
+        // End proves the indexed session closed, not that an unrelated open
+        // tail is disposable. Preserve it outside the recording namespace.
+        quarantine_tail(fs)?;
         if fs.exists(SESSION_TMP) {
             let _ = fs.remove(SESSION_TMP);
         }
-        fs.remove(SESSION_FILE).map_err(|_| StorageError::Io)?;
         return Ok(StartupRecovery::ClosedWithoutOpenTail);
     }
 
     let mut write_io = FsIndexIo::new(fs);
     let frame_bytes = u64::from(meta.channels) * 2;
-    let outcome = if fs.exists(OPEN_TMP) && meta.verified_pcm_len >= frame_bytes {
+    let outcome = if cursor.segment_count() >= u64::from(meta.active_segment) {
+        // The segment index is already durable. Never republish a reclaimed WAV.
+        StartupRecovery::ClosedWithoutOpenTail
+    } else if cursor.segment_count() + 1 != u64::from(meta.active_segment) || cursor.frame_position() != meta.first_frame {
+        quarantine_tail(fs)?;
+        return Err(StorageError::MetaCorrupt);
+    } else if !fs.exists(OPEN_TMP) {
+        recover_renamed_wav(fs, &meta, &mut cursor)?
+    } else if meta.verified_pcm_len >= frame_bytes {
+        if file_size(fs, OPEN_TMP).map_err(|_| StorageError::Io)? < meta.verified_pcm_len.saturating_add(44) {
+            quarantine_tail(fs)?;
+            return Err(StorageError::Recovery(RecoveryError::Verification));
+        }
         let mut rec_io = FsRecoveryIo::new(fs, meta.active_segment, 44, meta.verified_pcm_len);
         let Recovered {
             frames,
             discarded_tail_bytes,
             sha256,
-        } = match recover_pcm(&mut rec_io, meta.sample_rate, meta.channels) {
-            Ok(r) => r,
-            Err(err) => {
-                drop(rec_io);
-                if cursor.end_reason().is_none() {
-                    let _ = segment_index::append_end(&mut write_io, &mut cursor, REASON_INTERRUPTED);
-                }
-                cleanup_transient_session_files(fs, Some(meta.active_segment));
-                return Err(StorageError::Recovery(err));
-            }
+        } = recover_pcm(&mut rec_io, meta.sample_rate, meta.channels).map_err(StorageError::Recovery)?;
+        drop(rec_io);
+        let record = SegmentRecord {
+            first_frame: meta.first_frame,
+            frames,
+            sample_rate: meta.sample_rate,
+            channels: meta.channels,
+            bytes: 44 + frames * frame_bytes,
+            sha256,
+            reason: REASON_INTERRUPTED,
         };
-
-        if cursor.segment_count() < u64::from(meta.active_segment) {
-            let record = SegmentRecord {
-                first_frame: meta.first_frame,
-                frames,
-                sample_rate: meta.sample_rate,
-                channels: meta.channels,
-                bytes: 44 + frames * frame_bytes,
-                sha256,
-                reason: REASON_INTERRUPTED,
-            };
-            if let Err(err) = segment_index::append_segment(&mut write_io, &mut cursor, &record) {
-                cleanup_transient_session_files(fs, Some(meta.active_segment));
-                return Err(StorageError::Index(err));
-            }
-        }
+        segment_index::append_segment(&mut write_io, &mut cursor, &record).map_err(StorageError::Index)?;
         StartupRecovery::Recovered {
             segment: meta.active_segment,
             frames,
@@ -985,12 +1003,7 @@ pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, Stor
         StartupRecovery::ClosedWithoutOpenTail
     };
 
-    if cursor.end_reason().is_none() {
-        if let Err(err) = segment_index::append_end(&mut write_io, &mut cursor, REASON_INTERRUPTED) {
-            cleanup_transient_session_files(fs, Some(meta.active_segment));
-            return Err(StorageError::Index(err));
-        }
-    }
+    segment_index::append_end(&mut write_io, &mut cursor, REASON_INTERRUPTED).map_err(StorageError::Index)?;
     if fs.exists(OPEN_TMP) {
         fs.remove(OPEN_TMP).map_err(|_| StorageError::Io)?;
     }
@@ -1018,6 +1031,7 @@ pub fn pending_wav_count<F: FsOps>(fs: &F) -> u32 {
         return count;
     }
 
+    if !fs.probe_only() { return count; }
     // Fallback for minimal FsOps mocks that don't implement `for_each_file`.
     let mut active_idx = 1u64;
     let mut wav_path = [0u8; 24];
@@ -1089,6 +1103,7 @@ pub fn next_archive_slot_after<F: FsOps>(fs: &F, after: u32) -> Option<u32> {
         return best;
     }
 
+    if !fs.probe_only() { return None; }
     // Fallback when `for_each_file` is unimplemented: probe across a bounded gap window
     // so cleaned-up earlier slots (e.g. slot 1 deleted while slot 2 remains) are still found.
     let mut path = [0u8; 48];
@@ -1123,6 +1138,7 @@ fn max_existing_archive_slot<F: FsOps>(fs: &F) -> u32 {
         return max_slot;
     }
 
+    if !fs.probe_only() { return u32::MAX; }
     // Fallback probe for minimal mocks across a bounded gap window.
     let mut slot = 1u32;
     let mut empty_run = 0u32;
@@ -1146,7 +1162,7 @@ fn max_existing_archive_slot<F: FsOps>(fs: &F) -> u32 {
 /// Checks if an archived slot has zero remaining `.wav` files; if so, deletes all
 /// `a<slot>_idx_*.bin` and `a<slot>_times.bin` files to reclaim metadata/inodes.
 pub fn cleanup_archive_slot_if_empty<F: FsOps>(fs: &F, slot: u32) {
-    if slot == 0 {
+    if slot == 0 || fs.exists(ROTATE_TMP) {
         return;
     }
     let mut has_wav = false;
@@ -1207,6 +1223,7 @@ pub fn cleanup_archive_slot_if_empty<F: FsOps>(fs: &F, slot: u32) {
         return;
     }
 
+    if !fs.probe_only() { return; }
     // Fallback for minimal mocks without `for_each_file`.
     let mut a_idx = [0u8; 48];
     let mut a_wav = [0u8; 32];
@@ -1254,6 +1271,7 @@ fn write_rotate_marker<F: FsOps>(fs: &F, slot: u32) -> Result<(), StorageError> 
 
 fn move_active_to_archive_slot<F: FsOps>(fs: &F, slot: u32) -> Result<(), StorageError> {
     let dir_ok = fs.for_each_file(&mut |_| false).is_ok();
+    if !dir_ok && !fs.probe_only() { return Err(StorageError::Io); }
     if dir_ok {
         // 1. Rename all active <seg>.wav -> a<slot>_<seg>.wav in stack-bounded batches.
         loop {
@@ -1279,7 +1297,7 @@ fn move_active_to_archive_slot<F: FsOps>(fs: &F, slot: u32) -> Result<(), Storag
                 let on = format_segment_name(seg, &mut old_p);
                 let nn = format_archive_segment_name(slot, seg, &mut new_p);
                 if fs.exists(&new_p[..nn]) {
-                    fs.remove(&old_p[..on]).map_err(|_| StorageError::Io)?;
+                    return Err(StorageError::Io);
                 } else {
                     fs.rename(&old_p[..on], &new_p[..nn])
                         .map_err(|_| StorageError::Io)?;
@@ -1308,13 +1326,9 @@ fn move_active_to_archive_slot<F: FsOps>(fs: &F, slot: u32) -> Result<(), Storag
             let mut new_p = [0u8; 48];
             for &seq in &batch[..count] {
                 let on = format_index_name(seq, b".bin", &mut old_p);
-                if seq == 0 {
-                    let _ = fs.remove(&old_p[..on]);
-                    continue;
-                }
                 let nn = format_archive_index_name(slot, seq, b".bin", &mut new_p);
                 if fs.exists(&new_p[..nn]) {
-                    fs.remove(&old_p[..on]).map_err(|_| StorageError::Io)?;
+                    return Err(StorageError::Io);
                 } else {
                     fs.rename(&old_p[..on], &new_p[..nn])
                         .map_err(|_| StorageError::Io)?;
@@ -1326,7 +1340,7 @@ fn move_active_to_archive_slot<F: FsOps>(fs: &F, slot: u32) -> Result<(), Storag
             let mut new_t = [0u8; 32];
             let tn = format_archive_times_name(slot, &mut new_t);
             if fs.exists(&new_t[..tn]) {
-                fs.remove(SEG_TIMES_FILE).map_err(|_| StorageError::Io)?;
+                return Err(StorageError::Io);
             } else {
                 fs.rename(SEG_TIMES_FILE, &new_t[..tn])
                     .map_err(|_| StorageError::Io)?;
@@ -1356,7 +1370,7 @@ fn move_active_to_archive_slot<F: FsOps>(fs: &F, slot: u32) -> Result<(), Storag
             if fs.exists(&wav_p[..on]) {
                 let nn = format_archive_segment_name(slot, seg, &mut a_wav);
                 if fs.exists(&a_wav[..nn]) {
-                    fs.remove(&wav_p[..on]).map_err(|_| StorageError::Io)?;
+                    return Err(StorageError::Io);
                 } else {
                     fs.rename(&wav_p[..on], &a_wav[..nn])
                         .map_err(|_| StorageError::Io)?;
@@ -1367,7 +1381,7 @@ fn move_active_to_archive_slot<F: FsOps>(fs: &F, slot: u32) -> Result<(), Storag
         if fs.exists(&idx_p[..on]) {
             let nn = format_archive_index_name(slot, k, b".bin", &mut a_idx);
             if fs.exists(&a_idx[..nn]) {
-                fs.remove(&idx_p[..on]).map_err(|_| StorageError::Io)?;
+                return Err(StorageError::Io);
             } else {
                 fs.rename(&idx_p[..on], &a_idx[..nn])
                     .map_err(|_| StorageError::Io)?;
@@ -1378,7 +1392,7 @@ fn move_active_to_archive_slot<F: FsOps>(fs: &F, slot: u32) -> Result<(), Storag
         let mut new_t = [0u8; 32];
         let tn = format_archive_times_name(slot, &mut new_t);
         if fs.exists(&new_t[..tn]) {
-            fs.remove(SEG_TIMES_FILE).map_err(|_| StorageError::Io)?;
+            return Err(StorageError::Io);
         } else {
             fs.rename(SEG_TIMES_FILE, &new_t[..tn])
                 .map_err(|_| StorageError::Io)?;
@@ -1392,20 +1406,12 @@ pub fn finish_pending_rotation<F: FsOps>(fs: &F) -> Result<(), StorageError> {
     if !fs.exists(ROTATE_TMP) {
         return Ok(());
     }
-    let slot = match read_exact_file::<F, 4>(fs, ROTATE_TMP) {
-        Ok(bytes) => u32::from_le_bytes(bytes),
-        Err(()) => {
-            let _ = fs.remove(ROTATE_TMP);
-            return Ok(());
-        }
-    };
-    if slot == 0 {
-        let _ = fs.remove(ROTATE_TMP);
-        return Ok(());
+    let slot = read_fixed_file::<F, 4>(fs, ROTATE_TMP).map_err(|_| StorageError::Io)?
+        .map(u32::from_le_bytes).unwrap_or(0);
+    if slot != 0 {
+        move_active_to_archive_slot(fs, slot)?;
     }
-    move_active_to_archive_slot(fs, slot)?;
-    let _ = fs.remove(ROTATE_TMP);
-    Ok(())
+    fs.remove(ROTATE_TMP).map_err(|_| StorageError::Io)
 }
 
 /// Rotates or cleans up any previous active session before starting a new recording session:
@@ -1416,11 +1422,10 @@ pub fn finish_pending_rotation<F: FsOps>(fs: &F) -> Result<(), StorageError> {
 ///   archives all active `<seg>.wav`, `idx_<k>.bin`, and `seg_times.bin` into the next monotonically
 ///   increasing slot `a<slot>_...` so oldest-first order is preserved with zero data loss, and
 ///   removes `rot.tmp`.
-/// - If `idx_1.bin` does NOT exist, cleans up any orphan active `<seg>.wav`, `idx_*.bin`, and
-///   `seg_times.bin` so a stale unindexed `1.wav` can never block future segment sealing.
+/// - Preserve orphan WAVs in a separate archive even when their index is missing.
 /// - Always clears stale `session.bin`, `session.tmp`, `open.tmp`, and active `.tmp` scratch files.
 pub fn rotate_previous_session<F: FsOps>(fs: &F) -> Result<(), StorageError> {
-    finish_pending_rotation(fs)?;
+    recover_pending_session(fs)?;
 
     let mut idx1_path = [0u8; 32];
     let idx1_len = format_index_name(1, b".bin", &mut idx1_path);
@@ -1437,19 +1442,20 @@ pub fn rotate_previous_session<F: FsOps>(fs: &F) -> Result<(), StorageError> {
         })
         .is_ok();
 
-    if has_idx1 && dir_ok {
+    if !dir_ok && !fs.probe_only() { return Err(StorageError::Io); }
+    if dir_ok {
         if has_active_wav {
             let slot = max_existing_archive_slot(fs)
                 .checked_add(1)
                 .ok_or(StorageError::Io)?;
             write_rotate_marker(fs, slot)?;
             move_active_to_archive_slot(fs, slot)?;
-            let _ = fs.remove(ROTATE_TMP);
+            fs.remove(ROTATE_TMP).map_err(|_| StorageError::Io)?;
         } else {
             // 0 active .wav files remain: cleanly remove all old active idx_*.bin and seg_times.bin.
             remove_all_active_index_bins(fs)?;
             if fs.exists(SEG_TIMES_FILE) {
-                let _ = fs.remove(SEG_TIMES_FILE);
+                fs.remove(SEG_TIMES_FILE).map_err(|_| StorageError::Io)?;
             }
         }
     } else if has_idx1 {
@@ -1477,75 +1483,27 @@ pub fn rotate_previous_session<F: FsOps>(fs: &F) -> Result<(), StorageError> {
                 .ok_or(StorageError::Io)?;
             write_rotate_marker(fs, slot)?;
             move_active_to_archive_slot(fs, slot)?;
-            let _ = fs.remove(ROTATE_TMP);
+            fs.remove(ROTATE_TMP).map_err(|_| StorageError::Io)?;
         } else {
             for k in 1..=max_seq {
                 let n = format_index_name(k, b".bin", &mut idx_p);
-                let _ = fs.remove(&idx_p[..n]);
+                fs.remove(&idx_p[..n]).map_err(|_| StorageError::Io)?;
             }
             if fs.exists(SEG_TIMES_FILE) {
-                let _ = fs.remove(SEG_TIMES_FILE);
+                fs.remove(SEG_TIMES_FILE).map_err(|_| StorageError::Io)?;
             }
         }
-    } else if dir_ok {
-        // No idx_1.bin (and any pending rot.tmp has already finished): clean up orphan active
-        // <seg>.wav, idx_*.bin, and seg_times.bin so future recording at 1.wav is never blocked.
-        remove_all_active_wav_files(fs)?;
-        remove_all_active_index_bins(fs)?;
-        if fs.exists(SEG_TIMES_FILE) {
-            let _ = fs.remove(SEG_TIMES_FILE);
-        }
     } else {
-        // Minimal mock without `for_each_file` and no `idx_1.bin`: remove any orphan `1.wav` + `seg_times.bin`.
-        let mut wav_p = [0u8; 24];
-        let wn = format_segment_name(1, &mut wav_p);
-        if fs.exists(&wav_p[..wn]) {
-            let _ = fs.remove(&wav_p[..wn]);
-        }
+        if fs.exists(b"1.wav\0") { return Err(StorageError::Io); }
         if fs.exists(SEG_TIMES_FILE) {
-            let _ = fs.remove(SEG_TIMES_FILE);
+            fs.remove(SEG_TIMES_FILE).map_err(|_| StorageError::Io)?;
         }
     }
 
     // Remove stray active temp/checkpoint files.
-    cleanup_transient_session_files(fs, None);
+    if fs.exists(SESSION_TMP) { fs.remove(SESSION_TMP).map_err(|_| StorageError::Io)?; }
     if dir_ok {
         remove_active_tmp_files(fs);
-    }
-    Ok(())
-}
-
-fn remove_all_active_wav_files<F: FsOps>(fs: &F) -> Result<(), StorageError> {
-    loop {
-        let mut batch = [0u32; 32];
-        let mut count = 0usize;
-        if fs
-            .for_each_file(&mut |name| {
-                if let Some(seg) = parse_segment_filename(name) {
-                    batch[count] = seg;
-                    count += 1;
-                    if count >= batch.len() {
-                        return false;
-                    }
-                }
-                true
-            })
-            .is_err()
-            || count == 0
-        {
-            break;
-        }
-        let mut removed_any = false;
-        let mut wav_p = [0u8; 24];
-        for &seg in &batch[..count] {
-            let n = format_segment_name(seg, &mut wav_p);
-            if fs.remove(&wav_p[..n]).is_ok() {
-                removed_any = true;
-            }
-        }
-        if !removed_any {
-            return Err(StorageError::Io);
-        }
     }
     Ok(())
 }
@@ -1554,8 +1512,7 @@ fn remove_all_active_index_bins<F: FsOps>(fs: &F) -> Result<(), StorageError> {
     loop {
         let mut batch = [0u64; 32];
         let mut count = 0usize;
-        if fs
-            .for_each_file(&mut |name| {
+        fs.for_each_file(&mut |name| {
                 if let Some(seq) = parse_index_filename(name) {
                     batch[count] = seq;
                     count += 1;
@@ -1565,9 +1522,8 @@ fn remove_all_active_index_bins<F: FsOps>(fs: &F) -> Result<(), StorageError> {
                 }
                 true
             })
-            .is_err()
-            || count == 0
-        {
+            .map_err(|_| StorageError::Io)?;
+        if count == 0 {
             break;
         }
         let mut removed_any = false;
@@ -1851,6 +1807,23 @@ pub fn scan_session_segments<F: FsOps, V: FnMut(u64, &SegmentRecord) -> bool>(
     archive_slot: u32,
     mut visit: V,
 ) -> Result<Option<[u8; 16]>, IndexError> {
+    scan_session_records(fs, archive_slot, true, |_, _, ordinal, rec| visit(ordinal, rec))
+}
+
+/// Recheck the immutable record at its actual index position (gaps also use indices).
+pub(crate) fn snapshot_record_matches<F: FsOps>(fs: &F, slot: u32, seq: u64, session: &[u8; 16], sha256: &[u8; 32]) -> Result<bool, IndexError> {
+    let mut buf = [0u8; 160];
+    Ok(read_index_into_stack(fs, slot, seq, &mut buf)? == Some(DRI2_SEGMENT_SIZE)
+        && &buf[..4] == DRI2_MAGIC && buf[4..20] == *session
+        && buf[20..28] == seq.to_le_bytes() && buf[28] == DRI2_KIND_SEGMENT
+        && buf[59..91] == *sha256 && buf[124..156] == Sha256::digest(&buf[..124])[..])
+}
+
+/// LIST uses validated index records and lengths. The receiver verifies the stream,
+/// and automatic reclamation independently hashes the current file before deletion.
+pub(crate) fn scan_session_records<F: FsOps, V: FnMut([u8; 16], u64, u64, &SegmentRecord) -> bool>(
+    fs: &F, archive_slot: u32, verify_wavs: bool, mut visit: V,
+) -> Result<Option<[u8; 16]>, IndexError> {
     let mut buf = [0u8; 160];
     let Some(first_len) = read_index_into_stack(fs, archive_slot, 1, &mut buf)? else {
         if has_session_index_after(fs, archive_slot, 1)? {
@@ -1942,9 +1915,8 @@ pub fn scan_session_segments<F: FsOps, V: FnMut(u64, &SegmentRecord) -> bool>(
                 };
 
                 // Skip segments whose `.wav` was already deleted/reclaimed on disk.
-                if fs.exists(wav_path) {
-                    let actual = hash_file(fs, wav_path).map_err(|_| IndexError::Storage)?;
-                    if actual != Some((bytes, sha256)) {
+                if fs.exists(wav_path) && (verify_wavs || file_size(fs, wav_path).map_err(|_| IndexError::Storage)? == bytes) {
+                    if verify_wavs && hash_file(fs, wav_path).map_err(|_| IndexError::Storage)? != Some((bytes, sha256)) {
                         return Err(IndexError::Corrupt);
                     }
                     let rec = SegmentRecord {
@@ -1956,7 +1928,7 @@ pub fn scan_session_segments<F: FsOps, V: FnMut(u64, &SegmentRecord) -> bool>(
                         sha256,
                         reason,
                     };
-                    if !visit(seg_ordinal, &rec) {
+                    if !visit(session, next_seq, seg_ordinal, &rec) {
                         return Ok(Some(session));
                     }
                 }
@@ -2070,6 +2042,9 @@ mod tests {
         files: RefCell<BTreeMap<String, Vec<u8>>>,
         fds: RefCell<BTreeMap<i32, OpenFd>>,
         next_fd: RefCell<i32>,
+        fail_open: core::cell::Cell<Option<&'static [u8]>>,
+        fail_remove: core::cell::Cell<Option<&'static [u8]>>,
+        wav_reads: core::cell::Cell<usize>,
     }
 
     impl MemFs {
@@ -2078,6 +2053,9 @@ mod tests {
                 files: RefCell::new(BTreeMap::new()),
                 fds: RefCell::new(BTreeMap::new()),
                 next_fd: RefCell::new(3),
+                fail_open: Default::default(),
+                fail_remove: Default::default(),
+                wav_reads: Default::default(),
             }
         }
 
@@ -2092,6 +2070,7 @@ mod tests {
             self.files.borrow().contains_key(&Self::key(path))
         }
         fn open(&self, path: &[u8], flags: u32) -> Result<i32, ()> {
+            if self.fail_open.get() == Some(path) { return Err(()); }
             let k = Self::key(path);
             let mut files = self.files.borrow_mut();
             if !files.contains_key(&k) {
@@ -2113,6 +2092,7 @@ mod tests {
             let ofd = fds.get_mut(&fd).ok_or(())?;
             let files = self.files.borrow();
             let data = files.get(&ofd.path).ok_or(())?;
+            if ofd.path.ends_with(".wav") { self.wav_reads.set(self.wav_reads.get() + 1); }
             if ofd.pos >= data.len() {
                 return Ok(0);
             }
@@ -2158,6 +2138,7 @@ mod tests {
             Ok(())
         }
         fn remove(&self, path: &[u8]) -> Result<(), ()> {
+            if self.fail_remove.get() == Some(path) { return Err(()); }
             self.files.borrow_mut().remove(&Self::key(path)).map(|_| ()).ok_or(())
         }
         fn has_index_after(&self, seq: u64) -> Result<bool, ()> {
@@ -2177,6 +2158,155 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn recovery_indexes_renamed_wav_even_if_checkpoint_precedes_last_write() {
+        let fs = MemFs::new();
+        checkpoint_session(&fs, &SessionMeta {
+            session_id: [8; 16], active_segment: 1, first_frame: 0,
+            verified_pcm_len: 0, sample_rate: 16_000, channels: 1,
+        }).unwrap();
+        let mut wav = pcm16_header(16_000, 1, 2).unwrap().to_vec();
+        wav.extend([1, 2, 3, 4]);
+        fs.files.borrow_mut().insert("1.wav".into(), wav.clone());
+        assert!(matches!(recover_pending_session(&fs), Ok(StartupRecovery::Recovered { frames: 2, .. })));
+        let cursor = segment_index::scan(&mut FsIndexIo::new(&fs), [8; 16], |_, _| {}).unwrap();
+        assert_eq!((cursor.segment_count(), cursor.audio_frames()), (1, 2));
+        assert_eq!(cursor.end_reason(), Some(REASON_INTERRUPTED));
+        assert_eq!(fs.files.borrow()["1.wav"], wav);
+    }
+
+    #[test]
+    fn recovery_io_errors_preserve_checkpoint_until_retry() {
+        for bad_file in [SESSION_FILE, OPEN_TMP, &b"1.tmp\0"[..], b"idx_1.tmp\0", b"idx_2.tmp\0"] {
+            let fs = MemFs::new();
+            checkpoint_session(&fs, &SessionMeta {
+                session_id: [8; 16], active_segment: 1, first_frame: 0,
+                verified_pcm_len: 4, sample_rate: 16_000, channels: 1,
+            }).unwrap();
+            fs.files.borrow_mut().insert("open.tmp".into(), alloc::vec![7; 48]);
+            fs.fail_open.set(Some(bad_file));
+            assert!(recover_pending_session(&fs).is_err());
+            assert!(fs.exists(SESSION_FILE) && fs.exists(OPEN_TMP), "{bad_file:?}");
+            assert!(rotate_previous_session(&fs).is_err());
+            fs.fail_open.set(None);
+            recover_pending_session(&fs).unwrap();
+            let cursor = segment_index::scan(&mut FsIndexIo::new(&fs), [8; 16], |_, _| {}).unwrap();
+            assert_eq!((cursor.segment_count(), cursor.audio_frames()), (1, 2));
+            assert_eq!(cursor.end_reason(), Some(REASON_INTERRUPTED));
+            assert!(fs.fds.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn rotation_refuses_collisions_and_failed_marker_cleanup() {
+        let fs = MemFs::new();
+        write_rotate_marker(&fs, 1).unwrap();
+        fs.files.borrow_mut().insert("1.wav".into(), alloc::vec![1]);
+        fs.files.borrow_mut().insert("a1_1.wav".into(), alloc::vec![2]);
+        assert_eq!(recover_pending_session(&fs), Err(StorageError::Io));
+        assert_eq!(fs.files.borrow()["1.wav"], [1]);
+        assert_eq!(fs.files.borrow()["a1_1.wav"], [2]);
+        fs.remove(b"a1_1.wav\0").unwrap();
+        fs.fail_remove.set(Some(ROTATE_TMP));
+        assert_eq!(rotate_previous_session(&fs), Err(StorageError::Io));
+        assert!(fs.exists(ROTATE_TMP));
+        fs.fail_remove.set(None);
+        rotate_previous_session(&fs).unwrap();
+        assert_eq!(fs.files.borrow()["a1_1.wav"], [1]);
+        assert!(!fs.exists(ROTATE_TMP));
+    }
+
+    fn sealed(fs: &MemFs, sid: u8, count: u32) {
+        let mut c = segment_index::scan(&mut FsIndexIo::new(fs), [sid; 16], |_, _| {}).unwrap();
+        for n in 1..=count {
+            let mut wav = pcm16_header(16_000, 1, 1).unwrap().to_vec();
+            wav.extend([sid, n as u8]);
+            fs.files.borrow_mut().insert(std::format!("{n}.wav"), wav);
+            record_sealed_segment(fs, &mut c, n, u64::from(n-1), 1, 16_000, 1, REASON_NORMAL).unwrap();
+        }
+    }
+
+    fn first_page(b: &mut impl crate::sender::Backend) -> crate::sender::Entry {
+        let mut page = [crate::sender::Entry { id: [0;16], session: [0;16], seq: 0, start_ms: 0, duration_ms: 0, bytes: 0, interrupted: false }; 4];
+        assert!(b.list(0, &mut page).unwrap().0 > 0);
+        page[0]
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_read_or_reclaim_reused_active_name() {
+        use crate::sender::{Backend, FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 1, 1);
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0)).with_auto_reclaim(true);
+        let id = first_page(&mut b).id;
+        let hash = b.manifest_info(&id).unwrap().0;
+        rotate_previous_session(&fs).unwrap();
+        sealed(&fs, 2, 1);
+        assert_eq!(b.read_sealed(&id, &hash, 1, 44, &mut [0;2]), Err(5));
+        assert_eq!(b.commit(&id, &hash), Err(5));
+        assert_eq!(pending_wav_count(&fs), 2);
+    }
+
+    #[test]
+    fn reclaim_verifies_audio_and_retries_failed_remove() {
+        use crate::sender::{Backend, FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 1, 1);
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0)).with_auto_reclaim(true);
+        let id = first_page(&mut b).id;
+        let hash = b.manifest_info(&id).unwrap().0;
+        fs.files.borrow_mut().get_mut("1.wav").unwrap()[44] ^= 1;
+        assert_eq!(b.commit(&id, &hash), Err(5));
+        fs.files.borrow_mut().get_mut("1.wav").unwrap()[44] ^= 1;
+        fs.fail_remove.set(Some(b"1.wav\0"));
+        assert_eq!(b.commit(&id, &hash), Err(8));
+        fs.fail_remove.set(None);
+        b.commit(&id, &hash).unwrap();
+        assert!(!fs.exists(b"1.wav\0"));
+        b.commit(&id, &hash).unwrap();
+    }
+
+    #[test]
+    fn continuous_list_filters_old_archive_before_filling_snapshot() {
+        use crate::sender::{Backend, FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 1, 32);
+        rotate_previous_session(&fs).unwrap();
+        sealed(&fs, 2, 1);
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0));
+        b.set_list_session(Some([2; 16]));
+        assert_eq!(first_page(&mut b).session, [2; 16]);
+        b.set_list_session(None);
+        assert_eq!(first_page(&mut b).session, [1; 16]);
+    }
+
+    #[test]
+    fn retained_batch_advances_without_reading_audio_during_list() {
+        use crate::sender::{Backend, FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 1, 33);
+        fs.wav_reads.set(0);
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0));
+        let mut page = [first_page(&mut b); 4];
+        assert_eq!(fs.wav_reads.get(), 0);
+        let mut cursor = 0;
+        loop {
+            let (count, next) = b.list(cursor, &mut page).unwrap();
+            for e in &page[..count] {
+                let hash = b.manifest_info(&e.id).unwrap().0;
+                b.commit(&e.id, &hash).unwrap();
+            }
+            if next == 0 { break; }
+            cursor = next;
+        }
+        assert_eq!(first_page(&mut b).seq, 33);
+        assert_eq!(pending_wav_count(&fs), 33);
     }
 
     #[test]
@@ -2595,19 +2725,20 @@ mod tests {
     }
 
     #[test]
-    fn rotation_cleans_orphan_active_wav_without_idx_so_new_recording_never_bricks() {
+    fn rotation_preserves_orphan_active_wav_without_idx_and_frees_active_name() {
         let fs = MemFs::new();
         let hdr = pcm16_header(16_000, 1, 16).unwrap();
         let mut wav = Vec::from(&hdr[..]);
         wav.extend(core::iter::repeat(0x77u8).take(32));
         // Crash after open.tmp -> 1.wav rename, before idx_1.bin was published.
-        fs.files.borrow_mut().insert(String::from("1.wav"), wav);
+        fs.files.borrow_mut().insert(String::from("1.wav"), wav.clone());
         record_segment_time(&fs, 1, 1_700_000_000_000).unwrap();
 
         rotate_previous_session(&fs).unwrap();
         assert!(!fs.exists(b"1.wav\0"));
         assert!(!fs.exists(SEG_TIMES_FILE));
-        assert_eq!(pending_wav_count(&fs), 0);
+        assert_eq!(fs.files.borrow()["a1_1.wav"], wav);
+        assert_eq!(pending_wav_count(&fs), 1);
     }
 
     #[test]
@@ -2676,6 +2807,7 @@ mod tests {
             StartupRecovery::ClosedWithoutOpenTail
         );
         assert!(!fs.exists(b"3.wav\0"));
+        assert_eq!(fs.files.borrow()["1.pcm"].len(), 44 + 80);
         assert!(!fs.exists(OPEN_TMP));
         assert!(!fs.exists(SESSION_FILE));
     }
@@ -2684,6 +2816,7 @@ mod tests {
     fn fallback_without_for_each_file_handles_archive_slot_gaps_and_rotation() {
         struct NoDirFs(MemFs);
         impl FsOps for NoDirFs {
+            fn probe_only(&self) -> bool { true }
             fn exists(&self, path: &[u8]) -> bool { self.0.exists(path) }
             fn open(&self, path: &[u8], flags: u32) -> Result<i32, ()> { self.0.open(path, flags) }
             fn read(&self, fd: i32, out: &mut [u8]) -> Result<usize, ()> { self.0.read(fd, out) }
