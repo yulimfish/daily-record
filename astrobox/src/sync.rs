@@ -406,6 +406,9 @@ pub async fn on_message(addr: &str, module: &str, payload: Payload) {
                         }
                         s.active_request = at.transfer.next_request_id();
                         s.active_transfer = None;
+                        if s.last_error.is_some() {
+                            s.status = "Persist failed".to_string();
+                        }
                         return NextAction::StartNextTransfer;
                     }
                     match at.transfer.next() {
@@ -467,12 +470,15 @@ async fn start_next_transfer() {
             s.current_seq = None;
             s.current_bytes_done = 0;
             s.current_bytes_total = 0;
-            s.status = format!("Synced {} segments", PERSIST.list_segments().len());
+            if s.last_error.is_none() {
+                s.status = format!("Synced {} segments", PERSIST.list_segments().len());
+            }
             return None;
         }
         let entry = s.queue.remove(0);
         let root = PathBuf::from("segments");
         let _ = std::fs::create_dir_all(&root);
+        cleanup_staging_for_id(&root, &entry.id);
         let xfer_id = if s.active_transfer_id != 0 { s.active_transfer_id } else { rand_u64() };
         let req_id = if s.active_request != 0 { s.active_request } else { 1 };
         let mut transfer = match Transfer::new_listed(root, entry.id, xfer_id, req_id, entry.session, entry.seq) {
@@ -651,5 +657,56 @@ async fn export_wav_bytes(default_name: &str, wav_bytes: Vec<u8>) {
                 s.status = "Export finish failed".to_string();
             });
         }
+    }
+}
+
+fn cleanup_staging_for_id(root: &std::path::Path, id: &[u8; 16]) {
+    let prefix = format!("{}-", hex_id(id));
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with(&prefix) && (name.ends_with(".part") || name.ends_with(".wav")) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_staging_for_id_removes_only_matching_part_and_wav() {
+        let mut r = [0u8; 4];
+        let _ = getrandom::fill(&mut r);
+        let dir = std::env::temp_dir().join(format!(
+            "daily-record-sync-stage-{}-{:08x}",
+            std::process::id(),
+            u32::from_le_bytes(r)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let id_a = [0xaa; 16];
+        let id_b = [0xbb; 16];
+        let hex_a = hex_id(&id_a);
+        let hex_b = hex_id(&id_b);
+
+        std::fs::write(dir.join(format!("{hex_a}-1.part")), b"partial").unwrap();
+        std::fs::write(dir.join(format!("{hex_a}-1.wav")), b"stale-wav").unwrap();
+        std::fs::write(dir.join(format!("{hex_b}-1.part")), b"other").unwrap();
+        std::fs::write(dir.join("keep.txt"), b"keep").unwrap();
+
+        cleanup_staging_for_id(&dir, &id_a);
+
+        assert!(!dir.join(format!("{hex_a}-1.part")).exists());
+        assert!(!dir.join(format!("{hex_a}-1.wav")).exists());
+        assert!(dir.join(format!("{hex_b}-1.part")).exists());
+        assert!(dir.join("keep.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
