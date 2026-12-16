@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use crate::astrobox::psys_host_v4::{
     canopusconnect::{self, Payload},
@@ -11,14 +11,14 @@ use crate::astrobox::psys_host_v4::{
     timer,
 };
 use crate::control;
-use crate::persist::{self, PersistStore, SessionPersistStore, StoredSegment};
+use crate::persist::{self, FsPersistStore, PersistStore, StoredSegment};
 use crate::transfer::Transfer;
 use crate::wire;
 
 pub const MODULE_ID: &str = "daily_record";
 pub const SYNC_TIMER_PAYLOAD: &str = "daily_record_sync_tick";
 
-static PERSIST: SessionPersistStore = SessionPersistStore::new();
+static PERSIST: LazyLock<FsPersistStore> = LazyLock::new(|| FsPersistStore::new("persist"));
 static LISTENING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static STATE: Mutex<Option<SyncState>> = Mutex::new(None);
 
@@ -387,15 +387,18 @@ pub async fn on_message(addr: &str, module: &str, payload: Payload) {
                         let wav_path = PathBuf::from("segments").join(format!("{id_hex}-1.wav"));
                         match std::fs::read(&wav_path) {
                             Ok(wav_bytes) => {
-                                let _ = PERSIST.put_segment(StoredSegment {
+                                if let Err(e) = PERSIST.put_segment(StoredSegment {
                                     id: entry.id,
                                     session: entry.session,
                                     seq: entry.seq,
                                     start_ms: entry.start_ms,
                                     duration_ms: entry.duration_ms,
                                     wav_bytes,
-                                });
-                                let _ = std::fs::remove_file(&wav_path);
+                                }) {
+                                    s.last_error = Some(format!("Persist segment failed: {e}"));
+                                } else {
+                                    let _ = std::fs::remove_file(&wav_path);
+                                }
                             }
                             Err(e) => {
                                 s.last_error = Some(format!("Read cached WAV failed: {e}"));

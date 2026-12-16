@@ -82,10 +82,10 @@ Latest direction overrides the original five-minute recommendation: no duration-
 | 路线 | 状态 | 说明 |
 | --- | --- | --- |
 | UI（Aeris UI） | 完成并 Mirage 验收 | `daily_record/src/ui.rs`；`.ko` 89,780 B；`q66-test/q66cn-179/ui/screenshots/` 含启动器、`Record` 点击后状态更新。依赖 `build/Aeris-UI`（上游 rev 见 `third_party/aeris-ui.rev`，加 `band-11-179` 特性的补丁见 `third_party/aeris-ui-band-11-179.patch`），`daily_record/Cargo.toml` 已改为相对路径 `../build/Aeris-UI/crates/aeris-ui`，并提供 `third_party/fetch-aeris-ui.sh` 一键复现克隆与打补丁。 |
-| 传输与导出 | 除持久化外完成 | 手表端 `FsBackend`+导出同意门控；手机端 `astrobox/src/{persist,sync,view,ui}.rs`，`persist.rs` 为持久化预留 trait，当前仅会话内存实现，待 AstroBox-NG 持久化合并后接入。`.abp` 打包通过。联调：AstroBox.app 无 CLI 且无辅助功能权限，改用同一 Rust `CanopusConnect`+Mirage 桥完成 `HELLO→LIST→SELECT→READ→COMMIT` 并拼出 WAV；**尚未在 AstroBox.app GUI 中实机点过**。 |
+| 传输与导出 | 持久化已接入，待 GUI 联调 | 手表端 `FsBackend`+导出同意门控；手机端 `astrobox/src/{persist,sync,view,ui}.rs`：已核查上游 `AstroBox-NG`（`4d2e932`）v4 运行时通过 `preopened_dir(&self.plugin_root, ".", FsPerms::ReadWrite)` 提供插件目录读写（无独立 KV/storage WIT 接口），`persist.rs` 新增 `FsPersistStore`（原子写 `./persist/{id}.wav` + `.meta.json` 并校验 WAV 头与长度）并接入 `sync.rs`，`astrobox` 主机测试 47/47 通过，`.abp` 已重新打包至 `build/astrobox/dist/daily-record.abp`（173,068 B）。注：上游 `PluginManager::activate_staged_plugin` 在插件升级覆盖安装时会替换 `plugin_root/<name>`，正常重启则保留。联调准备：`q66-test/q66cn-179/transfer/run_transfer179.py` 及 `build/mirage-bridge/.../smoke`、`build/Facetory/.../package_lua_watchface`、`build/run179/canopus` 均已就位，**尚未在 AstroBox.app GUI 中实机点过**。 |
 | 睡眠检测与长时熄屏 | uORB 注入、低空间与 16 分钟长时熄屏均已验收 | `daily_record/src/sleep.rs` + `lib.rs` 自动暂停钩子已合入（`316cfae`）。2026-12-16：1) 修复低空间生产缺陷（`src/recording.rs`、`capture_pipeline.rs`、`lib.rs`），`q66-test/q66cn-179/lowspace/` 重测通过（`VERIFIED LOWSPACE`，5 段 655,250 帧无损、`end_reason=NO_SPACE`）；2) `q66-test/q66cn-179/sleep_inject/` 通过固件 uORB `algo_sleep` 注入实证（`VERIFIED SLEEP_INJECT`）；3) 修复 `daily_record` 睡眠暂停/唤醒 `SegmentIndex` 连续性（`Recorder::seal_current_segment`、`CapturePipeline::{pause_for_sleep, resume_from_sleep, has_active_session}`，暂停封存当前段但不写 `End`，唤醒后在同一会话内无缝续写下一段）；4) 修复 `q66-test/q66cn-179/longrun/`（`WARMUP_MS=60s`、启动清理残留 `open.tmp`/`session.bin`、增加阶段断点，`verify.py` 适配 QEMU 虚拟定时器 `0.756x` 速率且 `dropped_bytes=0`），Mirage `.179` 16 分钟熄屏实测通过（`VERIFIED LONGRUN`：88 个满 256 KiB WAV + 尾段 `89.wav`，11,608,640 帧零丢帧连续无损、`elapsed=960007 ms`、`screen_off_ticks=16337`、`end_reason=NORMAL`、90 条 `DRI2` 索引）。 |
 
 ### 未完成 / 待办
-1. AstroBox.app GUI 内 Mirage Connect 真实联调；
-2. AstroBox-NG 持久化合并后实现 `PersistStore`；
+1. AstroBox.app GUI 内 Mirage Connect 真实联调（含重启 AstroBox.app 验证 `./persist/` 持久化回显与导出）；
+2. 若上游后续新增独立 `plugin_data` 目录或 KV WIT 接口，再迁移 `FsPersistStore` 根目录/实现（当前升级覆盖安装会替换 `plugin_root/<name>`）；
 3. `UnverifiedBackend` 路径仍 fail-closed，仅在手表端导出同意开启后才走 `FsBackend`。
