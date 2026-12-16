@@ -601,11 +601,28 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
 }
 
 impl<Q: SpaceQuery, O: FirmwareMicOps> CapturePipeline<CanopusFsSink<Q>, O> {
-    pub fn checkpoint_open(&self) -> Result<(), PipelineError> {
+    pub fn start_session(&mut self, ctx: *const ContextV1, fs: *const CanopusFsObj,
+                         space: Q, session: [u8; 16], epoch_ms: u64) -> Result<(), PipelineError> {
+        // Refusing a start must not rotate the last session or invalidate an
+        // active transfer. The recorder checks capacity again after rotation.
+        if self.has_active_session() { return Err(PipelineError::AlreadyRunning); }
+        let report = space.query_data_space().ok_or(PipelineError::SpaceUnavailable)?;
+        if !report.can_accept_segment(self.reserve_bytes, 0) {
+            return Err(PipelineError::OutOfSpace);
+        }
+        let sink = CanopusFsSink::new_with_epoch(ctx, fs, space, session, epoch_ms)
+            .map_err(|_| PipelineError::SinkIo)?;
+        self.start(sink)
+    }
+
+    pub fn checkpoint_open(&mut self) -> Result<(), PipelineError> {
         let Some(rec) = self.recorder.as_ref() else {
             return Ok(());
         };
-        rec.sink().checkpoint().map_err(|_| PipelineError::SinkIo)
+        rec.sink().checkpoint().map_err(|_| PipelineError::SinkIo)?;
+        let report = rec.sink().space.query_data_space().ok_or(PipelineError::SpaceUnavailable)?;
+        self.low_space_warning = report.is_low_space(self.reserve_bytes, self.mic.stats().buffered_bytes as u64);
+        Ok(())
     }
 
     /// Updates the wall-clock UTC timestamp (ms) for the next opened segment
@@ -1120,6 +1137,9 @@ mod tests {
         let mut pcm = [1, 2, 3, 4];
         unsafe { af_capture_callback(pcm.as_mut_ptr(), 4); }
         pipe.poll_drain().unwrap();
+        available.set(DEFAULT_RESERVE_BYTES + LOW_SPACE_WARN_BYTES);
+        pipe.checkpoint_open().unwrap();
+        assert!(pipe.status().low_space_warning);
         available.set(DEFAULT_RESERVE_BYTES);
         unsafe { af_capture_callback(pcm.as_mut_ptr(), 4); }
         assert_eq!(pipe.stop_and_finalize(REASON_NORMAL), Err(PipelineError::OutOfSpace));
@@ -1128,6 +1148,10 @@ mod tests {
         let cursor = segment_index::scan(&mut FsIndexIo::new(&cfs), id, |_, _| {}).unwrap();
         assert_eq!(cursor.end_reason(), Some(segment_index::REASON_NO_SPACE));
         assert_eq!(pipe.status().persisted_frames, 2);
+        assert_eq!(pipe.start_session(ctx, &vtable, ShrinkingSpace(&available), [7; 16], 0),
+                   Err(PipelineError::OutOfSpace));
+        assert_eq!(&host_fs.files.borrow()["1.wav"][44..], &pcm);
+        assert!(cfs.exists(b"idx_1.bin\0"));
     }
 
     #[test]

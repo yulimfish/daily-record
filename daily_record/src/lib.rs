@@ -593,21 +593,10 @@ pub fn start_recording(ctx: *const ContextV1, session_id: [u8; 16]) -> Result<()
     PAUSED_FOR_SLEEP.store(false, Ordering::Release);
     ui::set_sleep_paused(false);
     let start_epoch_ms = current_epoch_ms(ctx);
-    let sink = match capture_pipeline::CanopusFsSink::new_with_epoch(
-        ctx,
-        c.fs,
-        fs_space::Q66cn179SpaceQuery::new(),
-        session_id,
-        start_epoch_ms,
-    ) {
-        Ok(s) => s,
-        Err(()) => {
-            unsafe { *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = None; }
-            return Err(capture_pipeline::PipelineError::SinkIo);
-        }
-    };
     CHECKPOINT_TICKS.store(0, Ordering::Release);
-    let res = unsafe { (*core::ptr::addr_of_mut!(PIPELINE)).start(sink) };
+    let res = unsafe { (*core::ptr::addr_of_mut!(PIPELINE)).start_session(
+        ctx, c.fs, fs_space::Q66cn179SpaceQuery::new(), session_id, start_epoch_ms,
+    ) };
     if res.is_ok() {
         ui::set_ui_phase(0);
     } else {
