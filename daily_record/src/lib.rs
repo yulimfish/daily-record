@@ -504,7 +504,7 @@ unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void
     if !pipe.is_running() {
         return;
     }
-    let drained = pipe.poll_drain().and_then(|_| {
+    let drained = pipe.poll_drain_at(current_monotonic_ms(ctx)).and_then(|_| {
         let ticks = CHECKPOINT_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         if ticks % 20 == 0 { pipe.checkpoint_open()?; }
         Ok(())
@@ -514,7 +514,7 @@ unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void
             capture_pipeline::PipelineError::OutOfSpace => {
                 daily_record_core::segment_index::REASON_NO_SPACE
             }
-            capture_pipeline::PipelineError::Mic(_) => {
+            capture_pipeline::PipelineError::Mic(_) | capture_pipeline::PipelineError::CaptureDiscontinuity => {
                 daily_record_core::segment_index::REASON_CAPTURE_ERROR
             }
             _ => daily_record_core::segment_index::REASON_WRITE_ERROR,
@@ -571,11 +571,15 @@ pub fn start_recording(ctx: *const ContextV1, session_id: [u8; 16]) -> Result<()
     if !ACTIVE.load(Ordering::Acquire) || !start_drain_timer(ctx, c) {
         return Err(capture_pipeline::PipelineError::NotRunning);
     }
-    if startup_recovery_code() == 3 {
+    let cfs = storage::CanopusFs::new(ctx, c.fs);
+    if startup_recovery_code() == 3 || cfs.exists(storage::OPEN_TMP) || cfs.exists(storage::SESSION_FILE)
+        || cfs.exists(storage::SESSION_TMP) {
         // A corrupt marker may already have been quarantined. Retry on explicit
         // Record, but never rotate over a still-failing recovery.
-        let recovered = storage::recover_pending_session(&storage::CanopusFs::new(ctx, c.fs))
-            .map_err(|_| capture_pipeline::PipelineError::SinkIo)?;
+        let recovered = storage::recover_pending_session(&cfs).map_err(|_| {
+            STARTUP_RECOVERY.store(3, Ordering::Release);
+            capture_pipeline::PipelineError::SinkIo
+        })?;
         STARTUP_RECOVERY.store(recovery_code(recovered), Ordering::Release);
     }
     unsafe {
@@ -1450,6 +1454,27 @@ mod tests {
             quickapp: core::ptr::null(),
         };
         (services, ctx)
+    }
+
+    #[test]
+    fn explicit_start_retries_a_failed_save_without_reboot() {
+        let _guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        MOCK_VFS.with(|c| *c.borrow_mut() = MockVfsState::new());
+        let (mut services, mut ctx) = make_mock_context();
+        services.group_version[SVC_TIME as usize] = 2;
+        ctx.services = core::ptr::from_ref(&services).cast();
+        let ptr = core::ptr::from_ref(&ctx).cast();
+        assert_eq!(canopus_mod_prepare(ptr), 0);
+        assert_eq!(activate(ptr), 0);
+        TIMER_ID.store(7, Ordering::Release);
+        MOCK_VFS.with(|c| {
+            c.borrow_mut().files.insert("open.tmp".into(), std::vec![42; 80]);
+            c.borrow_mut().files.insert("session.bin".into(), std::vec![0; 4]);
+        });
+        let result = start_recording(ptr, [7; 16]);
+        let _ = canopus_mod_stop(ptr);
+        assert_eq!(result, Err(capture_pipeline::PipelineError::SinkIo));
+        assert!(MOCK_VFS.with(|c| c.borrow().files.get("1.pcm") == Some(&std::vec![42; 80])));
     }
 
     #[test]

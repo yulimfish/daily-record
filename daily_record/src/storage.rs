@@ -424,7 +424,9 @@ impl SessionMeta {
         let verified_pcm_len = u64::from_le_bytes(buf[32..40].try_into().unwrap());
         let sample_rate = u32::from_le_bytes(buf[40..44].try_into().unwrap());
         let channels = u16::from_le_bytes(buf[44..46].try_into().unwrap());
-        if active_segment == 0 || sample_rate == 0 || channels == 0 {
+        if active_segment == 0 || sample_rate != u32::from(crate::mic::SAMPLE_RATE_HZ)
+            || channels != crate::mic::CHANNELS
+            || verified_pcm_len > daily_record_core::recording::DEFAULT_SEGMENT_BUDGET_BYTES - 44 {
             return Err(());
         }
         Ok(Self {
@@ -887,7 +889,8 @@ fn recover_renamed_wav<F: FsOps>(fs: &F, meta: &SessionMeta, cursor: &mut Cursor
     let frame_bytes = 2 * u64::from(meta.channels);
     let pcm = size.saturating_sub(44);
     let frames = pcm / frame_bytes;
-    if pcm % frame_bytes != 0 || pcm < meta.verified_pcm_len || size > u64::from(u32::MAX)
+    if pcm % frame_bytes != 0 || pcm < meta.verified_pcm_len
+        || size > daily_record_core::recording::DEFAULT_SEGMENT_BUDGET_BYTES
         || daily_record_core::recovery::pcm16_header(meta.sample_rate, meta.channels, frames) != Ok(header)
     {
         return Err(StorageError::Recovery(RecoveryError::Verification));
@@ -1005,12 +1008,19 @@ pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, Stor
 
     segment_index::append_end(&mut write_io, &mut cursor, REASON_INTERRUPTED).map_err(StorageError::Index)?;
     if fs.exists(OPEN_TMP) {
-        fs.remove(OPEN_TMP).map_err(|_| StorageError::Io)?;
+        // A checkpoint only proves the prefix. Preserve any additional bytes
+        // separately, including audio captured before the first checkpoint.
+        let bytes = file_size(fs, OPEN_TMP).map_err(|_| StorageError::Io)?;
+        if bytes > 44 + meta.verified_pcm_len || (bytes > 44 && matches!(outcome, StartupRecovery::ClosedWithoutOpenTail)) {
+            quarantine_tail(fs)?;
+        } else {
+            fs.remove(OPEN_TMP).map_err(|_| StorageError::Io)?;
+        }
     }
     if fs.exists(SESSION_TMP) {
         let _ = fs.remove(SESSION_TMP);
     }
-    fs.remove(SESSION_FILE).map_err(|_| StorageError::Io)?;
+    if fs.exists(SESSION_FILE) { fs.remove(SESSION_FILE).map_err(|_| StorageError::Io)?; }
     Ok(outcome)
 }
 
@@ -2157,6 +2167,44 @@ mod tests {
                 }
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn recovery_rejects_impossible_checkpoints_before_creating_wav() {
+        for (sample_rate, channels, verified_pcm_len) in [(8000, 1, 4), (16000, 2, 4), (16000, 1, 262102)] {
+            let fs = MemFs::new();
+            checkpoint_session(&fs, &SessionMeta {
+                session_id: [8; 16], active_segment: 1, first_frame: 0,
+                verified_pcm_len, sample_rate, channels,
+            }).unwrap();
+            fs.files.borrow_mut().insert("open.tmp".into(), alloc::vec![42; 48]);
+            assert_eq!(recover_pending_session(&fs), Err(StorageError::MetaCorrupt));
+            assert!(!fs.exists(b"1.wav\0"));
+            assert!(fs.exists(b"1.pcm\0"));
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_uncheckpointed_audio_outside_the_verified_wav() {
+        for verified in [0, 2] {
+            let fs = MemFs::new();
+            checkpoint_session(&fs, &SessionMeta {
+                session_id: [8; 16], active_segment: 1, first_frame: 0,
+                verified_pcm_len: verified, sample_rate: 16_000, channels: 1,
+            }).unwrap();
+            let mut original = alloc::vec![0; 44];
+            original.extend([1, 2, 3, 4]);
+            fs.files.borrow_mut().insert("open.tmp".into(), original.clone());
+            recover_pending_session(&fs).unwrap();
+            assert_eq!(fs.files.borrow().get("1.pcm"), Some(&original));
+            if verified == 0 {
+                assert!(!fs.exists(b"1.wav\0"));
+            } else {
+                assert_eq!(&fs.files.borrow()["1.wav"][44..], &[1, 2]);
+            }
+            assert_eq!(recover_pending_session(&fs).unwrap(), StartupRecovery::Clean);
+            assert!(!fs.exists(b"2.pcm\0"));
         }
     }
 
