@@ -995,12 +995,19 @@ pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, Stor
             return Err(StorageError::Recovery(RecoveryError::Verification));
         }
         let mut rec_io = FsRecoveryIo::new(fs, meta.active_segment, 44, meta.verified_pcm_len);
+        let recovered = recover_pcm(&mut rec_io, meta.sample_rate, meta.channels);
+        // Before any scratch writes, verification can fail only on a conflicting
+        // published WAV. Keep it separately and retry the checkpoint on Record.
+        // A read error or bad scratch readback must leave the destination alone.
+        if recovered == Err(RecoveryError::Verification) && rec_io.scratch_written == 0 {
+            quarantine_file(fs, &rec_io.dest_path[..rec_io.dest_len], b".pcm\0")?;
+        }
+        drop(rec_io);
         let Recovered {
             frames,
             discarded_tail_bytes,
             sha256,
-        } = recover_pcm(&mut rec_io, meta.sample_rate, meta.channels).map_err(StorageError::Recovery)?;
-        drop(rec_io);
+        } = recovered.map_err(StorageError::Recovery)?;
         let record = SegmentRecord {
             first_frame: meta.first_frame,
             frames,
@@ -2261,6 +2268,32 @@ mod tests {
             assert!(!fs.exists(b"1.wav\0") && fs.fds.borrow().is_empty());
             checkpoint_session(&fs, &SessionMeta { session_id: [9; 16], ..meta }).unwrap();
         }
+    }
+
+    #[test]
+    fn recovery_does_not_loop_on_a_conflicting_published_wav() {
+        let fs = MemFs::new();
+        checkpoint_session(&fs, &SessionMeta {
+            session_id: [8; 16], active_segment: 1, first_frame: 0,
+            verified_pcm_len: 4, sample_rate: 16_000, channels: 1,
+        }).unwrap();
+        let mut original = pcm16_header(16_000, 1, 2).unwrap().to_vec();
+        original.extend([1, 2, 3, 4]);
+        let mut other = original.clone();
+        other[47] ^= 1;
+        fs.files.borrow_mut().insert("open.tmp".into(), original.clone());
+        fs.files.borrow_mut().insert("1.wav".into(), other.clone());
+        fs.fail_open.set(Some(b"1.wav\0"));
+        assert_eq!(recover_pending_session(&fs), Err(StorageError::Recovery(RecoveryError::Storage)));
+        assert_eq!(fs.files.borrow()["1.wav"], other);
+        fs.fail_open.set(None);
+        assert_eq!(recover_pending_session(&fs), Err(StorageError::Recovery(RecoveryError::Verification)));
+        assert!(fs.exists(SESSION_FILE) && fs.exists(OPEN_TMP));
+        assert!(matches!(recover_pending_session(&fs), Ok(StartupRecovery::Recovered { frames: 2, .. })));
+        rotate_previous_session(&fs).unwrap();
+        assert_eq!(fs.files.borrow()["a1_1.wav"], original);
+        assert_eq!(fs.files.borrow()["1.pcm"], other);
+        assert!(!fs.exists(SESSION_FILE) && !fs.exists(OPEN_TMP) && fs.fds.borrow().is_empty());
     }
 
     #[test]
