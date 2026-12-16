@@ -1993,6 +1993,29 @@ mod archive_list {
     }
 
     #[test]
+    fn active_orphan_blocks_list_until_its_index_is_available() {
+        let fs = SimpleFs::new();
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1000, None, (0, 0));
+        let mut page = [EMPTY; 4];
+        fs.files.borrow_mut().insert(b"open.tmp".to_vec(), vec![0; 44]);
+        assert_eq!(b.list(0, &mut page), Ok((0, 0)));
+        fs.files.borrow_mut().insert(b"1.wav".to_vec(), synthetic_wav());
+        let mut sender = Sender::new();
+        call_transfer(&mut sender, &mut b, 1, 1, 1, 0, 0, &[0x83, 1, 0x19, 1, 0xc0, 1]);
+        let reply = call_transfer(&mut sender, &mut b, 1, 2, 2, 0, 0, &[0x81, 0]);
+        assert_eq!(protocol::decode_response(&reply).unwrap().payload, &[0x82, 2, 8]);
+        assert_eq!(fs.files.borrow()[b"1.wav".as_slice()], synthetic_wav());
+        fs.seal(1);
+        assert_eq!(b.list(0, &mut page), Ok((1, 0)));
+        let id = page[0].id;
+        fs.files.borrow_mut().insert(b"7.wav".to_vec(), synthetic_wav());
+        assert_eq!(b.list(0, &mut page), Err(8));
+        assert_eq!(b.snapshot_contains(&id), Ok(false));
+        assert_eq!(pending_wav_count(&fs), 2);
+    }
+
+    #[test]
     fn damaged_archive_prevents_partial_list_in_either_order() {
         let fs = SimpleFs::new();
         for sid in [1, 2] {

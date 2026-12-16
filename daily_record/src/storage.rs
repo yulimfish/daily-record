@@ -1806,26 +1806,27 @@ fn has_unindexed_tail<F: FsOps>(
     seq: u64,
     segments: u64,
 ) -> Result<bool, IndexError> {
-    if archive_slot == 0 {
-        return fs.has_index_after(seq).map_err(|_| IndexError::Storage);
-    }
     let mut found = false;
     if fs
         .for_each_file(&mut |name| {
-            // An archived WAV cannot be awaiting publication of its index.
-            if parse_archive_index_filename(name).is_some_and(|(s, n)| s == archive_slot && n >= seq)
-                || parse_archive_segment_filename(name).is_some_and(|(s, n)| s == archive_slot && u64::from(n) > segments)
-            {
-                found = true;
-                return false;
-            }
-            true
+            // A WAV awaiting publication of its index makes this LIST incomplete.
+            found = if archive_slot == 0 {
+                parse_index_filename(name).is_some_and(|n| n >= seq)
+                    || parse_segment_filename(name).is_some_and(|n| u64::from(n) > segments)
+            } else {
+                parse_archive_index_filename(name).is_some_and(|(s, n)| s == archive_slot && n >= seq)
+                    || parse_archive_segment_filename(name).is_some_and(|(s, n)| s == archive_slot && u64::from(n) > segments)
+            };
+            !found
         })
         .is_ok()
     {
         return Ok(found);
     }
     if !fs.probe_only() { return Err(IndexError::Storage); }
+    if archive_slot == 0 {
+        return fs.has_index_after(seq).map_err(|_| IndexError::Storage);
+    }
     // Fallback check for seq + 1 when `for_each_file` is unavailable.
     if let Some(next) = seq.checked_add(1) {
         let mut p = [0u8; 48];
