@@ -67,6 +67,20 @@ fn orphan_segment_is_adopted_once_after_manifest_commit_interruption() {
 }
 
 #[test]
+fn known_gap_allows_only_frame_aligned_orphan_adoption() {
+    let mut store = Store { segments: vec![(52, [8;32]), (48, [9;32])], ..Default::default() };
+    let mut first = manifest();
+    first.gaps[0].frames = Some(3);
+    commit(&mut store, &first).unwrap();
+    let mut orphan = Segment { number: 2, first: 4, frames: 2, sample_rate: 16000, channels: 1, bytes: 48, sha256: [9;32] };
+    assert_eq!(adopt_orphan(&mut store, &orphan), Err(JournalError::Invalid));
+    orphan.first = 7;
+    let adopted = adopt_orphan(&mut store, &orphan).unwrap();
+    assert_eq!(adopted.frames, 6);
+    assert_eq!(adopted.gaps, first.gaps);
+}
+
+#[test]
 fn committed_gap_cannot_be_silently_removed() {
     let mut store = Store { segments: vec![(52, [8;32])], ..Default::default() };
     let prior = commit(&mut store, &manifest()).unwrap();

@@ -1,11 +1,11 @@
 use daily_record_core::recording::{BufferedRecorder, Recorder, Error, Sink, DEFAULT_SEGMENT_BUDGET_BYTES};
 
 #[derive(Default)]
-struct MemorySink { available: u64, writes: Vec<Vec<u8>>, max_write: usize, sealed: Vec<Vec<u8>>, zero_write: bool, fail_at: Option<usize>, calls: usize, unknown_capacity: bool }
+struct MemorySink { available: u64, overhead: u64, writes: Vec<Vec<u8>>, max_write: usize, sealed: Vec<Vec<u8>>, zero_write: bool, fail_at: Option<usize>, calls: usize, unknown_capacity: bool }
 impl Sink for MemorySink {
     type Error = ();
     fn available(&mut self) -> Result<Option<u64>, ()> { Ok(if self.unknown_capacity { None } else { Some(self.available) }) }
-    fn begin(&mut self, _: u32, _: u64) -> Result<(), ()> { self.writes.push(Vec::new()); Ok(()) }
+    fn begin(&mut self, _: u32, _: u64) -> Result<(), ()> { self.available -= self.overhead; self.writes.push(Vec::new()); Ok(()) }
     fn append(&mut self, bytes: &[u8]) -> Result<usize, ()> {
         if self.zero_write { return Ok(0); }
         if self.fail_at == Some(self.calls) { return Err(()); }
@@ -82,6 +82,22 @@ fn bounded_queue_drains_before_stop_and_rejects_late_frames() {
 }
 
 #[test]
+fn buffered_capacity_failure_seals_prefix_and_keeps_original_error() {
+    for explicit_drain in [false, true] {
+        let sink = MemorySink { available: 12, overhead: 4, max_write: 8, ..Default::default() };
+        let recorder = Recorder::new(sink, 4, 2, 8, 4).unwrap();
+        let mut buffered = BufferedRecorder::new(recorder, 8).unwrap();
+        buffered.push(0, &[1, 2, 3, 4]).unwrap();
+        buffered.drain().unwrap();
+        buffered.push(2, &[5, 6]).unwrap();
+        if explicit_drain { assert_eq!(buffered.drain(), Err(Error::NoSpace)); }
+        assert_eq!(buffered.stop(), Err(Error::NoSpace));
+        assert_eq!(buffered.stop(), Err(Error::NoSpace));
+        assert_eq!(buffered.into_inner().into_inner().sealed, [vec![1, 2, 3, 4]]);
+    }
+}
+
+#[test]
 fn overflow_stops_new_frames_but_drains_accepted_data() {
     let sink = MemorySink { available: 100, max_write: 8, ..Default::default() };
     let recorder = Recorder::new(sink, 4, 2, 8, 2).unwrap();
@@ -102,6 +118,8 @@ fn rejects_discontinuity_without_silence_or_duplicate_frames() {
     assert_eq!(r.accept(2, &[3, 4]), Err(Error::Discontinuity));
     assert_eq!(r.written_frames(), 1);
     assert_eq!(r.persisted_frames(), 0);
+    r.stop().unwrap();
+    assert_eq!(r.into_inner().sealed, [vec![1, 2]]);
 }
 
 #[test]

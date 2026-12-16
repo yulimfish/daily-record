@@ -1,7 +1,7 @@
 use daily_record_core::recovery::{recover_pcm, RecoveryIo, RecoveryError};
 
 #[derive(Default)]
-struct Disk { source: Vec<u8>, scratch: Vec<u8>, published: Option<Vec<u8>>, max_write: usize, fail_sync: bool, corrupt_readback: bool, fail_publish: bool }
+struct Disk { source: Vec<u8>, scratch: Vec<u8>, published: Option<Vec<u8>>, max_write: usize, fail_sync: bool, corrupt_readback: bool, extra_byte: bool, fail_publish: bool }
 impl RecoveryIo for Disk {
     type Error = ();
     fn source_len(&mut self) -> Result<u64, ()> { Ok(self.source.len() as u64) }
@@ -19,7 +19,10 @@ impl RecoveryIo for Disk {
     fn write_scratch(&mut self, bytes: &[u8]) -> Result<usize, ()> {
         let n = bytes.len().min(self.max_write); self.scratch.extend_from_slice(&bytes[..n]); Ok(n)
     }
-    fn sync_scratch(&mut self) -> Result<(), ()> { if self.fail_sync { Err(()) } else { Ok(()) } }
+    fn sync_scratch(&mut self) -> Result<(), ()> {
+        if self.extra_byte { self.scratch.push(42); }
+        if self.fail_sync { Err(()) } else { Ok(()) }
+    }
     fn read_scratch(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, ()> {
         let offset = offset as usize;
         let n = out.len().min(self.scratch.len() - offset);
@@ -43,6 +46,13 @@ fn pcm_header_uses_actual_tail_frames_and_rejects_unrepresentable_sizes() {
     assert_eq!(pcm16_header(16_000, 1, u64::MAX), Err(RecoveryError::TooLarge));
     assert_eq!(pcm16_header(16_000, 1, 0), Err(RecoveryError::InvalidFormat));
     assert_eq!(pcm16_header(u32::MAX, 2, 1), Err(RecoveryError::InvalidFormat));
+}
+
+#[test]
+fn trailing_bytes_after_verified_wav_are_not_published() {
+    let mut disk = Disk { source: vec![1, 2], max_write: 8, extra_byte: true, ..Default::default() };
+    assert_eq!(recover_pcm(&mut disk, 16_000, 1), Err(RecoveryError::Verification));
+    assert!(disk.published.is_none());
 }
 
 #[test]
@@ -123,7 +133,7 @@ fn actual_files_survive_failed_publish_and_successful_retry() {
             fs::hard_link(self.dir.join(self.scratch), self.dir.join("recovered.wav"))
         }
     }
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("build/recording-tests").join(format!("recovery-fixture-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("recovery-fixture-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let source: Vec<u8> = (0..37).collect();
     fs::write(dir.join("source.raw"), &source).unwrap();

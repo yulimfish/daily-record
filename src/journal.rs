@@ -30,7 +30,7 @@ fn valid(m: &Manifest) -> bool {
             match m.gaps[gap].frames { Some(n) if n > 0 => match pos.checked_add(n) { Some(v) => pos = v, None => return false }, _ => return false }
             gap += 1;
         }
-        if s.number as usize != i+1 || s.first != pos || s.frames == 0 || s.sample_rate == 0 || s.channels == 0 { return false; }
+        if s.number as usize != i+1 || s.first != pos || crate::recovery::pcm16_header(s.sample_rate, s.channels, s.frames).is_err() { return false; }
         let Some(bytes) = s.frames.checked_mul(s.channels as u64).and_then(|v| v.checked_mul(2)).and_then(|v| v.checked_add(44)) else { return false; };
         if s.bytes != bytes || s.bytes > u32::MAX as u64 { return false; }
         let Some(next) = pos.checked_add(s.frames) else { return false; }; pos = next;
@@ -71,7 +71,7 @@ fn decode(bytes: &[u8]) -> Option<Manifest> {
     let generation = r.u64()?; if generation == 0 { return None; }
     let id = r.take()?; let start_ms = r.u64()?; let reason = r.u8()?; let frames = r.u64()?;
     let ng = r.u32()? as usize; let ns = r.u32()? as usize;
-    if ng > 4096 || ns > 4096 { return None; }
+    if ng > 4096 || ns > 4096 || body.len() != r.offset + ng * 17 + ns * 66 { return None; }
     let mut gaps = Vec::with_capacity(ng);
     for _ in 0..ng { let first = r.u64()?; let tag = r.u8()?; let n = r.u64()?; let frames = match tag { 0 if n == 0 => None, 1 => Some(n), _ => return None }; gaps.push(Gap { first, frames }); }
     let mut segments = Vec::with_capacity(ns);
@@ -121,7 +121,8 @@ pub fn adopt_orphan<I: JournalIo>(io: &mut I, orphan: &Segment) -> Result<Manife
     if let Some(existing) = manifest.segments.iter().find(|s| s.number == orphan.number) {
         return if existing == orphan { Ok(manifest) } else { Err(JournalError::Invalid) };
     }
-    if !manifest.gaps.is_empty() || orphan.number as usize != manifest.segments.len() + 1 { return Err(JournalError::Invalid); }
+    // commit() validates the orphan's origin against all known gaps and rejects an open gap.
+    if orphan.number as usize != manifest.segments.len() + 1 { return Err(JournalError::Invalid); }
     manifest.frames = manifest.frames.checked_add(orphan.frames).ok_or(JournalError::Overflow)?;
     manifest.segments.push(orphan.clone());
     if manifest.reason == 0 { manifest.reason = 1; }

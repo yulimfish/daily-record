@@ -81,7 +81,8 @@ const GAP_SIZE: usize = 110;
 const END_SIZE: usize = 94;
 
 fn valid_segment(s: &SegmentRecord, cursor: &Cursor) -> bool {
-    if cursor.open_gap || s.first_frame != cursor.frame_pos || s.frames == 0 || s.sample_rate == 0 || s.channels == 0 || s.reason > REASON_WRITE_ERROR {
+    if cursor.open_gap || s.first_frame != cursor.frame_pos || s.reason > REASON_WRITE_ERROR
+        || crate::recovery::pcm16_header(s.sample_rate, s.channels, s.frames).is_err() {
         return false;
     }
     s.frames.checked_mul(s.channels as u64).and_then(|v| v.checked_mul(2)).and_then(|v| v.checked_add(44)) == Some(s.bytes)

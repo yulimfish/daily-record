@@ -19,7 +19,7 @@ pub enum Error { InvalidFormat, NoSpace, CapacityUnknown, Storage, WriteZero, Di
 pub struct Recorder<S> {
     sink: S, segment_frames: u64, frame_bytes: usize, segment_reservation: u64,
     reserve: u64, segment: u32, first: u64, in_segment: u64,
-    written: u64, persisted: u64, segment_open: bool, failed: bool, stopped: bool,
+    written: u64, persisted: u64, sealed: u32, segment_open: bool, failed: bool, stopped: bool,
     sealable_on_stop: bool,
 }
 
@@ -44,7 +44,10 @@ impl<S: Sink> BufferedRecorder<S> {
             else { None };
         if let Some(issue) = issue { self.fault = Some(issue); return Err(issue); }
         let frames = (bytes.len() / self.recorder.frame_bytes) as u64;
-        let next = self.next.checked_add(frames).ok_or(Error::Overflow)?;
+        let Some(next) = self.next.checked_add(frames) else {
+            self.fault = Some(Error::Overflow);
+            return Err(Error::Overflow);
+        };
         self.queue.extend_from_slice(bytes);
         self.next = next;
         Ok(())
@@ -53,6 +56,9 @@ impl<S: Sink> BufferedRecorder<S> {
         if self.outcome.is_some() { return Err(Error::Closed); }
         if !self.queue.is_empty() {
             if let Err(error) = self.recorder.accept(self.recorder.written_frames(), &self.queue) {
+                // An accept failure is terminal and may have consumed a prefix.
+                // Never replay that batch or overwrite its error with Closed.
+                self.queue.clear();
                 self.fault = Some(error); return Err(error);
             }
             self.queue.clear();
@@ -61,7 +67,12 @@ impl<S: Sink> BufferedRecorder<S> {
     }
     pub fn stop(&mut self) -> Result<(), Error> {
         if let Some(result) = self.outcome { return result; }
-        let result = self.drain().and_then(|()| self.recorder.stop()).and_then(|()| match self.fault { Some(e) => Err(e), None => Ok(()) });
+        let drain = self.drain();
+        let result = match (self.recorder.stop(), self.fault) {
+            (Ok(()) | Err(Error::Closed), Some(error)) => Err(error),
+            (Ok(()), None) => drain,
+            (Err(error), _) => Err(error),
+        };
         self.outcome = Some(result);
         result
     }
@@ -83,28 +94,30 @@ impl<S: Sink> Recorder<S> {
         if segment_frames == 0 || frame_bytes == 0 || segment_frames.checked_mul(frame_bytes as u64).ok_or(Error::Overflow)? > segment_reservation { return Err(Error::InvalidFormat); }
         Self::check_space(&mut sink, segment_reservation.checked_add(reserve).ok_or(Error::Overflow)?)?;
         sink.begin(1, 0).map_err(|_| Error::Storage)?;
-        Ok(Self { sink, segment_frames, frame_bytes, segment_reservation, reserve, segment: 1, first: 0, in_segment: 0, written: 0, persisted: 0, segment_open: true, failed: false, stopped: false, sealable_on_stop: false })
+        Ok(Self { sink, segment_frames, frame_bytes, segment_reservation, reserve, segment: 1, first: 0, in_segment: 0, written: 0, persisted: 0, sealed: 0, segment_open: true, failed: false, stopped: false, sealable_on_stop: false })
     }
     fn check_space(sink: &mut S, needed: u64) -> Result<(), Error> {
         match sink.available().map_err(|_| Error::Storage)? { None => Err(Error::CapacityUnknown), Some(n) if n < needed => Err(Error::NoSpace), Some(_) => Ok(()) }
     }
     pub fn written_frames(&self) -> u64 { self.written }
     pub fn persisted_frames(&self) -> u64 { self.persisted }
+    pub fn segment_count(&self) -> u32 { self.sealed }
     pub fn sink(&self) -> &S { &self.sink }
     pub fn into_inner(self) -> S { self.sink }
     fn seal(&mut self) -> Result<(), Error> {
         self.sink.seal(self.segment, self.first, self.in_segment).map_err(|_| Error::Storage)?;
         self.persisted = self.written;
+        self.sealed = self.segment;
         Ok(())
     }
     pub fn accept(&mut self, first_frame: u64, bytes: &[u8]) -> Result<(), Error> {
         if self.stopped || self.failed { return Err(Error::Closed); }
-        if first_frame != self.written { self.failed = true; return Err(Error::Discontinuity); }
-        if bytes.is_empty() || bytes.len() % self.frame_bytes != 0 { self.failed = true; return Err(Error::InvalidFormat); }
-        let result = self.write_frames(bytes);
+        let result = if first_frame != self.written { Err(Error::Discontinuity) }
+            else if bytes.is_empty() || bytes.len() % self.frame_bytes != 0 { Err(Error::InvalidFormat) }
+            else { self.write_frames(bytes) };
         if let Err(err) = result {
             self.failed = true;
-            self.sealable_on_stop = matches!(err, Error::NoSpace | Error::CapacityUnknown);
+            self.sealable_on_stop = matches!(err, Error::NoSpace | Error::CapacityUnknown | Error::Discontinuity | Error::InvalidFormat);
         }
         result
     }

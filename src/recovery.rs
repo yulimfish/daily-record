@@ -15,6 +15,7 @@ pub trait RecoveryIo {
     fn create_scratch(&mut self) -> Result<(), Self::Error>;
     fn write_scratch(&mut self, bytes: &[u8]) -> Result<usize, Self::Error>;
     fn sync_scratch(&mut self) -> Result<(), Self::Error>;
+    /// Return zero at EOF so verification can rule out trailing bytes.
     fn read_scratch(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Self::Error>;
     /// Publish without replacing an existing file and persist the directory
     /// entry as required by the backend. Do not remove the source.
@@ -48,7 +49,7 @@ pub fn pcm16_header(rate: u32, channels: u16, frames: u64) -> Result<[u8; 44], R
     let (block, byte_rate) = pcm16_format(rate, channels)?;
     if frames == 0 { return Err(RecoveryError::InvalidFormat); }
     let size = frames.checked_mul(u64::from(block)).ok_or(RecoveryError::TooLarge)?;
-    if size > (u32::MAX - 36) as u64 { return Err(RecoveryError::TooLarge); }
+    if size > (u32::MAX - 44) as u64 { return Err(RecoveryError::TooLarge); }
     let size32 = size as u32;
     let mut h = [0u8; 44];
     h[0..4].copy_from_slice(b"RIFF"); h[4..8].copy_from_slice(&(size32 + 36).to_le_bytes());
@@ -105,7 +106,9 @@ pub fn recover_pcm<T: RecoveryIo>(io: &mut T, rate: u32, channels: u16) -> Resul
         if n > limit { return Err(RecoveryError::Storage); }
         verify.update(&buffer[..n]); offset += n as u64;
     }
-    if <[u8; 32]>::from(verify.finalize()) != expected { return Err(RecoveryError::Verification); }
+    if <[u8; 32]>::from(verify.finalize()) != expected
+        || io.read_scratch(total, &mut buffer[..1]).map_err(|_| RecoveryError::Storage)? != 0
+    { return Err(RecoveryError::Verification); }
     io.publish_scratch().map_err(|_| RecoveryError::Storage)?;
     Ok(result)
 }

@@ -45,6 +45,17 @@ fn segment(first_frame: u64, tag: u64) -> SegmentRecord {
 }
 
 #[test]
+fn invalid_pcm_byte_rate_is_rejected_before_index_publication() {
+    let mut io = Index::default();
+    let mut cursor = scan(&mut io, [1; 16], |_, _| {}).unwrap();
+    let mut s = segment(0, 0);
+    s.sample_rate = u32::MAX;
+    io.segments.insert(1, (s.bytes, s.sha256));
+    assert_eq!(append_segment(&mut io, &mut cursor, &s), Err(IndexError::Invalid));
+    assert!(io.records.is_empty());
+}
+
+#[test]
 fn thousands_of_segments_survive_restart_in_oldest_first_order() {
     let id = [4; 16];
     let mut io = Index::default();
