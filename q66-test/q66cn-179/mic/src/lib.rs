@@ -7,30 +7,10 @@ use core::ffi::c_void;
 use core::ptr::{addr_of_mut, null_mut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-// Q66CN 4.100.179 (user-4.100.179-cn-202609302100) Thumb-2 firmware addresses
-const AF_THREAD_HANDLE_ADDR: usize = 0x200F_3948;
-const NUTTX_AUDIO_OPEN_ADDR: usize = 0x0C91_8A75;
-const NUTTX_AUDIO_CLOSE_ADDR: usize = 0x0C91_8C0D;
-const NUTTX_AUDIO_START_ADDR: usize = 0x0C91_8C61;
-const NUTTX_AUDIO_STOP_ADDR: usize = 0x0C91_8CA9;
-
-type AfStreamHandler = unsafe extern "C" fn(buf: *mut u8, len: u32) -> u32;
-type NuttxAudioOpenFn = unsafe extern "C" fn(cfg: *const NuttxAudioCfg) -> *mut c_void;
-type NuttxAudioCtrlFn = unsafe extern "C" fn(handle: *mut c_void) -> u32;
-
-#[repr(C)]
-struct NuttxAudioCfg {
-    sample_rate: u16,
-    frame_ms: u16,
-    vol: u16,
-    channel_num: u16,
-    channel_map: u32,
-    sample_bits: u8,
-    device_type: u8,
-    opttype: u8,
-    _pad: u8,
-    handler: AfStreamHandler,
-}
+#[path = "../../../../daily_record/src/mic.rs"]
+pub mod mic;
+use mic::{q66cn_179::AF_THREAD_HANDLE_ADDR, FirmwareMicOps, NuttxAudioCfg, Q66cn179FirmwareMic};
+const AUDIO: Q66cn179FirmwareMic = Q66cn179FirmwareMic::new();
 
 static CB_COUNT: AtomicU32 = AtomicU32::new(0);
 static CB_BYTES: AtomicU32 = AtomicU32::new(0);
@@ -89,6 +69,12 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
     let (Some(fs), Some(time)) = (c.fs.as_ref(), c.time.as_ref()) else { return };
 
     if st.ticks == 0 {
+        if AUDIO.verify_firmware().is_err() {
+            st.done = true;
+            write_result(ctx, fs, st);
+            (time.timer_stop)(ctx, id);
+            return;
+        }
         st.af_thread_before = core::ptr::read_volatile(AF_THREAD_HANDLE_ADDR as *const u32);
         let cfg = NuttxAudioCfg {
             sample_rate: 16_000,
@@ -102,20 +88,22 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
             _pad: 0,
             handler: mic_callback,
         };
-        let open_fn: NuttxAudioOpenFn = core::mem::transmute(NUTTX_AUDIO_OPEN_ADDR);
-        let start_fn: NuttxAudioCtrlFn = core::mem::transmute(NUTTX_AUDIO_START_ADDR);
-        let handle = open_fn(&cfg);
+        let handle = AUDIO.open(&cfg);
         st.handle = handle;
         if !handle.is_null() {
             st.open_ok = 1;
-            st.start_ret = start_fn(handle);
+            st.start_ret = AUDIO.start(handle);
+            if st.start_ret != 0 {
+                st.close_ret = AUDIO.close(handle);
+                st.handle = null_mut();
+            }
         } else {
             st.open_ok = 0;
             st.start_ret = 0xFFFF_FFFF;
         }
         write_result(ctx, fs, st);
         st.ticks = 1;
-        if st.open_ok == 0 {
+        if st.handle.is_null() {
             st.done = true;
             (time.timer_stop)(ctx, id);
         }
@@ -125,10 +113,8 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
     st.ticks += 1;
     if st.ticks >= 6 {
         if !st.handle.is_null() {
-            let stop_fn: NuttxAudioCtrlFn = core::mem::transmute(NUTTX_AUDIO_STOP_ADDR);
-            let close_fn: NuttxAudioCtrlFn = core::mem::transmute(NUTTX_AUDIO_CLOSE_ADDR);
-            st.stop_ret = stop_fn(st.handle);
-            st.close_ret = close_fn(st.handle);
+            st.stop_ret = AUDIO.stop(st.handle);
+            st.close_ret = AUDIO.close(st.handle);
             st.handle = null_mut();
         }
         write_result(ctx, fs, st);
@@ -138,6 +124,7 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
 }
 
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
+    if ctx.is_null() || option_env!("DAILY_RECORD_MIRAGE_FIXTURE") != Some("1") { return -1; }
     unsafe {
         let slot = &mut *addr_of_mut!(STATE);
         if slot.is_some() || !services_has(ctx, SVC_TIME, 2) || !services_has(ctx, SVC_FS, 1) { return -1; }
@@ -167,17 +154,22 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
+    if ctx.is_null() { return -1; }
     unsafe {
-        if let Some(st) = (*addr_of_mut!(STATE)).take() {
+        let slot = &mut *addr_of_mut!(STATE);
+        if let Some(st) = slot.as_mut() {
+            if st.done && st.open_ok == 1 && st.close_ret != 0 { return RESULT_REBOOT_REQUIRED as i32; }
             if !st.handle.is_null() {
-                let stop_fn: NuttxAudioCtrlFn = core::mem::transmute(NUTTX_AUDIO_STOP_ADDR);
-                let close_fn: NuttxAudioCtrlFn = core::mem::transmute(NUTTX_AUDIO_CLOSE_ADDR);
-                let _ = stop_fn(st.handle);
-                let _ = close_fn(st.handle);
+                st.done = true;
+                st.stop_ret = AUDIO.stop(st.handle);
+                st.close_ret = AUDIO.close(st.handle);
+                st.handle = null_mut();
+                if st.close_ret != 0 { return RESULT_REBOOT_REQUIRED as i32; }
             }
             let time = &*(*ctx.cast::<CanopusContext>()).time;
             (time.timer_stop)(ctx, st.timer);
             (time.timer_destroy)(ctx, st.timer);
+            *slot = None;
         }
     }
     0

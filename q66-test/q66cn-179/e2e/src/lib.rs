@@ -59,13 +59,18 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
         return;
     }
     if pipe.poll_drain().is_err() {
+        let _ = pipe.stop_and_finalize(segment_index::REASON_WRITE_ERROR);
         (time.timer_stop)(ctx, id);
         return;
     }
     TICKS += 1;
     // Checkpoint every 500 ms (10 ticks at 50 ms) so open.tmp + session.bin stay fresh before SIGKILL.
     if TICKS % 10 == 0 {
-        let _ = pipe.checkpoint_open();
+        if pipe.checkpoint_open().is_err() {
+            let _ = pipe.stop_and_finalize(segment_index::REASON_WRITE_ERROR);
+            (time.timer_stop)(ctx, id);
+            return;
+        }
         let st = pipe.status();
         // Once 1.wav is sealed (>= 131,050 persisted frames) and segment 2 has >= 16,000 frames written,
         // write boot1_armed.bin so the host runner knows it can SIGKILL QEMU mid-recording!
@@ -79,7 +84,9 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
 }
 
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
+    if ctx.is_null() || option_env!("DAILY_RECORD_MIRAGE_FIXTURE") != Some("1") { return -1; }
     unsafe {
+        if TIMER_ID >= 0 { return 0; }
         if !services_has(ctx, SVC_TIME, 2) || !services_has(ctx, SVC_FS, 1) {
             return -1;
         }
@@ -150,7 +157,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
         }
         let tid = (time.timer_create)(ctx, 50, 1, tick, null_mut());
         if tid < 0 {
-            let _ = pipe.stop();
+            let _ = pipe.stop_and_finalize(segment_index::REASON_CAPTURE_ERROR);
             return -5;
         }
         TIMER_ID = tid;
@@ -158,7 +165,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
         if (time.timer_set_background)(ctx, tid, 1) != 0 || (time.timer_start)(ctx, tid) != 0 {
             (time.timer_destroy)(ctx, tid);
             TIMER_ID = -1;
-            let _ = pipe.stop();
+            let _ = pipe.stop_and_finalize(segment_index::REASON_CAPTURE_ERROR);
             return -6;
         }
     }

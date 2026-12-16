@@ -150,8 +150,10 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
         } else {
             SCREEN_ON_TICKS += 1;
         }
-        if TICKS % 10 == 0 {
-            let _ = pipe.checkpoint_open();
+        if TICKS % 10 == 0 && pipe.checkpoint_open().is_err() {
+            let _ = pipe.stop_and_finalize(segment_index::REASON_WRITE_ERROR);
+            (time.timer_stop)(ctx, id);
+            return;
         }
         let st = pipe.status();
         // Require >= 2 full 256 KiB segments + partial segment 3 + >= 2s of screen-off capture.
@@ -179,7 +181,9 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
 }
 
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
+    if ctx.is_null() || option_env!("DAILY_RECORD_MIRAGE_FIXTURE") != Some("1") { return -1; }
     unsafe {
+        if TIMER_ID >= 0 { return 0; }
         let c = &*ctx.cast::<CanopusContext>();
         let write_err = |code: i32, detail: u32| {
             if !c.fs.is_null() {

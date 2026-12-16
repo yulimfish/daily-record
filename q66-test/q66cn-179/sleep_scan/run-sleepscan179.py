@@ -8,7 +8,6 @@ again, and then leaves the watch idle while the probe polls the firmware sleep s
 """
 import os
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 import sys
@@ -23,9 +22,10 @@ mirage = Path('/Volumes/Yulimfish/Mirage')
 ctl_bin = mirage / 'Packages/MirageKit/.build/debug/miragectl'
 bridge_bin = build / 'mirage-bridge/AstroBoxBridge/target/smoke'
 device = 'daily-cn179-sleepscan-' + uuid.uuid4().hex[:8]
-work = run / device
-work.mkdir(mode=0o700)
-readback_dir = build / 'sleepscan-readback'
+sys.path.insert(0, str(probe_dir.parent))
+from mirage_workspace import prepare_run
+work, stage = prepare_run(device, probe_dir)
+readback_dir = work / 'readback'
 report_path = '/canopus/m.sleepscan179/scan.bin'
 poll_seconds = 30
 first_report_timeout = 6 * 60
@@ -38,12 +38,13 @@ env = dict(
     os.environ,
     MIRAGE_ROOT=str(mirage),
     MIRAGECTL=str(ctl_bin),
-    MIRAGE_LIBRARY=str(run / 'lib'),
+    MIRAGE_LIBRARY=str(work / 'lib'),
     TMPDIR=str(work),
     MIRAGE_QEMU=str(mirage / 'External/qemu-miwear/build/qemu-system-arm'),
     FACETORY_PACKAGER=str(build / 'Facetory/rust/target/debug/examples/package_lua_watchface'),
     MAB_SMOKE=str(bridge_bin),
     CARGO_HOME=str(build / 'cargo-home'),
+    CARGO_TARGET_DIR=str(work / 'target'),
     RUSTUP_HOME=str(build / 'rustup-home'),
     CANOPUS_ROOT=str(run / 'canopus'),
     CANOPUS_SMOKE_DEVICE=device,
@@ -102,7 +103,7 @@ def run_bridge(port, key, addr, state, *methods):
     )
     out = (r.stdout or '') + (r.stderr or '')
     if r.returncode != 0 or '"ok":false' in out:
-        raise RuntimeError('bridge failed:\n' + out[-2000:])
+        raise RuntimeError(f'Bridge request failed (exit {r.returncode})')
     return out
 
 
@@ -136,7 +137,7 @@ def finished_flag(path: Path):
 command = [
     sys.executable, '-B', '-u', 'scripts/emu/band11_smoke.py',
     '179', '--region', 'cn',
-    '--module', str(probe_dir),
+    '--module', str(stage),
     '--activate', '--keep-device',
 ]
 print('device:', device, flush=True)
@@ -144,7 +145,7 @@ try:
     with (work / 'boot1.log').open('w') as log:
         result = subprocess.run(command, cwd=run / 'canopus', env=env, stdout=log, stderr=subprocess.STDOUT)
     boot1_log = (work / 'boot1.log').read_text(errors='replace')
-    print('=== BOOT 1 (install/enable/activate) ===\n' + boot1_log, flush=True)
+    print('Installer log:', work / 'boot1.log', flush=True)
     if result.returncode != 0:
         sys.exit(result.returncode)
 
@@ -174,8 +175,7 @@ try:
 
     ctl('shutdown', device)
 
-    if readback_dir.exists():
-        shutil.rmtree(readback_dir)
+    print('readback:', readback_dir, flush=True)
     readback_dir.mkdir(parents=True)
     ls_out = ctl('fs', 'ls', device, 'nand_data', '/canopus/m.sleepscan179')
     for line in ls_out.splitlines():
@@ -185,7 +185,7 @@ try:
             ctl('fs', 'get', device, 'nand_data', f'/canopus/m.sleepscan179/{name}', str(readback_dir / name))
 
     subprocess.run([sys.executable, str(probe_dir / 'verify.py'), str(readback_dir / 'scan.bin')], check=True)
-    (probe_dir / 'run.log').write_text(boot1_log + '\n' + ls_out + '\n')
+    (work / 'run.log').write_text(boot1_log + '\n' + ls_out + '\n')
 finally:
     subprocess.run([str(ctl_bin), 'shutdown', device], env=env, capture_output=True, timeout=45)
     print('Shutdown complete', flush=True)

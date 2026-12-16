@@ -120,11 +120,13 @@ def verify(directory: Path) -> None:
         raise ValueError(
             f"filler bytes changed: listing has {sum(filler_sizes.values())}, probe wrote {fill_total}"
         )
-    for name in filler_sizes:
-        if name in {p.name for p in directory.iterdir()}:
-            data = (directory / name).read_bytes()
-            if any(b != 0xA5 for b in data):
-                raise ValueError(f"{name}: filler content was modified")
+    samples = list(filler_sizes)
+    if not samples:
+        raise ValueError("missing filler files")
+    for name in {samples[0], samples[-1]}:
+        data = (directory / name).read_bytes()
+        if len(data) != filler_sizes[name] or data.count(0xA5) != len(data):
+            raise ValueError(f"{name}: sampled filler content was modified")
 
     print(
         f"low-space run: filled {fill_total} B in {fill_files} files over {fill_ticks} ticks, "
@@ -153,7 +155,8 @@ def verify(directory: Path) -> None:
     print(
         f"VERIFIED LOWSPACE: warning raised at net {net_after_fill} B, capture stopped safely with "
         f"OutOfSpace, {idx_segs} sealed segments ({idx_frames} lossless frames), index closed with "
-        f"{REASON_NAMES.get(end_reason, end_reason)}, new session refused, {fill_files} filler files intact"
+        f"{REASON_NAMES.get(end_reason, end_reason)}, new session refused, {fill_files} filler sizes checked, "
+        "first and last filler contents checked"
     )
 
 

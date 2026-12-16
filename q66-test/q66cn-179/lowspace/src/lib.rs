@@ -193,6 +193,7 @@ unsafe fn fill_step(cfs: &CanopusFs, mut budget: u32) -> bool {
         if FILL_FD < 0 {
             let mut name = [0u8; 24];
             let len = format_fill_name(FILL_FILES, &mut name);
+            if cfs.exists(&name[..len]) { return false; }
             match cfs.open(&name[..len], FS_CREATE | FS_WRITE) {
                 Ok(fd) => {
                     FILL_FD = fd;
@@ -216,10 +217,10 @@ unsafe fn fill_step(cfs: &CanopusFs, mut budget: u32) -> bool {
         FILL_TOTAL = FILL_TOTAL.saturating_add(chunk as u32);
         budget -= chunk as u32;
         if FILL_FILE_WRITTEN >= FILL_FILE_BYTES {
-            if cfs.close(FILL_FD).is_err() {
+            let fd = core::mem::replace(&mut *addr_of_mut!(FILL_FD), -1);
+            if cfs.close(fd).is_err() {
                 return false;
             }
-            FILL_FD = -1;
             FILL_FILES += 1;
         }
     }
@@ -263,15 +264,12 @@ unsafe fn collect_and_finish(ctx: *const ContextV1, time: &CanopusTimeObj, id: i
 
     // A new session must be refused while the net budget stays below one segment.
     let pipe = &mut *addr_of_mut!(PIPELINE);
-    RESTART_ERR = match CanopusFsSink::new(ctx, c.fs, Q66cn179SpaceQuery::new(), SESSION_ID) {
-        Ok(sink) => match pipe.start(sink) {
-            Ok(()) => {
-                let _ = pipe.stop_and_finalize(REASON_NORMAL);
-                0
-            }
-            Err(error) => 100 + error_code(error),
-        },
-        Err(_) => 200,
+    RESTART_ERR = match pipe.start_session(ctx, c.fs, Q66cn179SpaceQuery::new(), SESSION_ID, 0) {
+        Ok(()) => {
+            let _ = pipe.stop_and_finalize(REASON_NORMAL);
+            0
+        }
+        Err(error) => 100 + error_code(error),
     };
 
     PHASE = 3;
@@ -337,24 +335,28 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
     WRITTEN = status.written_frames as u32;
     BUFFERED_PEAK = BUFFERED_PEAK.max(status.buffered_bytes as u32);
     LOW_SPACE = status.low_space_warning as u32;
-    if let Err(error) = pipe.poll_drain() {
+    if let Err(error) = pipe.poll_drain().and_then(|_| {
+        if TICKS % 10 == 0 { pipe.checkpoint_open()?; }
+        Ok(())
+    }) {
         DRAIN_ERR = error_code(error);
         let reason = match error {
             PipelineError::OutOfSpace => REASON_NO_SPACE,
             PipelineError::Mic(_) => REASON_CAPTURE_ERROR,
             _ => REASON_WRITE_ERROR,
         };
-        FINALIZE_OK = pipe.stop_and_finalize(reason).is_ok() as u32;
+        // Finalization propagates the original capacity error even when the
+        // accepted prefix was sealed. The host also validates End and WAVs.
+        FINALIZE_OK = (pipe.stop_and_finalize(reason) == Err(PipelineError::OutOfSpace)) as u32;
         collect_and_finish(ctx, time, id);
         return;
-    }
-    if TICKS % 10 == 0 {
-        let _ = pipe.checkpoint_open();
     }
 }
 
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
+    if ctx.is_null() || option_env!("DAILY_RECORD_MIRAGE_FIXTURE") != Some("1") { return -1; }
     unsafe {
+        if TIMER_ID >= 0 { return 0; }
         let c = &*ctx.cast::<CanopusContext>();
         let write_err = |code: i32, detail: u32| {
             if !c.fs.is_null() {

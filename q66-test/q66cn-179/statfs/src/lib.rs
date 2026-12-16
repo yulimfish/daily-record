@@ -9,7 +9,9 @@ const STATFS_ENTRY: usize = 0x0C33_DB00;
 const FLASH_DATA_DELTA: usize = 0x2000_0000;
 const STATFS_PROLOGUE: u32 = 0x41F0_E92D;
 
-type StatfsFn = unsafe extern "C" fn(path: *const c_char, buf: *mut [u8; 64]) -> i32;
+#[repr(C, align(8))]
+struct StatBuffer([u8; 64]);
+type StatfsFn = unsafe extern "C" fn(path: *const c_char, buf: *mut StatBuffer) -> i32;
 
 const DATA_PATH: &[u8] = b"/data\0";
 const FILL_FILE: &[u8] = b"fill.bin\0";
@@ -32,8 +34,8 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
     let (Some(fs), Some(time)) = (c.fs.as_ref(), c.time.as_ref()) else { return };
 
     let prologue = core::ptr::read_volatile((STATFS_ENTRY + FLASH_DATA_DELTA) as *const u32);
-    let mut before = [0u8; 64];
-    let mut after = [0u8; 64];
+    let mut before = StatBuffer([0; 64]);
+    let mut after = StatBuffer([0; 64]);
     let mut ret_before: i32 = -999;
     let mut ret_after: i32 = -999;
 
@@ -60,8 +62,8 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
     out[4..8].copy_from_slice(&prologue.to_le_bytes());
     out[8..12].copy_from_slice(&ret_before.to_le_bytes());
     out[12..16].copy_from_slice(&ret_after.to_le_bytes());
-    out[16..80].copy_from_slice(&before);
-    out[80..144].copy_from_slice(&after);
+    out[16..80].copy_from_slice(&before.0);
+    out[80..144].copy_from_slice(&after.0);
 
     let fd = (fs.open)(ctx, RESULT_FILE.as_ptr().cast(), FS_CREATE | FS_WRITE | FS_TRUNC);
     if fd >= 0 {
@@ -73,6 +75,7 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
 }
 
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
+    if ctx.is_null() || option_env!("DAILY_RECORD_MIRAGE_FIXTURE") != Some("1") { return -1; }
     unsafe {
         let slot = &mut *addr_of_mut!(PROBE);
         if slot.is_some() || !services_has(ctx, SVC_TIME, 2) || !services_has(ctx, SVC_FS, 1) { return -1; }

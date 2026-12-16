@@ -69,7 +69,7 @@ fn context<'a>(ctx: *const ContextV1) -> Option<&'a CanopusContext> {
 
 fn seed_demo_recording(cfs: &storage::CanopusFs) {
     use storage::FsOps;
-    if cfs.exists(b"idx_1.bin\0") && cfs.exists(b"1.wav\0") {
+    if cfs.exists(b"idx_1.bin\0") || cfs.exists(b"1.wav\0") {
         return;
     }
     // 2048 frames = 4096 B PCM + 44 B WAV header = 4140 B (16 kHz mono PCM16, 128 ms)
@@ -120,7 +120,8 @@ fn seed_demo_recording(cfs: &storage::CanopusFs) {
         hasher.update(slice);
         frame_idx += n_frames;
     }
-    if cfs.sync(fd).is_err() || cfs.close(fd).is_err() || cfs.rename(b"1.tmp\0", b"1.wav\0").is_err() {
+    let synced = cfs.sync(fd);
+    if cfs.close(fd).is_err() || synced.is_err() || cfs.rename(b"1.tmp\0", b"1.wav\0").is_err() {
         return;
     }
     let wav_hash: [u8; 32] = hasher.finalize().into();
@@ -169,6 +170,7 @@ pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
 }
 
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
+    if option_env!("DAILY_RECORD_MIRAGE_FIXTURE") != Some("1") { return -1; }
     if ctx.is_null() {
         return -22;
     }
@@ -192,6 +194,10 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
                 b"daily_record transfer probe: listen failed\0"
             };
             unsafe { ((*c.log).info)(ctx, msg.as_ptr() as *const c_char) };
+        }
+        if status != 0 {
+            ACTIVE.store(false, Ordering::Release);
+            return status;
         }
     }
     RESIDENT.store(true, Ordering::Release);

@@ -250,16 +250,16 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
     BUFFERED_PEAK = BUFFERED_PEAK.max(status.buffered_bytes as u32);
     LOW_SPACE = status.low_space_warning as u32;
 
-    if let Err(error) = pipe.poll_drain() {
+    if let Err(error) = pipe.poll_drain().and_then(|_| {
+        if TICKS % 10 == 0 { pipe.checkpoint_open()?; }
+        Ok(())
+    }) {
         DRAIN_ERR = drain_error_code(error);
         let _ = pipe.stop_and_finalize(REASON_WRITE_ERROR);
         finish(ctx, time, id);
         return;
     }
 
-    if TICKS % 10 == 0 {
-        let _ = pipe.checkpoint_open();
-    }
     if ELAPSED_MS >= LONGRUN_MS {
         let _ = pipe.stop_and_finalize(REASON_NORMAL);
         finish(ctx, time, id);
@@ -271,7 +271,9 @@ unsafe extern "C" fn tick(ctx: *const ContextV1, id: i32, _: *mut c_void) {
 }
 
 extern "C" fn activate(ctx: *const ContextV1) -> i32 {
+    if ctx.is_null() || option_env!("DAILY_RECORD_MIRAGE_FIXTURE") != Some("1") { return -1; }
     unsafe {
+        if TIMER_ID >= 0 { return 0; }
         let c = &*ctx.cast::<CanopusContext>();
         let write_err = |code: i32, detail: u32| {
             if !c.fs.is_null() {
@@ -301,12 +303,9 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             let _ = cfs.close(fd);
             let _ = cfs.remove(b".init\0");
         }
-        let _ = storage::recover_pending_session(&cfs);
-        if cfs.exists(b"open.tmp\0") {
-            let _ = cfs.remove(b"open.tmp\0");
-        }
-        if cfs.exists(b"session.bin\0") {
-            let _ = cfs.remove(b"session.bin\0");
+        if storage::recover_pending_session(&cfs).is_err() {
+            write_err(-3, 0);
+            return -3;
         }
 
         PHASE = 1;
