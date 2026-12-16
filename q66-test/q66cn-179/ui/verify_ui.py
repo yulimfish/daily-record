@@ -7,19 +7,21 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO = SCRIPT_DIR.parents[2]  # wt-ui
-BUILD = Path("/Volumes/Yulimfish/Projects/Daily record/build")
+BUILD = REPO / "build"
 RUN = (BUILD / "run179").resolve(strict=True)
 MIRAGE = Path("/Volumes/Yulimfish/Mirage")
 CTL_BIN = MIRAGE / "Packages/MirageKit/.build/debug/miragectl"
 BRIDGE_BIN = BUILD / "mirage-bridge/AstroBoxBridge/target/smoke"
-DEVICE = "Daily-Q66-UI"
-WORK = RUN / DEVICE
-STAGE = BUILD / "daily-179-ui-stage"
-SHOT_DIR = SCRIPT_DIR / "screenshots"
+DEVICE = "Daily-Q66-UI-" + uuid.uuid4().hex[:8]
+WORK = Path(tempfile.mkdtemp(prefix=DEVICE))
+STAGE = WORK / "stage"
+SHOT_DIR = WORK / "screenshots"
 
 sys.path.insert(0, str(RUN / "canopus/scripts/emu"))
 from ui_pages import png_rows  # noqa: E402
@@ -28,12 +30,13 @@ ENV = dict(
     os.environ,
     MIRAGE_ROOT=str(MIRAGE),
     MIRAGECTL=str(CTL_BIN),
-    MIRAGE_LIBRARY=str(RUN / "lib"),
+    MIRAGE_LIBRARY=str(WORK / "lib"),
     TMPDIR=str(WORK),
     MIRAGE_QEMU=str(MIRAGE / "External/qemu-miwear/build/qemu-system-arm"),
     FACETORY_PACKAGER=str(BUILD / "Facetory/rust/target/debug/examples/package_lua_watchface"),
     MAB_SMOKE=str(BRIDGE_BIN),
     CARGO_HOME=str(BUILD / "cargo-home"),
+    CARGO_TARGET_DIR=str(WORK / "target"),
     RUSTUP_HOME=str(BUILD / "rustup-home"),
     CANOPUS_ROOT=str(RUN / "canopus"),
     CANOPUS_SMOKE_DEVICE=DEVICE,
@@ -59,7 +62,7 @@ def run_bridge(port, key, addr, state, *methods):
     )
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode != 0 or '"ok":false' in out:
-        raise RuntimeError("bridge failed:\n" + out[-2000:])
+        raise RuntimeError(f"Bridge request failed (exit {r.returncode})")
     return out
 
 
@@ -114,8 +117,6 @@ def boot_and_reload(abstate):
 
 
 def stage_module():
-    if STAGE.exists():
-        shutil.rmtree(STAGE)
     STAGE.mkdir(parents=True)
     shutil.copytree(REPO / "daily_record/src", STAGE / "src")
     cargo_toml = (REPO / "daily_record/Cargo.toml").read_text()
@@ -123,17 +124,18 @@ def stage_module():
         'daily-record-core = { path = ".." }',
         f'daily-record-core = {{ path = "{REPO}" }}',
     )
+    cargo_toml = cargo_toml.replace('../build/Aeris-UI/crates/aeris-ui', f'{BUILD}/Aeris-UI/crates/aeris-ui')
     (STAGE / "Cargo.toml").write_text(cargo_toml)
     shutil.copy2(REPO / "daily_record/Cargo.lock", STAGE / "Cargo.lock")
     shutil.copy2(REPO / "daily_record/Canopus-179.toml", STAGE / "Canopus.toml")
 
 
 def main():
-    ctl("shutdown", DEVICE, check=False)
-    ctl("delete", DEVICE, check=False)
-    if WORK.exists():
-        shutil.rmtree(WORK)
-    WORK.mkdir(mode=0o700, exist_ok=True)
+    print(f"Isolated run: {WORK}", flush=True)
+    for name in ("Devices", "Downloads", "Profiles", "Firmwares"):
+        (WORK / "lib" / name).mkdir(parents=True)
+    firmware = SCRIPT_DIR.parent / "library/Firmwares/miwear.watch.q66cn_v4.100.179_full_a93678a9"
+    (WORK / "lib/Firmwares" / firmware.name).symlink_to(firmware.resolve(strict=True))
     SHOT_DIR.mkdir(parents=True, exist_ok=True)
 
     stage_module()
@@ -146,18 +148,12 @@ def main():
     ]
     print(f"Running band11_smoke.py for {DEVICE}...", flush=True)
     log_path = WORK / "ui-smoke.log"
-    with log_path.open("w") as log:
-        res = subprocess.run(cmd, cwd=RUN / "canopus", env=ENV, stdout=log, stderr=subprocess.STDOUT)
-    out = log_path.read_text(errors="replace")
-    print(out, flush=True)
-    (SCRIPT_DIR / "run.log").write_text(out)
-    if res.returncode != 0:
-        ctl("shutdown", DEVICE, check=False)
-        return res.returncode
-
-    abstate = list(WORK.glob("canopus-b11-*/abstate"))[0]
-
     try:
+        with log_path.open("w") as log:
+            res = subprocess.run(cmd, cwd=RUN / "canopus", env=ENV, stdout=log, stderr=subprocess.STDOUT)
+        if res.returncode != 0:
+            return res.returncode
+        abstate = next(WORK.glob("canopus-b11-*/abstate"))
         boot_and_reload(abstate)
         ctl("tap", DEVICE, 106, 20)
         time.sleep(1)
@@ -171,25 +167,34 @@ def main():
             time.sleep(0.4)
         ctl("screenshot", DEVICE, SHOT_DIR / "02-launcher-end.png")
 
-        # Tap the last launcher entry (below Manager icon at y~75 -> Daily Record at y~230 or bottom)
-        # Take a screenshot after tapping to verify we entered Daily Record
-        ctl("tap", DEVICE, 106, 260)
+        # Daily Record appears above More on .179.
+        ctl("tap", DEVICE, 106, 80)
         time.sleep(2.0)
-        ctl("screenshot", DEVICE, SHOT_DIR / "03-after-tap-260.png")
+        capture_button("03-idle.png", recording=False)
 
         # Also try tapping Record button (y = 68 + 240 + 36 = 344)
         ctl("tap", DEVICE, 106, 344)
         time.sleep(2.5)
-        ctl("screenshot", DEVICE, SHOT_DIR / "04-after-record.png")
+        capture_button("04-after-record.png", recording=True)
 
         # Tap Stop button (y = 344)
         ctl("tap", DEVICE, 106, 344)
         time.sleep(1.5)
-        ctl("screenshot", DEVICE, SHOT_DIR / "05-after-stop.png")
+        capture_button("05-after-stop.png", recording=False)
     finally:
         ctl("shutdown", DEVICE, check=False)
         ctl("delete", DEVICE, check=False)
     return 0
+
+
+def capture_button(name, recording):
+    path = SHOT_DIR / name
+    ctl("screenshot", DEVICE, path)
+    rows, bpp = png_rows(path)
+    red, _, blue = rows[318][106 * bpp:106 * bpp + 3]
+    primary, other = (red, blue) if recording else (blue, red)
+    if primary < 150 or primary <= other + 50:
+        raise RuntimeError(f"Unexpected recording state in {path}")
 
 
 if __name__ == "__main__":

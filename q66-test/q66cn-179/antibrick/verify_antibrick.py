@@ -23,11 +23,13 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 
-OUT_DIR = Path(__file__).resolve().parent
-REPO = OUT_DIR.parents[2]
+SCRIPT_DIR = Path(__file__).resolve().parent
+OUT_DIR = SCRIPT_DIR
+REPO = SCRIPT_DIR.parents[2]
 BUILD = REPO / "build"
 RUN179 = (BUILD / "run179").resolve(strict=True)
 MIRAGE = Path("/Volumes/Yulimfish/Mirage")
@@ -37,9 +39,10 @@ PACKAGER_BIN = BUILD / "Facetory/rust/target/debug/examples/package_lua_watchfac
 FW_NAME = "miwear.watch.q66cn_v4.100.179_full_a93678a9"
 FW_SRC = REPO / "q66-test/q66cn-179/library/Firmwares" / FW_NAME
 
-WORK = Path("/tmp/mirage-antibrick")
-CARGO_TARGET = Path("/tmp/dr-wave2-antibrick")
-DEVICE = "Daily-Q66-AntiBrick"
+WORK_ROOT = Path(os.environ.get("Q66_TEST_TMP_ROOT", Path(tempfile.gettempdir()) / "opencode" / "q66-test"))
+WORK = WORK_ROOT / "not-started"
+CARGO_TARGET = WORK / "cargo-target"
+DEVICE = f"Daily-Q66-AntiBrick-{os.getpid()}"
 
 sys.path.insert(0, str(RUN179 / "canopus/scripts/emu"))
 from emu_config import wake_panel  # noqa: E402
@@ -138,14 +141,12 @@ def run_bridge(env: dict[str, str], port: str, key: str, addr: str, state: Path,
     )
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode != 0 or '"ok":false' in out:
-        raise RuntimeError("bridge failed:\n" + out[-2000:])
+        raise RuntimeError(f"Bridge request failed (exit {r.returncode})")
     return out
 
 
 def stage_production_daily_record() -> Path:
     stage = WORK / "stage"
-    if stage.exists():
-        shutil.rmtree(stage)
     stage.mkdir(parents=True)
     shutil.copytree(REPO / "daily_record/src", stage / "src")
     cargo_toml = (REPO / "daily_record/Cargo.toml").read_text(encoding="utf-8")
@@ -207,7 +208,7 @@ def boot_and_reload(env: dict[str, str], abstate: Path, logger: Logger, label: s
     addr = [l.split()[-1] for l in info.splitlines() if l.startswith("bt addr")][0]
     key = [l.split()[-1] for l in info.splitlines() if l.startswith("bound")][0]
     port = [l for l in ctl(env, "list").splitlines() if DEVICE in l][0].split("BT :")[1].rstrip(")")
-    logger.log(f"[{label}] Device booted (BT port {port}, addr {addr}); loading Supervisor...")
+    logger.log(f"[{label}] Device booted, loading Supervisor...")
     run_bridge(env, port, key, addr, abstate, 'setWatchface={"id":"000000000031"}')
     time.sleep(8)
     start_installer(env, WORK / f"installer-{label}.png")
@@ -398,12 +399,26 @@ def validate_config_bin(raw: bytes, expected_sleep: bool, expected_autofree: boo
 
 
 def main() -> int:
+    if not __debug__:
+        raise RuntimeError("Verification requires Python assertions enabled")
     parser = argparse.ArgumentParser()
-    parser.add_argument("--no-cleanup", action="store_true", help="Keep /tmp work dirs after exit")
+    parser.add_argument("--no-cleanup", action="store_true", help="Keep this run's isolated temporary directory")
     args = parser.parse_args()
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    global WORK, CARGO_TARGET, OUT_DIR
+    WORK_ROOT.mkdir(parents=True, exist_ok=True)
+    WORK = Path(tempfile.mkdtemp(prefix="antibrick-", dir=WORK_ROOT))
+    CARGO_TARGET = WORK / "cargo-target"
+    OUT_DIR = WORK / "artifacts"
+    OUT_DIR.mkdir(parents=True)
+
+    def remove_isolated_work() -> None:
+        if WORK.parent.resolve() != WORK_ROOT.resolve() or not WORK.name.startswith("antibrick-"):
+            raise RuntimeError(f"Refusing cleanup outside isolated antibrick root: {WORK}")
+        shutil.rmtree(WORK, ignore_errors=True)
+
     logger = Logger(OUT_DIR / "run.log")
+    logger.log(f"Isolated artifacts: {OUT_DIR}")
     env = make_env()
     passed = False
 
@@ -413,11 +428,6 @@ def main() -> int:
         # =====================================================================
         logger.log("=== STEP 1: Build & Install Production daily_record.ko ===")
         stage = stage_production_daily_record()
-        ctl(env, "shutdown", DEVICE, check=False)
-        ctl(env, "delete", DEVICE, check=False)
-        for old_tmp in (WORK / "tmp").glob("canopus-b11-*"):
-            shutil.rmtree(old_tmp, ignore_errors=True)
-
         cmd = [
             sys.executable,
             "-B",
@@ -435,8 +445,7 @@ def main() -> int:
         with smoke_log.open("w", encoding="utf-8") as f:
             res = subprocess.run(cmd, cwd=RUN179 / "canopus", env=env, stdout=f, stderr=subprocess.STDOUT)
         smoke_out = smoke_log.read_text(encoding="utf-8", errors="replace")
-        for line in smoke_out.splitlines():
-            logger.log(f"  [smoke] {line}")
+        logger.log(f"Installer log saved under {smoke_log}")
         if res.returncode != 0:
             raise RuntimeError(f"band11_smoke.py failed with exit code {res.returncode}")
 
@@ -447,7 +456,7 @@ def main() -> int:
         logger.log(f"PASS Step 1: production daily_record.ko ({ko_match.group(1)} bytes) built & activated.")
 
         abstate_matches = sorted((WORK / "tmp").glob("canopus-b11-*/abstate"), key=lambda p: p.stat().st_mtime)
-        assert abstate_matches, "Could not locate abstate in /tmp/mirage-antibrick/tmp"
+        assert abstate_matches, f"Could not locate abstate under {WORK}"
         abstate = abstate_matches[-1]
 
         # =====================================================================
@@ -459,6 +468,11 @@ def main() -> int:
 
         ctl(env, "screenshot", DEVICE, OUT_DIR / "ui_idle.png")
         logger.log("Captured ui_idle.png")
+        ctl(env, "tap", DEVICE, 106, 421)
+        time.sleep(1.5)
+        denied = OUT_DIR / "export_denied.png"
+        ctl(env, "screenshot", DEVICE, denied)
+        assert not has_green_band(denied, 106, 409, 435)[0], "Production export unexpectedly enabled"
 
         scroll_ui_down(env)
         ctl(env, "screenshot", DEVICE, OUT_DIR / "ui_toggles.png")
@@ -576,7 +590,7 @@ def main() -> int:
         assert s2_dri["session_id"] != a1_dri["session_id"], "Session 2 reused Session 1 ID!"
 
         cfg_raw = ctl_bytes(env, "fs", "get", DEVICE, "nand_data", "/canopus/m.daily_record/config.bin")
-        cfg_parsed = validate_config_bin(cfg_raw, expected_sleep=True, expected_autofree=True, label="Boot2/config.bin")
+        cfg_parsed = validate_config_bin(cfg_raw, expected_sleep=True, expected_autofree=False, label="Boot2/config.bin")
         logger.log(
             f"PASS Step 3: Archived a1_1.wav (sha={a1_sha[:12]}..., times={a1_st}) & Active Session 2 "
             f"1.wav ({len(s2_wav)} B, {s2_frames} frames, sid={s2_dri['session_id'][:12]}..., times={s2_st}) coexist!"
@@ -600,7 +614,7 @@ def main() -> int:
         time.sleep(2.0)
 
         cfg_after = ctl_bytes(env, "fs", "get", DEVICE, "nand_data", "/canopus/m.daily_record/config.bin")
-        validate_config_bin(cfg_after, expected_sleep=True, expected_autofree=True, label="Boot3/config.bin")
+        validate_config_bin(cfg_after, expected_sleep=True, expected_autofree=False, label="Boot3/config.bin")
         logger.log("PASS Step 4b: config.bin survived reboot and UI restored Sleep[Exp]: ON.")
 
         # =====================================================================
@@ -682,13 +696,14 @@ def main() -> int:
         logger.log(f"Post-chaos files after Record->Stop: {files_post_chaos}")
         assert "session.bin" not in files_post_chaos, "Stale garbage session.bin was not cleaned up!"
         assert "open.tmp" not in files_post_chaos, "Truncated open.tmp was not cleaned up!"
+        assert ctl_bytes(env, "fs", "get", DEVICE, "nand_data", "/canopus/m.daily_record/1.pcm") == bad_open.read_bytes()
         assert "idx_99.tmp" not in files_post_chaos, "Stale idx_99.tmp was not cleaned up!"
         for req in ("a1_1.wav", "a2_1.wav", "1.wav", "idx_1.bin", "seg_times.bin", "config.bin"):
             assert req in files_post_chaos, f"Expected {req} missing post-chaos!"
 
         healed_cfg = ctl_bytes(env, "fs", "get", DEVICE, "nand_data", "/canopus/m.daily_record/config.bin")
         healed_cfg_parsed = validate_config_bin(
-            healed_cfg, expected_sleep=True, expected_autofree=True, label="PostChaos/config.bin"
+            healed_cfg, expected_sleep=True, expected_autofree=False, label="PostChaos/config.bin"
         )
 
         s3_wav = ctl_bytes(env, "fs", "get", DEVICE, "nand_data", "/canopus/m.daily_record/1.wav")
@@ -711,12 +726,11 @@ def main() -> int:
         logger.log("Shutting down Daily-Q66-AntiBrick cleanly...")
         ctl(env, "shutdown", DEVICE, check=False)
         time.sleep(1.5)
+        logger.flush_file()
         if passed and not args.no_cleanup:
             ctl(env, "delete", DEVICE, check=False)
-            shutil.rmtree(WORK, ignore_errors=True)
-            shutil.rmtree(CARGO_TARGET, ignore_errors=True)
-            logger.log("Cleaned up /tmp/mirage-antibrick and /tmp/dr-wave2-antibrick.")
-        logger.flush_file()
+            remove_isolated_work()
+            logger.log("Cleaned up this run's isolated antibrick temporary directory.")
 
 
 if __name__ == "__main__":
