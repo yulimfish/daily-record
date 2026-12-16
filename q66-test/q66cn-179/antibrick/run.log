@@ -1,0 +1,72 @@
+[22:40:35] === STEP 1: Build & Install Production daily_record.ko ===
+[22:44:05]   [smoke] target=xiaomi-band-11-4.100.179
+[22:44:05]   [smoke] result=0
+[22:44:05]   [smoke] exec_ok=true
+[22:44:05]   [smoke] services test start
+[22:44:05]   [smoke] control_open=true
+[22:44:05]   [smoke] installed err=0 count=1 scan=00000000 slot0=state:3,class:1,version:1,flags:0
+[22:44:05]   [smoke] slot0 id found
+[22:44:05]   [smoke] enable result=8
+[22:44:05]   [smoke] after-enable err=0 count=1 scan=00000000 slot0=state:5,class:1,version:1,flags:0
+[22:44:05]   [smoke] activate result=5
+[22:44:05]   [smoke] after-activate err=0 count=1 scan=00000000 slot0=state:13,class:1,version:1,flags:0
+[22:44:05]   [smoke] -rw-rw-rw-        176  daily_record.cmi
+[22:44:05]   [smoke] -rw-rw-rw-     149208  daily_record.ko
+[22:44:05]   [smoke] PASS band 11 179: installer loaded the Supervisor, encrypted CPC2 installed daily_record
+[22:44:05] PASS Step 1: production daily_record.ko (149208 bytes) built & activated.
+[22:44:05] === STEP 2: UI Visual & Interactive Test (212x520) + Session 1 ===
+[22:44:05] [boot1] Booting Daily-Q66-AntiBrick (--no-shell)...
+[22:45:05] [boot1] Device booted (BT port 52005, addr D6:B9:17:84:58:DF); loading Supervisor...
+[22:45:45] [boot1] Switching to e2e activation face (000000000032)...
+[22:46:28] [boot1] Daily Record UI opened cleanly (attempt 1).
+[22:46:28] Captured ui_idle.png
+[22:46:31] Captured ui_toggles.png
+[22:46:34] Tapping Record (106, 346) for ~11s capture...
+[22:46:46] Captured ui_recording.png (primary btn top strip RGB=(247, 85, 57))
+[22:46:46] Tapping Stop (106, 346)...
+[22:46:52] Session 1 files: {'1.wav': 262144, '2.wav': 50904, 'idx_1.bin': 156, 'idx_2.bin': 156, 'idx_3.bin': 94, 'seg_times.bin': 24}
+[22:46:52] PASS Step 2: 1.wav (262144 B, 131050 frames = 8.19s, sha256=a727851f86dd9311...), idx_1.bin DRI2 verified (sid=1e4502000000...), seg_times.bin=[(1, 148766), (2, 156956)]
+[22:46:52]   Also verified segment 2 rotation: 2.wav (50904 B, 25430 frames) + seg_times contains segs 1 & 2
+[22:46:52] === STEP 3 & 4a: Multi-Session Rotation + Sleep[Exp] Toggle ===
+[22:46:52] [boot2] Booting Daily-Q66-AntiBrick (--no-shell)...
+[22:47:52] [boot2] Device booted (BT port 52005, addr D6:B9:17:84:58:DF); loading Supervisor...
+[22:48:31] [boot2] Switching to e2e activation face (000000000032)...
+[22:49:14] [boot2] Daily Record UI opened cleanly (attempt 1).
+[22:49:14] Starting 2nd recording WITHOUT deleting Session 1 files...
+[22:49:20] Session 2 recording btn RGB=(247, 85, 57)
+[22:49:27] Tapping Sleep[Exp] toggle (106, 391); green_before=False, best_rgb=(74, 81, 82)
+[22:49:31] Sleep[Exp] toggle green_after=True, best_rgb=(8, 178, 74)
+[22:49:33] Post-Session-2 files: {'1.wav': 149804, 'a1_1.wav': 262144, 'a1_2.wav': 50904, 'a1_idx_1.bin': 156, 'a1_idx_2.bin': 156, 'a1_idx_3.bin': 94, 'a1_times.bin': 24, 'config.bin': 16, 'idx_1.bin': 156, 'idx_2.bin': 94, 'seg_times.bin': 12}
+[22:49:33] PASS Step 3: Archived a1_1.wav (sha=a727851f86dd..., times=[(1, 148766), (2, 156956)]) & Active Session 2 1.wav (149804 B, 74880 frames, sid=792d02000000..., times=[(1, 142713)]) coexist!
+[22:49:33] PASS Step 4a: config.bin verified: {'magic': 'DRC1', 'version': 1, 'flags': 3, 'sleep': True, 'autofree': True}
+[22:49:33] === STEP 4b: config.bin Persistence Across Reboot ===
+[22:49:33] [boot3] Booting Daily-Q66-AntiBrick (--no-shell)...
+[22:50:33] [boot3] Device booted (BT port 52005, addr D6:B9:17:84:58:DF); loading Supervisor...
+[22:51:13] [boot3] Switching to e2e activation face (000000000032)...
+[22:51:56] [boot3] Daily Record UI opened cleanly (attempt 1).
+[22:52:00] Captured ui_config_persisted.png (Sleep[Exp] green=True, best_rgb=(8, 178, 74))
+[22:52:02] PASS Step 4b: config.bin survived reboot and UI restored Sleep[Exp]: ON.
+[22:52:02] === STEP 5: Anti-Brick Corrupt-Files Startup Chaos Test ===
+[22:52:02] Injected chaos files into /canopus/m.daily_record: {'1.wav': 149804, 'a1_1.wav': 262144, 'a1_2.wav': 50904, 'a1_idx_1.bin': 156, 'a1_idx_2.bin': 156, 'a1_idx_3.bin': 94, 'a1_times.bin': 24, 'config.bin': 16, 'idx_1.bin': 156, 'idx_2.bin': 94, 'idx_99.tmp': 13, 'open.tmp': 17, 'seg_times.bin': 12, 'session.bin': 80}
+[22:52:02] [boot4-chaos] Booting Daily-Q66-AntiBrick (--no-shell)...
+[22:53:02] [boot4-chaos] Device booted (BT port 52005, addr D6:B9:17:84:58:DF); loading Supervisor...
+[22:53:42] [boot4-chaos] Switching to e2e activation face (000000000032)...
+[22:54:24] [boot4-chaos] Daily Record UI opened cleanly (attempt 1).
+[22:54:25] Captured ui_post_chaos.png (zero panic; Sleep[Exp] top-strip RGB=(41, 44, 49) -> default OFF)
+[22:54:25] Post-chaos: tapping Record (106, 346) for ~5s...
+[22:54:30] Post-chaos recording btn RGB=(247, 85, 57)
+[22:54:39] Post-chaos Sleep[Exp] toggle green=True, best_rgb=(8, 178, 74)
+[22:54:42] Post-chaos e2e.log:
+services test start
+control_open=true
+installed err=0 count=1 scan=00000000 slot0=state:13,class:1,version:1,flags:0
+slot0 id found
+enable result=8
+after-enable err=0 count=1 scan=00000000 slot0=state:5,class:1,version:1,flags:0
+activate result=5
+after-activate err=0 count=1 scan=00000000 slot0=state:13,class:1,version:1,flags:0
+[22:54:42] Post-chaos files after Record->Stop: {'1.wav': 142124, 'a1_1.wav': 262144, 'a1_2.wav': 50904, 'a1_idx_1.bin': 156, 'a1_idx_2.bin': 156, 'a1_idx_3.bin': 94, 'a1_times.bin': 24, 'a2_1.wav': 149804, 'a2_idx_1.bin': 156, 'a2_idx_2.bin': 94, 'a2_times.bin': 12, 'config.bin': 16, 'idx_1.bin': 156, 'idx_2.bin': 94, 'seg_times.bin': 12}
+[22:54:42] PASS Step 5: Zero panic/boot-loop under corrupt files; stale transients cleaned; corrupt config.bin healed ({'magic': 'DRC1', 'version': 1, 'flags': 3, 'sleep': True, 'autofree': True}); new recording 1.wav (142124 B, 71040 frames, sid=fb2d02000000..., times=[(1, 142844)]) and archived a1/a2 coexist cleanly!
+[22:54:42] === ALL 5 VERIFICATION STEPS PASSED ===
+[22:54:42] Shutting down Daily-Q66-AntiBrick cleanly...
+[22:54:43] Cleaned up /tmp/mirage-antibrick and /tmp/dr-wave2-antibrick.

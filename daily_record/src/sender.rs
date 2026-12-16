@@ -899,6 +899,8 @@ struct SnapshotEntry {
     id: [u8; 16],
     session: [u8; 16],
     seq: u64,
+    archive_slot: u32,
+    start_ms: u64,
     first_frame: u64,
     frames: u64,
     sample_rate: u32,
@@ -917,6 +919,8 @@ impl SnapshotEntry {
             id: [0; 16],
             session: [0; 16],
             seq: 0,
+            archive_slot: 0,
+            start_ms: 0,
             first_frame: 0,
             frames: 0,
             sample_rate: 0,
@@ -936,7 +940,7 @@ impl SnapshotEntry {
             id: self.id,
             session: self.session,
             seq: self.seq,
-            start_ms: self.first_frame.saturating_mul(1000) / rate,
+            start_ms: self.start_ms,
             duration_ms: self.frames.saturating_mul(1000) / rate,
             bytes: u64::from(self.bytes),
             interrupted: self.reason != 0,
@@ -948,7 +952,7 @@ impl SnapshotEntry {
             id: self.id,
             session: self.session,
             seq: self.seq,
-            start_ms: self.first_frame.saturating_mul(1000) / u64::from(self.sample_rate.max(1)),
+            start_ms: self.start_ms,
             reason: self.reason,
             gaps: &[],
             segment: ManifestSegment {
@@ -994,6 +998,8 @@ pub struct FsBackend<'a, F: crate::storage::FsOps> {
     now_ms: u64,
     peer: Option<Identity>,
     capture_usage: (u32, u32),
+    auto_reclaim: bool,
+    snapshot_fresh: bool,
 }
 
 impl<'a, F: crate::storage::FsOps> FsBackend<'a, F> {
@@ -1014,7 +1020,16 @@ impl<'a, F: crate::storage::FsOps> FsBackend<'a, F> {
             now_ms,
             peer,
             capture_usage,
+            auto_reclaim: false,
+            snapshot_fresh: false,
         }
+    }
+
+    /// Enables or disables immediate deletion of sealed `.wav` files upon verified `COMMIT`.
+    /// Defaults to `false` in `FsBackend::new(...)` for backwards compatibility.
+    pub fn with_auto_reclaim(mut self, enabled: bool) -> Self {
+        self.auto_reclaim = enabled;
+        self
     }
 
     fn find(&self, id: &[u8; 16]) -> Option<&SnapshotEntry> {
@@ -1050,74 +1065,125 @@ impl<'a, F: crate::storage::FsOps> FsBackend<'a, F> {
         token
     }
 
-    pub fn refresh_snapshot(&mut self) -> Result<(), u8> {
-        use daily_record_core::segment_index::{scan, IndexEntry, IndexIo};
+    fn scan_slot_into_snapshot(&mut self, archive_slot: u32) -> Result<(), u8> {
         use sha2::{Digest, Sha256};
 
-        self.store.len = 0;
-        let mut io = crate::storage::FsIndexIo::new(self.fs);
-        let first = io.read(1).map_err(|_| 8u8)?;
-        let Some(first_bytes) = first else {
+        if self.store.len >= MAX_SNAPSHOT_ENTRIES {
             return Ok(());
-        };
-        if first_bytes.len() < 20 || &first_bytes[..4] != b"DRI2" {
-            return Err(8);
         }
-        let mut session = [0u8; 16];
-        session.copy_from_slice(&first_bytes[4..20]);
-
-        let mut seg_ordinal = 0u64;
+        let start_idx = self.store.len;
+        let mut bad_entry = false;
         let store = &mut *self.store;
-        let mut overflow = false;
-        let res = scan(&mut io, session, |_seq, entry| {
-            if let IndexEntry::Segment(rec) = entry {
-                seg_ordinal += 1;
-                if store.len >= MAX_SNAPSHOT_ENTRIES {
-                    overflow = true;
-                    return;
-                }
-                let mut id_hash = Sha256::new();
-                id_hash.update(b"DR_SEG_ID");
-                id_hash.update(session);
-                id_hash.update(seg_ordinal.to_le_bytes());
-                let id_digest: [u8; 32] = id_hash.finalize().into();
-                let mut id = [0u8; 16];
-                id.copy_from_slice(&id_digest[..16]);
+        let scan_res = crate::storage::scan_session_segments(self.fs, archive_slot, |seg_ordinal, rec| {
+            if store.len >= MAX_SNAPSHOT_ENTRIES {
+                return false;
+            }
+            let Ok(bytes_u32) = u32::try_from(rec.bytes) else {
+                bad_entry = true;
+                return false;
+            };
+            let fallback_start_ms =
+                rec.first_frame.saturating_mul(1000) / u64::from(rec.sample_rate.max(1));
+            store.entries[store.len] = SnapshotEntry {
+                id: [0; 16],
+                session: [0; 16],
+                seq: seg_ordinal,
+                archive_slot,
+                start_ms: fallback_start_ms,
+                first_frame: rec.first_frame,
+                frames: rec.frames,
+                sample_rate: rec.sample_rate,
+                channels: rec.channels,
+                bytes: bytes_u32,
+                sha256: rec.sha256,
+                reason: rec.reason,
+                manifest_hash: [0; 32],
+                manifest_len: 0,
+                committed: false,
+            };
+            store.len += 1;
+            store.len < MAX_SNAPSHOT_ENTRIES
+        });
 
-                let Ok(bytes_u32) = u32::try_from(rec.bytes) else {
-                    overflow = true;
-                    return;
-                };
-                let mut snap = SnapshotEntry {
-                    id,
-                    session,
-                    seq: seg_ordinal,
-                    first_frame: rec.first_frame,
-                    frames: rec.frames,
-                    sample_rate: rec.sample_rate,
-                    channels: rec.channels,
-                    bytes: bytes_u32,
-                    sha256: rec.sha256,
-                    reason: rec.reason,
-                    manifest_hash: [0; 32],
-                    manifest_len: 0,
-                    committed: false,
-                };
-                let mut mbuf = [0u8; 256];
-                if let Ok(mlen) = snap.encode_manifest(&mut mbuf) {
-                    snap.manifest_hash = Sha256::digest(&mbuf[..mlen]).into();
-                    snap.manifest_len = mlen as u16;
-                    store.entries[store.len] = snap;
-                    store.len += 1;
-                } else {
-                    overflow = true;
+        let session = match scan_res {
+            Ok(Some(sess)) if !bad_entry => sess,
+            Ok(None) => return Ok(()),
+            _ => {
+                self.store.len = start_idx;
+                return Err(8);
+            }
+        };
+
+        let added = self.store.len - start_idx;
+        if added == 0 {
+            return Ok(());
+        }
+
+        let mut times = [(0u64, 0u64); MAX_SNAPSHOT_ENTRIES];
+        for i in 0..added {
+            let e = &self.store.entries[start_idx + i];
+            times[i] = (e.seq, e.start_ms);
+        }
+        crate::storage::load_segment_times(self.fs, archive_slot, &mut times[..added]);
+
+        let mut mbuf = [0u8; 256];
+        for i in 0..added {
+            let entry = &mut self.store.entries[start_idx + i];
+            entry.session = session;
+            entry.start_ms = times[i].1;
+
+            let mut id_hash = Sha256::new();
+            id_hash.update(b"DR_SEG_ID");
+            id_hash.update(session);
+            id_hash.update(entry.seq.to_le_bytes());
+            let id_digest: [u8; 32] = id_hash.finalize().into();
+            entry.id.copy_from_slice(&id_digest[..16]);
+
+            match entry.encode_manifest(&mut mbuf) {
+                Ok(mlen) => {
+                    entry.manifest_hash = Sha256::digest(&mbuf[..mlen]).into();
+                    entry.manifest_len = mlen as u16;
+                }
+                Err(_) => {
+                    self.store.len = start_idx;
+                    return Err(8);
                 }
             }
-        });
-        if res.is_err() || overflow {
-            self.store.len = 0;
-            return Err(8);
         }
+        Ok(())
+    }
+
+    pub fn refresh_snapshot(&mut self) -> Result<(), u8> {
+        self.store.len = 0;
+
+        // 1. Scan archived sessions strictly oldest-first (`slot = 1, 2, ...`).
+        let mut last_slot = 0u32;
+        while self.store.len < MAX_SNAPSHOT_ENTRIES {
+            let Some(slot) = crate::storage::next_archive_slot_after(self.fs, last_slot) else {
+                break;
+            };
+            last_slot = slot;
+            let before = self.store.len;
+            // Skip any corrupted archived slot so newer sessions remain exportable.
+            if self.scan_slot_into_snapshot(slot).is_ok()
+                && self.store.len == before
+                && self.auto_reclaim
+            {
+                // Finish reclaiming metadata for any archived slot whose WAVs were already
+                // removed (e.g. power loss after WAV delete before slot cleanup completed).
+                crate::storage::cleanup_archive_slot_if_empty(self.fs, slot);
+            }
+        }
+
+        // 2. Fill remaining snapshot capacity from the active session (`archive_slot == 0`).
+        if self.store.len < MAX_SNAPSHOT_ENTRIES {
+            if let Err(e) = self.scan_slot_into_snapshot(0) {
+                if self.store.len == 0 {
+                    return Err(e);
+                }
+            }
+        }
+        self.snapshot_fresh = true;
         Ok(())
     }
 }
@@ -1171,6 +1237,12 @@ impl<'a, F: crate::storage::FsOps> Backend for FsBackend<'a, F> {
     fn list(&mut self, cursor: u32, out: &mut [Entry; 4]) -> Result<(usize, u32), u8> {
         if !self.verified {
             return Err(2);
+        }
+        if cursor == 0 {
+            if !self.snapshot_fresh {
+                self.refresh_snapshot()?;
+            }
+            self.snapshot_fresh = false;
         }
         let start = cursor as usize;
         if start >= self.store.len {
@@ -1250,14 +1322,23 @@ impl<'a, F: crate::storage::FsOps> Backend for FsBackend<'a, F> {
             return Err(6);
         }
         let seg32 = u32::try_from(entry.seq).map_err(|_| 8u8)?;
-        let mut path = [0u8; 24];
-        let n = crate::capture_pipeline::format_segment_name(seg32, &mut path);
-        let fd = self.fs.open(&path[..n], canopus_abi::FS_READ).map_err(|_| 8u8)?;
+        let archive_slot = entry.archive_slot;
+        let entry_bytes = entry.bytes;
+        let mut active_path = [0u8; 24];
+        let mut archive_path = [0u8; 32];
+        let path: &[u8] = if archive_slot == 0 {
+            let n = crate::capture_pipeline::format_segment_name(seg32, &mut active_path);
+            &active_path[..n]
+        } else {
+            let n = crate::storage::format_archive_segment_name(archive_slot, seg32, &mut archive_path);
+            &archive_path[..n]
+        };
+        let fd = self.fs.open(path, canopus_abi::FS_READ).map_err(|_| 8u8)?;
         if offset > 0 && self.fs.seek(fd, u64::from(offset)).is_err() {
             let _ = self.fs.close(fd);
             return Err(8);
         }
-        let max_read = core::cmp::min(out.len(), (entry.bytes - offset) as usize);
+        let max_read = core::cmp::min(out.len(), (entry_bytes - offset) as usize);
         let mut total = 0usize;
         while total < max_read {
             match self.fs.read(fd, &mut out[total..max_read]) {
@@ -1281,7 +1362,31 @@ impl<'a, F: crate::storage::FsOps> Backend for FsBackend<'a, F> {
         if &entry.manifest_hash != hash {
             return Err(5);
         }
+        let already_committed = entry.committed;
+        let archive_slot = entry.archive_slot;
+        let seq = entry.seq;
         entry.committed = true;
+
+        if self.auto_reclaim && !already_committed {
+            if let Ok(seg32) = u32::try_from(seq) {
+                if seg32 > 0 {
+                    if archive_slot == 0 {
+                        let mut path = [0u8; 24];
+                        let n = crate::capture_pipeline::format_segment_name(seg32, &mut path);
+                        let _ = self.fs.remove(&path[..n]);
+                    } else {
+                        let mut path = [0u8; 32];
+                        let n = crate::storage::format_archive_segment_name(
+                            archive_slot,
+                            seg32,
+                            &mut path,
+                        );
+                        let _ = self.fs.remove(&path[..n]);
+                        crate::storage::cleanup_archive_slot_if_empty(self.fs, archive_slot);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

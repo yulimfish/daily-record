@@ -106,8 +106,6 @@ pub struct UiSnapshot {
 static UI_PHASE: AtomicU8 = AtomicU8::new(0);
 static SLEEP_PAUSED: AtomicU8 = AtomicU8::new(0);
 static EXPORT_STATE: AtomicU8 = AtomicU8::new(0);
-#[cfg(feature = "device")]
-static SESSION_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 /// Hook for sleep detection: marks whether recording is paused for sleep.
 pub fn set_sleep_paused(paused: bool) {
@@ -127,7 +125,6 @@ pub fn export_state() -> ExportUiState {
     ExportUiState::from_u8(EXPORT_STATE.load(Ordering::Acquire))
 }
 
-#[cfg(feature = "device")]
 pub(crate) fn set_ui_phase(phase: u8) {
     UI_PHASE.store(phase, Ordering::Release);
 }
@@ -151,9 +148,10 @@ pub const fn derive_recording_state(
 /// Collects a thread-safe snapshot of recording, storage, sleep, and export status.
 pub fn snapshot() -> UiSnapshot {
     let st = crate::pipeline_status();
+    let active = crate::has_active_recording();
     let rec_code = crate::startup_recovery_code();
     let phase = UI_PHASE.load(Ordering::Acquire);
-    let recording = derive_recording_state(st.running, rec_code, phase);
+    let recording = derive_recording_state(active, rec_code, phase);
 
     let frames = if st.persisted_frames > 0 {
         st.persisted_frames
@@ -227,10 +225,17 @@ pub fn format_state_line<'a>(snap: &UiSnapshot, buf: &'a mut [u8; 48]) -> &'a st
 }
 
 pub fn format_stats_line<'a>(snap: &UiSnapshot, buf: &'a mut [u8; 48]) -> &'a str {
-    let mins = snap.duration_secs / 60;
-    let secs = snap.duration_secs % 60;
     let mut w = BufWriter::new(buf);
-    let _ = write!(w, "{:02}:{:02}  |  {} seg", mins, secs, snap.segment_count);
+    if snap.duration_secs >= 3600 {
+        let hours = snap.duration_secs / 3600;
+        let mins = (snap.duration_secs % 3600) / 60;
+        let secs = snap.duration_secs % 60;
+        let _ = write!(w, "{:02}:{:02}:{:02} | {} seg", hours, mins, secs, snap.segment_count);
+    } else {
+        let mins = snap.duration_secs / 60;
+        let secs = snap.duration_secs % 60;
+        let _ = write!(w, "{:02}:{:02}  |  {} seg", mins, secs, snap.segment_count);
+    }
     w.finish_cstr()
 }
 
@@ -260,6 +265,62 @@ pub fn format_hooks_line<'a>(snap: &UiSnapshot, buf: &'a mut [u8; 48]) -> &'a st
     w.finish_cstr()
 }
 
+pub fn format_hooks_pending_line<'a>(
+    snap: &UiSnapshot,
+    pending_wavs: u32,
+    buf: &'a mut [u8; 48],
+) -> &'a str {
+    let mut w = BufWriter::new(buf);
+    if pending_wavs > 0 {
+        let _ = write!(
+            w,
+            "{} | {} ({}w)",
+            snap.sleep_pause.as_str(),
+            snap.export.as_str(),
+            pending_wavs
+        );
+    } else {
+        let _ = write!(w, "{} | {}", snap.sleep_pause.as_str(), snap.export.as_str());
+    }
+    w.finish_cstr()
+}
+
+pub const fn is_primary_button_active(recording: RecordingUiState) -> bool {
+    matches!(recording, RecordingUiState::Recording | RecordingUiState::Starting)
+}
+
+pub const fn primary_button_label(recording: RecordingUiState) -> &'static str {
+    match recording {
+        RecordingUiState::Recording | RecordingUiState::Starting => "Stop",
+        RecordingUiState::Saving => "Saving...",
+        _ => "Record",
+    }
+}
+
+pub const fn export_toggle_label(enabled: bool) -> &'static str {
+    if enabled {
+        "Export: ON"
+    } else {
+        "Export: OFF"
+    }
+}
+
+pub const fn sleep_pause_toggle_label(enabled: bool) -> &'static str {
+    if enabled {
+        "Sleep[Exp]: ON"
+    } else {
+        "Sleep[Exp]: OFF"
+    }
+}
+
+pub const fn auto_free_toggle_label(enabled: bool) -> &'static str {
+    if enabled {
+        "AutoFree: ON"
+    } else {
+        "AutoFree: OFF"
+    }
+}
+
 #[cfg(feature = "device")]
 mod device_ui {
     use super::*;
@@ -274,10 +335,10 @@ mod device_ui {
     use canopus_abi::{AppEntryV1, ContextV1};
     use canopus_runtime::launcher;
     use canopus_target_private::{
-        activity_finish, firmware_page_descriptor, lvx_label_set_text,
+        activity_finish, firmware_page_descriptor, lvx_label_set_long_mode, lvx_label_set_text,
         lvx_label_set_text_align_center, lvx_object_add_flag, lvx_object_align,
         lvx_object_clear_flag, lvx_object_remove_style_all, lvx_object_set_size,
-        lvx_timer_create, lvx_timer_delete,
+        lvx_timer_create, lvx_timer_delete, LvxEventCallback,
     };
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -285,6 +346,7 @@ mod device_ui {
     const DISPLAY_NAME: &[u8] = b"Daily Record\0";
     const PAGE_NAME: &[u8] = b"daily_record_main\0";
     const REFRESH_PERIOD_MS: u32 = 250;
+    const TOGGLE_OFF_COLOR: u32 = 0x2C2C2E;
 
     static CONTEXT: AtomicPtr<ContextV1> = AtomicPtr::new(core::ptr::null_mut());
     static APP_ID: AtomicU32 = AtomicU32::new(0);
@@ -297,24 +359,42 @@ mod device_ui {
         active: bool,
         interactive: bool,
         timer: *mut c_void,
+        pending_wavs: u32,
+        pending_ticks: u8,
+        banner_dot: Obj,
         state_label: Obj,
         stats_label: Obj,
         space_label: Obj,
         hooks_label: Obj,
         action_btn: Obj,
         action_label: Obj,
+        export_btn: Obj,
+        export_label: Obj,
+        sleep_btn: Obj,
+        sleep_label: Obj,
+        autofree_btn: Obj,
+        autofree_label: Obj,
     }
 
     static mut UI: UiHandles = UiHandles {
         active: false,
         interactive: false,
         timer: core::ptr::null_mut(),
+        pending_wavs: 0,
+        pending_ticks: 0,
+        banner_dot: core::ptr::null_mut(),
         state_label: core::ptr::null_mut(),
         stats_label: core::ptr::null_mut(),
         space_label: core::ptr::null_mut(),
         hooks_label: core::ptr::null_mut(),
         action_btn: core::ptr::null_mut(),
         action_label: core::ptr::null_mut(),
+        export_btn: core::ptr::null_mut(),
+        export_label: core::ptr::null_mut(),
+        sleep_btn: core::ptr::null_mut(),
+        sleep_label: core::ptr::null_mut(),
+        autofree_btn: core::ptr::null_mut(),
+        autofree_label: core::ptr::null_mut(),
     };
 
     pub fn set_context(ctx: *const ContextV1) {
@@ -382,10 +462,45 @@ mod device_ui {
         unsafe { lvx_label_set_text(label, cbuf.as_ptr()) };
     }
 
-    fn refresh_ui() {
+    fn update_toggle_button(btn: Obj, label: Obj, text: &str, enabled: bool) {
+        let color = if enabled {
+            Color::Switch.resolve()
+        } else {
+            TOGGLE_OFF_COLOR
+        };
+        lv::style(btn, 28, color);
+        update_label(label, text);
+    }
+
+    fn banner_dot_color(snap: &UiSnapshot) -> u32 {
+        match snap.recording {
+            RecordingUiState::Error => Color::Error.resolve(),
+            RecordingUiState::InterruptedRecovery => Color::Warning.resolve(),
+            RecordingUiState::Recording if snap.sleep_pause == SleepPauseState::PausedForSleep => {
+                Color::Warning.resolve()
+            }
+            RecordingUiState::Recording | RecordingUiState::Starting => Color::Error.resolve(),
+            _ => Color::Success.resolve(),
+        }
+    }
+
+    fn primary_btn_color(recording: RecordingUiState) -> u32 {
+        if is_primary_button_active(recording) {
+            Color::Error.resolve()
+        } else {
+            Color::Accent.resolve()
+        }
+    }
+
+    fn refresh_ui_inner(refresh_pending: bool) {
         let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
         if !ui.active {
             return;
+        }
+        if refresh_pending {
+            let ctx = CONTEXT.load(Ordering::Acquire);
+            ui.pending_wavs = crate::pending_wav_count(ctx);
+            ui.pending_ticks = 0;
         }
         let snap = snapshot();
         let mut b1 = [0u8; 48];
@@ -393,25 +508,53 @@ mod device_ui {
         let mut b3 = [0u8; 48];
         let mut b4 = [0u8; 48];
 
+        lv::style(ui.banner_dot, 28, banner_dot_color(&snap));
         update_label(ui.state_label, format_state_line(&snap, &mut b1));
         update_label(ui.stats_label, format_stats_line(&snap, &mut b2));
         update_label(ui.space_label, format_space_line(&snap, &mut b3));
-        update_label(ui.hooks_label, format_hooks_line(&snap, &mut b4));
+        update_label(
+            ui.hooks_label,
+            format_hooks_pending_line(&snap, ui.pending_wavs, &mut b4),
+        );
 
-        let btn_text = match snap.recording {
-            RecordingUiState::Recording | RecordingUiState::Starting => "Stop\0",
-            RecordingUiState::Saving => "Saving...\0",
-            _ => "Record\0",
-        };
-        if !ui.action_label.is_null() {
-            unsafe { lvx_label_set_text(ui.action_label, btn_text.as_ptr()) };
-        }
+        lv::style(ui.action_btn, 28, primary_btn_color(snap.recording));
+        update_label(ui.action_label, primary_button_label(snap.recording));
+
+        let export_on = crate::is_export_enabled();
+        update_toggle_button(
+            ui.export_btn,
+            ui.export_label,
+            export_toggle_label(export_on),
+            export_on,
+        );
+
+        let sleep_on = crate::is_sleep_pause_enabled();
+        update_toggle_button(
+            ui.sleep_btn,
+            ui.sleep_label,
+            sleep_pause_toggle_label(sleep_on),
+            sleep_on,
+        );
+
+        let autofree_on = crate::is_auto_free_enabled();
+        update_toggle_button(
+            ui.autofree_btn,
+            ui.autofree_label,
+            auto_free_toggle_label(autofree_on),
+            autofree_on,
+        );
+    }
+
+    fn refresh_ui() {
+        refresh_ui_inner(true);
     }
 
     extern "C" fn refresh_timer(_timer: *mut c_void) {
-        let ui = unsafe { &*core::ptr::addr_of!(UI) };
+        let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
         if ui.active && ui.interactive {
-            refresh_ui();
+            ui.pending_ticks = ui.pending_ticks.wrapping_add(1);
+            let rescan = ui.pending_ticks >= 4;
+            refresh_ui_inner(rescan);
         }
     }
 
@@ -435,27 +578,85 @@ mod device_ui {
 
     extern "C" fn on_toggle_click(_event: *mut c_void) {
         let ctx = CONTEXT.load(Ordering::Acquire);
-        let st = crate::pipeline_status();
-        if st.running {
+        if crate::has_active_recording() {
             set_ui_phase(3);
-            refresh_ui();
+            refresh_ui_inner(false);
             match crate::stop_recording() {
                 Ok(()) => set_ui_phase(0),
                 Err(_) => set_ui_phase(4),
             }
         } else {
             set_ui_phase(1);
-            refresh_ui();
-            let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-            let mut session_id = [0u8; 16];
-            session_id[..4].copy_from_slice(&seq.to_le_bytes());
-            session_id[4..8].copy_from_slice(b"DREC");
+            refresh_ui_inner(false);
+            let session_id = crate::next_session_id(ctx);
             match crate::start_recording(ctx, session_id) {
                 Ok(()) => set_ui_phase(0),
                 Err(_) => set_ui_phase(4),
             }
         }
         refresh_ui();
+    }
+
+    extern "C" fn on_export_toggle_click(_event: *mut c_void) {
+        let next = !crate::is_export_enabled();
+        crate::set_export_enabled(next);
+        refresh_ui_inner(false);
+    }
+
+    extern "C" fn on_sleep_toggle_click(_event: *mut c_void) {
+        let ctx = CONTEXT.load(Ordering::Acquire);
+        let next = !crate::is_sleep_pause_enabled();
+        crate::set_sleep_pause_enabled(ctx, next);
+        refresh_ui_inner(false);
+    }
+
+    extern "C" fn on_autofree_toggle_click(_event: *mut c_void) {
+        let ctx = CONTEXT.load(Ordering::Acquire);
+        let next = !crate::is_auto_free_enabled();
+        crate::set_auto_free_enabled(ctx, next);
+        refresh_ui_inner(false);
+    }
+
+    unsafe fn create_toggle_button(
+        parent: Obj,
+        y: i32,
+        text: &str,
+        enabled: bool,
+        cb: LvxEventCallback,
+    ) -> (Obj, Obj) {
+        let color = if enabled {
+            Color::Switch.resolve()
+        } else {
+            TOGGLE_OFF_COLOR
+        };
+        let btn = unsafe { lv::background(parent, 204, 58, color, 24) };
+        let mut label = core::ptr::null_mut();
+        if !btn.is_null() {
+            unsafe {
+                style_box(btn, 204, 58, color, 255, 24);
+                lvx_object_align(btn, 1, 4, y);
+                lvx_object_clear_flag(btn, lv::SCROLLABLE);
+                lvx_object_add_flag(btn, lv::CLICKABLE);
+            }
+            lv::bind(btn, cb, 0);
+            label = unsafe {
+                cards::text_font(
+                    btn,
+                    text,
+                    10,
+                    16,
+                    184,
+                    26,
+                    0xFFFFFF,
+                    Font::Small24,
+                    20,
+                )
+            };
+            if !label.is_null() {
+                unsafe { lvx_label_set_text_align_center(label) };
+            }
+        }
+        (btn, label)
     }
 
     extern "C" fn page_on_signal(
@@ -490,6 +691,7 @@ mod device_ui {
         }
 
         let snap = snapshot();
+        let pending_wavs = crate::pending_wav_count(ctx);
         let mut b1 = [0u8; 48];
         let mut b2 = [0u8; 48];
         let mut b3 = [0u8; 48];
@@ -532,13 +734,9 @@ mod device_ui {
             lvx_object_align(scroll, 1, 0, 68);
 
             // Status summary banner at top of scroll container (204 x 96 on 212 px Q66).
-            let banner_color = match snap.recording {
-                RecordingUiState::Error => Color::Error.resolve(),
-                RecordingUiState::InterruptedRecovery => Color::Warning.resolve(),
-                RecordingUiState::Recording => Color::Accent.resolve(),
-                _ => Color::Success.resolve(),
-            };
+            let banner_color = banner_dot_color(&snap);
             let banner = lv::background(scroll, 204, 96, 0x1C1C1E, 26);
+            let mut banner_dot = core::ptr::null_mut();
             if !banner.is_null() {
                 style_box(banner, 204, 96, 0x1C1C1E, 255, 26);
                 lvx_object_align(banner, 1, 4, 4);
@@ -548,6 +746,7 @@ mod device_ui {
                     style_box(dot, 14, 14, banner_color, 255, 7);
                     lvx_object_align(dot, 1, 14, 18);
                     lvx_object_clear_flag(dot, lv::CLICKABLE | lv::SCROLLABLE);
+                    banner_dot = dot;
                 }
                 let _banner_title = cards::text_font(
                     banner,
@@ -590,31 +789,37 @@ mod device_ui {
                 state_label = cards::text_font(
                     card,
                     format_state_line(&snap, &mut b1),
-                    14,
+                    12,
                     10,
-                    176,
+                    180,
                     26,
                     Color::PrimaryText.resolve(),
                     Font::Medium24,
-                    22,
+                    20,
                 );
+                if !state_label.is_null() {
+                    lvx_label_set_long_mode(state_label, 1);
+                }
                 stats_label = cards::text_font(
                     card,
                     format_stats_line(&snap, &mut b2),
-                    14,
+                    12,
                     38,
-                    176,
+                    180,
                     26,
                     Color::PrimaryText.resolve(),
                     Font::Small24,
-                    22,
+                    20,
                 );
+                if !stats_label.is_null() {
+                    lvx_label_set_long_mode(stats_label, 1);
+                }
                 space_label = cards::text_font(
                     card,
                     format_space_line(&snap, &mut b3),
-                    14,
+                    12,
                     66,
-                    176,
+                    180,
                     24,
                     Color::SecondaryText.resolve_or(0xAAAAAA),
                     Font::Small24,
@@ -622,27 +827,28 @@ mod device_ui {
                 );
                 hooks_label = cards::text_font(
                     card,
-                    format_hooks_line(&snap, &mut b4),
-                    14,
+                    format_hooks_pending_line(&snap, pending_wavs, &mut b4),
+                    12,
                     92,
-                    176,
+                    180,
                     22,
                     Color::SecondaryText.resolve_or(0xAAAAAA),
                     Font::Small24,
-                    18,
+                    16,
                 );
+                if !hooks_label.is_null() {
+                    lvx_label_set_long_mode(hooks_label, 1);
+                }
             }
 
-            let initial_btn_text = if snap.recording == RecordingUiState::Recording {
-                "Stop"
-            } else {
-                "Record"
-            };
-            let action_btn = lv::background(scroll, 204, 72, Color::Accent.resolve(), 36);
+            let initial_btn_text = primary_button_label(snap.recording);
+            let initial_btn_color = primary_btn_color(snap.recording);
+            let action_btn = lv::background(scroll, 204, 72, initial_btn_color, 36);
             let mut action_label = core::ptr::null_mut();
             if !action_btn.is_null() {
-                style_box(action_btn, 204, 72, Color::Accent.resolve(), 255, 36);
+                style_box(action_btn, 204, 72, initial_btn_color, 255, 36);
                 lvx_object_align(action_btn, 1, 4, 242);
+                lvx_object_clear_flag(action_btn, lv::SCROLLABLE);
                 lvx_object_add_flag(action_btn, lv::CLICKABLE);
                 lv::bind(action_btn, on_toggle_click, 0);
                 action_label = cards::text_font(
@@ -660,15 +866,60 @@ mod device_ui {
                     lvx_label_set_text_align_center(action_label);
                 }
             }
+
+            let export_on = crate::is_export_enabled();
+            let (export_btn, export_label) = create_toggle_button(
+                scroll,
+                324,
+                export_toggle_label(export_on),
+                export_on,
+                on_export_toggle_click,
+            );
+
+            let sleep_on = crate::is_sleep_pause_enabled();
+            let (sleep_btn, sleep_label) = create_toggle_button(
+                scroll,
+                392,
+                sleep_pause_toggle_label(sleep_on),
+                sleep_on,
+                on_sleep_toggle_click,
+            );
+
+            let autofree_on = crate::is_auto_free_enabled();
+            let (autofree_btn, autofree_label) = create_toggle_button(
+                scroll,
+                460,
+                auto_free_toggle_label(autofree_on),
+                autofree_on,
+                on_autofree_toggle_click,
+            );
+
+            // Bottom scroll breathing room for rounded Band 11 display.
+            let spacer = lv::background(scroll, 204, 24, 0, 0);
+            if !spacer.is_null() {
+                style_box(spacer, 204, 24, 0, 0, 0);
+                lvx_object_align(spacer, 1, 4, 526);
+                lvx_object_clear_flag(spacer, lv::CLICKABLE | lv::SCROLLABLE);
+            }
+
             let ui = &mut *core::ptr::addr_of_mut!(UI);
             ui.active = true;
             ui.interactive = true;
+            ui.pending_wavs = pending_wavs;
+            ui.pending_ticks = 0;
+            ui.banner_dot = banner_dot;
             ui.state_label = state_label;
             ui.stats_label = stats_label;
             ui.space_label = space_label;
             ui.hooks_label = hooks_label;
             ui.action_btn = action_btn;
             ui.action_label = action_label;
+            ui.export_btn = export_btn;
+            ui.export_label = export_label;
+            ui.sleep_btn = sleep_btn;
+            ui.sleep_label = sleep_label;
+            ui.autofree_btn = autofree_btn;
+            ui.autofree_label = autofree_label;
             ui.timer = lvx_timer_create(refresh_timer, REFRESH_PERIOD_MS, core::ptr::null_mut());
         }
         0
@@ -698,12 +949,21 @@ mod device_ui {
         }
         ui.active = false;
         ui.interactive = false;
+        ui.pending_wavs = 0;
+        ui.pending_ticks = 0;
+        ui.banner_dot = core::ptr::null_mut();
         ui.state_label = core::ptr::null_mut();
         ui.stats_label = core::ptr::null_mut();
         ui.space_label = core::ptr::null_mut();
         ui.hooks_label = core::ptr::null_mut();
         ui.action_btn = core::ptr::null_mut();
         ui.action_label = core::ptr::null_mut();
+        ui.export_btn = core::ptr::null_mut();
+        ui.export_label = core::ptr::null_mut();
+        ui.sleep_btn = core::ptr::null_mut();
+        ui.sleep_label = core::ptr::null_mut();
+        ui.autofree_btn = core::ptr::null_mut();
+        ui.autofree_label = core::ptr::null_mut();
         0
     }
 }
@@ -742,5 +1002,111 @@ mod tests {
         assert_eq!(format_stats_line(&snap, &mut b2), "02:05  |  2 seg");
         assert_eq!(format_space_line(&snap, &mut b3), "Free: 124.5 MB");
         assert_eq!(format_hooks_line(&snap, &mut b4), "SleepPause | Consent?");
+    }
+
+    #[test]
+    fn all_day_duration_formatting_hh_mm_ss_and_boundaries() {
+        let mut snap = UiSnapshot {
+            recording: RecordingUiState::Recording,
+            sleep_pause: SleepPauseState::Awake,
+            export: ExportUiState::Idle,
+            duration_secs: 0,
+            segment_count: 0,
+            free_kb: None,
+            low_space: false,
+            startup_recovery: 0,
+        };
+        let mut buf = [0u8; 48];
+        assert_eq!(format_stats_line(&snap, &mut buf), "00:00  |  0 seg");
+
+        snap.duration_secs = 3599;
+        snap.segment_count = 439;
+        assert_eq!(format_stats_line(&snap, &mut buf), "59:59  |  439 seg");
+
+        snap.duration_secs = 3600;
+        snap.segment_count = 440;
+        assert_eq!(format_stats_line(&snap, &mut buf), "01:00:00 | 440 seg");
+
+        snap.duration_secs = 3661;
+        snap.segment_count = 447;
+        assert_eq!(format_stats_line(&snap, &mut buf), "01:01:01 | 447 seg");
+
+        snap.duration_secs = 8 * 3600;
+        snap.segment_count = 3517;
+        assert_eq!(format_stats_line(&snap, &mut buf), "08:00:00 | 3517 seg");
+
+        snap.duration_secs = 24 * 3600;
+        snap.segment_count = 10549;
+        assert_eq!(format_stats_line(&snap, &mut buf), "24:00:00 | 10549 seg");
+
+        // Extreme boundary: does not overflow or panic
+        snap.duration_secs = 100 * 3600;
+        snap.segment_count = 43952;
+        assert_eq!(format_stats_line(&snap, &mut buf), "100:00:00 | 43952 seg");
+    }
+
+    #[test]
+    fn toggle_and_primary_button_labels_match_spec() {
+        assert_eq!(primary_button_label(RecordingUiState::Idle), "Record");
+        assert_eq!(primary_button_label(RecordingUiState::InterruptedRecovery), "Record");
+        assert_eq!(primary_button_label(RecordingUiState::Error), "Record");
+        assert_eq!(primary_button_label(RecordingUiState::Starting), "Stop");
+        assert_eq!(primary_button_label(RecordingUiState::Recording), "Stop");
+        assert_eq!(primary_button_label(RecordingUiState::Saving), "Saving...");
+
+        assert!(!is_primary_button_active(RecordingUiState::Idle));
+        assert!(!is_primary_button_active(RecordingUiState::Saving));
+        assert!(!is_primary_button_active(RecordingUiState::Error));
+        assert!(is_primary_button_active(RecordingUiState::Starting));
+        assert!(is_primary_button_active(RecordingUiState::Recording));
+
+        assert_eq!(export_toggle_label(false), "Export: OFF");
+        assert_eq!(export_toggle_label(true), "Export: ON");
+        assert_eq!(sleep_pause_toggle_label(false), "Sleep[Exp]: OFF");
+        assert_eq!(sleep_pause_toggle_label(true), "Sleep[Exp]: ON");
+        assert_eq!(auto_free_toggle_label(false), "AutoFree: OFF");
+        assert_eq!(auto_free_toggle_label(true), "AutoFree: ON");
+
+        let snap = UiSnapshot {
+            recording: RecordingUiState::Idle,
+            sleep_pause: SleepPauseState::Awake,
+            export: ExportUiState::AwaitingConsent,
+            duration_secs: 0,
+            segment_count: 0,
+            free_kb: None,
+            low_space: false,
+            startup_recovery: 0,
+        };
+        let mut buf = [0u8; 48];
+        assert_eq!(format_hooks_pending_line(&snap, 0, &mut buf), "Awake | Consent?");
+        assert_eq!(format_hooks_pending_line(&snap, 7, &mut buf), "Awake | Consent? (7w)");
+    }
+
+    #[test]
+    fn snapshot_reports_recording_and_sleep_pause_when_paused_for_sleep() {
+        let _guard = crate::GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::canopus_mod_prepare(core::ptr::null());
+
+        // Initially idle
+        let idle = snapshot();
+        assert_eq!(idle.recording, RecordingUiState::Idle);
+        assert_eq!(idle.sleep_pause, SleepPauseState::Awake);
+        assert_eq!(primary_button_label(idle.recording), "Record");
+
+        // Simulate sleep-paused active session (pipeline not running, PAUSED_FOR_SLEEP = true)
+        crate::set_paused_for_sleep_for_test(true);
+        set_sleep_paused(true);
+        assert!(crate::has_active_recording());
+
+        let paused = snapshot();
+        assert_eq!(paused.recording, RecordingUiState::Recording);
+        assert_eq!(paused.sleep_pause, SleepPauseState::PausedForSleep);
+        assert_eq!(primary_button_label(paused.recording), "Stop");
+
+        // Stopping clears sleep pause and returns to Idle
+        crate::stop_recording().unwrap();
+        let after = snapshot();
+        assert_eq!(after.recording, RecordingUiState::Idle);
+        assert_eq!(after.sleep_pause, SleepPauseState::Awake);
     }
 }

@@ -15,7 +15,20 @@ use crate::capture_pipeline::format_segment_name;
 pub const SESSION_FILE: &[u8] = b"session.bin\0";
 pub const SESSION_TMP: &[u8] = b"session.tmp\0";
 pub const OPEN_TMP: &[u8] = b"open.tmp\0";
+pub const SEG_TIMES_FILE: &[u8] = b"seg_times.bin\0";
+pub const SEG_TIMES_TMP: &[u8] = b"seg_times.tmp\0";
+pub const ROTATE_TMP: &[u8] = b"rot.tmp\0";
 const SESSION_MAGIC: [u8; 4] = *b"DRS1";
+const FALLBACK_ARCHIVE_GAP_WINDOW: u32 = 64;
+
+const DRI2_MAGIC: &[u8; 4] = b"DRI2";
+const DRI2_KIND_SEGMENT: u8 = 1;
+const DRI2_KIND_GAP: u8 = 2;
+const DRI2_KIND_END: u8 = 3;
+const DRI2_SEGMENT_SIZE: usize = 156;
+const DRI2_GAP_SIZE: usize = 110;
+const DRI2_END_SIZE: usize = 94;
+const SEG_TIME_RECORD_SIZE: usize = 12;
 
 /// Filesystem abstraction over `CanopusFsObj` so host tests exercise identical logic.
 pub trait FsOps {
@@ -30,6 +43,11 @@ pub trait FsOps {
     fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), ()>;
     fn remove(&self, path: &[u8]) -> Result<(), ()>;
     fn has_index_after(&self, seq: u64) -> Result<bool, ()>;
+    /// Visits each non-directory filename (without NUL terminator) in the module data directory.
+    /// Return `false` from `visit` to stop early. Default returns `Err(())` for minimal test mocks.
+    fn for_each_file(&self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), ()> {
+        Err(())
+    }
 }
 
 /// Real Canopus FS v1 adapter.
@@ -115,7 +133,8 @@ impl FsOps for CanopusFs {
                     let _ = (fs.closedir)(self.ctx, dir);
                     return Err(());
                 }
-                if rc == 0 {
+                // Canopus FS v1 `readdir` returns 0 on entry, 1 (>0) on EOF, <0 on error.
+                if rc > 0 {
                     break;
                 }
                 if ent.is_dir == 0 {
@@ -132,6 +151,43 @@ impl FsOps for CanopusFs {
                 return Err(());
             }
             Ok(found)
+        }
+    }
+
+    fn for_each_file(&self, visit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), ()> {
+        let dot: &[u8] = b".\0";
+        unsafe {
+            let fs = &*self.fs;
+            let dir = (fs.opendir)(self.ctx, dot.as_ptr().cast());
+            if dir.is_null() {
+                return Err(());
+            }
+            let mut ent = CanopusFsDirent {
+                name: [0u8; 64],
+                is_dir: 0,
+                _pad: [0u8; 3],
+            };
+            loop {
+                let rc = (fs.readdir)(self.ctx, dir, &mut ent);
+                if rc < 0 {
+                    let _ = (fs.closedir)(self.ctx, dir);
+                    return Err(());
+                }
+                // Canopus FS v1 `readdir` returns 0 on entry, 1 (>0) on EOF, <0 on error.
+                if rc > 0 {
+                    break;
+                }
+                if ent.is_dir == 0 {
+                    let end = ent.name.iter().position(|&b| b == 0).unwrap_or(ent.name.len());
+                    if !visit(&ent.name[..end]) {
+                        break;
+                    }
+                }
+            }
+            if (fs.closedir)(self.ctx, dir) != 0 {
+                return Err(());
+            }
+            Ok(())
         }
     }
 }
@@ -206,6 +262,130 @@ pub fn parse_index_filename(name: &[u8]) -> Option<u64> {
         val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
     }
     Some(val)
+}
+
+fn push_u64_digits(mut n: u64, out: &mut [u8], mut pos: usize) -> usize {
+    let mut digits = [0u8; 20];
+    let mut count = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        count = 1;
+    } else {
+        while n > 0 {
+            digits[count] = b'0' + (n % 10) as u8;
+            n /= 10;
+            count += 1;
+        }
+    }
+    for i in (0..count).rev() {
+        out[pos] = digits[i];
+        pos += 1;
+    }
+    pos
+}
+
+fn push_bytes(src: &[u8], out: &mut [u8], mut pos: usize) -> usize {
+    for &b in src {
+        out[pos] = b;
+        pos += 1;
+    }
+    pos
+}
+
+/// Formats `a<slot>_<segment>.wav\0` into a fixed stack buffer.
+pub fn format_archive_segment_name(slot: u32, segment: u32, out: &mut [u8; 32]) -> usize {
+    let mut pos = push_bytes(b"a", out, 0);
+    pos = push_u64_digits(u64::from(slot), out, pos);
+    pos = push_bytes(b"_", out, pos);
+    pos = push_u64_digits(u64::from(segment), out, pos);
+    push_bytes(b".wav\0", out, pos)
+}
+
+/// Formats `a<slot>_idx_<seq><suffix>\0` into a fixed stack buffer.
+pub fn format_archive_index_name(slot: u32, seq: u64, suffix: &[u8], out: &mut [u8; 48]) -> usize {
+    let mut pos = push_bytes(b"a", out, 0);
+    pos = push_u64_digits(u64::from(slot), out, pos);
+    pos = push_bytes(b"_idx_", out, pos);
+    pos = push_u64_digits(seq, out, pos);
+    pos = push_bytes(suffix, out, pos);
+    out[pos] = 0;
+    pos + 1
+}
+
+/// Formats `a<slot>_times.bin\0` into a fixed stack buffer.
+pub fn format_archive_times_name(slot: u32, out: &mut [u8; 32]) -> usize {
+    let mut pos = push_bytes(b"a", out, 0);
+    pos = push_u64_digits(u64::from(slot), out, pos);
+    push_bytes(b"_times.bin\0", out, pos)
+}
+
+fn parse_pos_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes[0] == b'0' {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    if val == 0 { None } else { Some(val) }
+}
+
+fn parse_pos_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes[0] == b'0' {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    if val == 0 { None } else { Some(val) }
+}
+
+/// Parses active sealed segment filename `<seg>.wav` (`seg >= 1`).
+pub fn parse_segment_filename(name: &[u8]) -> Option<u32> {
+    let rest = name.strip_suffix(b".wav")?;
+    parse_pos_u32(rest)
+}
+
+/// Parses archived sealed segment filename `a<slot>_<seg>.wav` (`slot >= 1`, `seg >= 1`).
+pub fn parse_archive_segment_filename(name: &[u8]) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix(b"a")?.strip_suffix(b".wav")?;
+    let sep = rest.iter().position(|&b| b == b'_')?;
+    let slot = parse_pos_u32(&rest[..sep])?;
+    let seg = parse_pos_u32(&rest[sep + 1..])?;
+    Some((slot, seg))
+}
+
+/// Parses archived index filename `a<slot>_idx_<seq>.bin` (`slot >= 1`, `seq >= 1`).
+pub fn parse_archive_index_filename(name: &[u8]) -> Option<(u32, u64)> {
+    let rest = name.strip_prefix(b"a")?.strip_suffix(b".bin")?;
+    let sep = rest.iter().position(|&b| b == b'_')?;
+    let slot = parse_pos_u32(&rest[..sep])?;
+    let seq_part = rest[sep + 1..].strip_prefix(b"idx_")?;
+    let seq = parse_pos_u64(seq_part)?;
+    Some((slot, seq))
+}
+
+/// Parses archived timestamps filename `a<slot>_times.bin` (`slot >= 1`).
+pub fn parse_archive_times_filename(name: &[u8]) -> Option<u32> {
+    let rest = name.strip_prefix(b"a")?.strip_suffix(b"_times.bin")?;
+    parse_pos_u32(rest)
+}
+
+fn parse_index_tmp_filename(name: &[u8]) -> Option<u64> {
+    let rest = name.strip_prefix(b"idx_")?.strip_suffix(b".tmp")?;
+    parse_pos_u64(rest)
+}
+
+fn parse_segment_tmp_filename(name: &[u8]) -> Option<u32> {
+    let rest = name.strip_suffix(b".tmp")?;
+    parse_pos_u32(rest)
 }
 
 /// 80-byte durable session checkpoint metadata (`session.bin`).
@@ -333,6 +513,10 @@ pub fn hash_file<F: FsOps>(fs: &F, path: &[u8]) -> Result<Option<(u64, [u8; 32])
         };
         if n == 0 {
             break;
+        }
+        if n > buf.len() {
+            let _ = fs.close(fd);
+            return Err(());
         }
         hash.update(&buf[..n]);
         total += n as u64;
@@ -599,20 +783,165 @@ pub enum StorageError {
     Io,
 }
 
+fn cleanup_transient_session_files<F: FsOps>(fs: &F, active_segment: Option<u32>) {
+    if fs.exists(OPEN_TMP) {
+        let _ = fs.remove(OPEN_TMP);
+    }
+    if fs.exists(SESSION_FILE) {
+        let _ = fs.remove(SESSION_FILE);
+    }
+    if fs.exists(SESSION_TMP) {
+        let _ = fs.remove(SESSION_TMP);
+    }
+    if let Some(seg) = active_segment {
+        if seg > 0 {
+            let mut tmp_path = [0u8; 24];
+            let n = format_segment_tmp_name(seg, &mut tmp_path);
+            if fs.exists(&tmp_path[..n]) {
+                let _ = fs.remove(&tmp_path[..n]);
+            }
+        }
+    }
+}
+
+/// `IndexIo` wrapper used only while scanning an active session during startup recovery.
+/// Verifies every existing `.wav` file against its index SHA-256, while allowing earlier
+/// segments whose `.wav` was already deleted by `auto_reclaim` to advance the hash chain.
+struct ReclaimedAwareIndexIo<'a, F: FsOps> {
+    fs: &'a F,
+    last_segment_meta: Option<(u64, [u8; 32])>,
+}
+
+impl<'a, F: FsOps> ReclaimedAwareIndexIo<'a, F> {
+    fn new(fs: &'a F) -> Self {
+        Self {
+            fs,
+            last_segment_meta: None,
+        }
+    }
+}
+
+impl<'a, F: FsOps> IndexIo for ReclaimedAwareIndexIo<'a, F> {
+    type Error = ();
+
+    fn read(&mut self, sequence: u64) -> Result<Option<Vec<u8>>, ()> {
+        let mut inner = FsIndexIo::new(self.fs);
+        let res = inner.read(sequence)?;
+        self.last_segment_meta = match res.as_ref() {
+            Some(bytes)
+                if bytes.len() == DRI2_SEGMENT_SIZE && bytes[28] == DRI2_KIND_SEGMENT =>
+            {
+                let mut len_b = [0u8; 8];
+                len_b.copy_from_slice(&bytes[51..59]);
+                let mut sha = [0u8; 32];
+                sha.copy_from_slice(&bytes[59..91]);
+                Some((u64::from_le_bytes(len_b), sha))
+            }
+            _ => None,
+        };
+        Ok(res)
+    }
+
+    fn has_after(&mut self, sequence: u64) -> Result<bool, ()> {
+        self.fs.has_index_after(sequence)
+    }
+
+    fn publish_new(&mut self, sequence: u64, bytes: &[u8]) -> Result<(), ()> {
+        FsIndexIo::new(self.fs).publish_new(sequence, bytes)
+    }
+
+    fn segment(&mut self, sequence: u64) -> Result<Option<(u64, [u8; 32])>, ()> {
+        let Ok(seg32) = u32::try_from(sequence) else {
+            return Err(());
+        };
+        let mut path = [0u8; 24];
+        let n = format_segment_name(seg32, &mut path);
+        match hash_file(self.fs, &path[..n])? {
+            Some(found) => Ok(Some(found)),
+            None => Ok(self.last_segment_meta),
+        }
+    }
+}
+
 /// Runs on module `activate`: if a prior session left `session.bin` (and optional `open.tmp`),
 /// recovers any verified PCM prefix into `<active_segment>.wav`, commits it to `SegmentIndex`,
 /// appends `End { REASON_INTERRUPTED }`, and cleans up `open.tmp` + `session.bin`.
+///
+/// Anti-brick resilience: never panics on truncated/garbage `session.bin`, corrupted `idx_*.bin`,
+/// or stale/truncated `open.tmp`; quarantines/removes broken transient files before returning error.
 pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, StorageError> {
+    // Finish any interrupted session rotation before checking active session state.
+    let _ = finish_pending_rotation(fs);
+    if fs.exists(SEG_TIMES_TMP) {
+        let _ = fs.remove(SEG_TIMES_TMP);
+    }
+
     if !fs.exists(SESSION_FILE) {
+        // Clean up any stale unreferenced open.tmp / session.tmp so future recordings are never blocked.
+        if fs.exists(OPEN_TMP) {
+            let _ = fs.remove(OPEN_TMP);
+        }
+        if fs.exists(SESSION_TMP) {
+            let _ = fs.remove(SESSION_TMP);
+        }
         return Ok(StartupRecovery::Clean);
     }
-    let raw = read_exact_file::<F, 80>(fs, SESSION_FILE).map_err(|_| StorageError::MetaCorrupt)?;
-    let meta = SessionMeta::decode(&raw).map_err(|_| StorageError::MetaCorrupt)?;
+    let raw = match read_exact_file::<F, 80>(fs, SESSION_FILE) {
+        Ok(r) => r,
+        Err(()) => {
+            cleanup_transient_session_files(fs, None);
+            remove_active_tmp_files(fs);
+            return Err(StorageError::MetaCorrupt);
+        }
+    };
+    let meta = match SessionMeta::decode(&raw) {
+        Ok(m) => m,
+        Err(()) => {
+            cleanup_transient_session_files(fs, None);
+            remove_active_tmp_files(fs);
+            return Err(StorageError::MetaCorrupt);
+        }
+    };
 
-    let mut idx_io = FsIndexIo::new(fs);
-    let mut cursor =
-        segment_index::scan(&mut idx_io, meta.session_id, |_, _| {}).map_err(StorageError::Index)?;
+    let mut scan_io = ReclaimedAwareIndexIo::new(fs);
+    let mut cursor = match segment_index::scan(&mut scan_io, meta.session_id, |_, _| {}) {
+        Ok(c) => c,
+        Err(err) => {
+            cleanup_transient_session_files(fs, Some(meta.active_segment));
+            return Err(StorageError::Index(err));
+        }
+    };
 
+    // Remove any leftover scratch file from a previously interrupted recovery or index publish.
+    let mut scratch_path = [0u8; 24];
+    let scratch_len = format_segment_tmp_name(meta.active_segment, &mut scratch_path);
+    if fs.exists(&scratch_path[..scratch_len]) {
+        let _ = fs.remove(&scratch_path[..scratch_len]);
+    }
+    for offset in 0..=1u64 {
+        if let Some(seq) = cursor.next_sequence().checked_add(offset) {
+            let mut idx_tmp = [0u8; 32];
+            let n = format_index_name(seq, b".tmp", &mut idx_tmp);
+            if fs.exists(&idx_tmp[..n]) {
+                let _ = fs.remove(&idx_tmp[..n]);
+            }
+        }
+    }
+
+    // If the session index already has an End record (e.g. crash between append_end and
+    // removing session.bin), never write a new segment past End; just remove transient files.
+    if cursor.end_reason().is_some() {
+        if fs.exists(OPEN_TMP) {
+            fs.remove(OPEN_TMP).map_err(|_| StorageError::Io)?;
+        }
+        if fs.exists(SESSION_TMP) {
+            let _ = fs.remove(SESSION_TMP);
+        }
+        fs.remove(SESSION_FILE).map_err(|_| StorageError::Io)?;
+        return Ok(StartupRecovery::ClosedWithoutOpenTail);
+    }
+
+    let mut write_io = FsIndexIo::new(fs);
     let frame_bytes = u64::from(meta.channels) * 2;
     let outcome = if fs.exists(OPEN_TMP) && meta.verified_pcm_len >= frame_bytes {
         let mut rec_io = FsRecoveryIo::new(fs, meta.active_segment, 44, meta.verified_pcm_len);
@@ -620,8 +949,17 @@ pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, Stor
             frames,
             discarded_tail_bytes,
             sha256,
-        } = recover_pcm(&mut rec_io, meta.sample_rate, meta.channels)
-            .map_err(StorageError::Recovery)?;
+        } = match recover_pcm(&mut rec_io, meta.sample_rate, meta.channels) {
+            Ok(r) => r,
+            Err(err) => {
+                drop(rec_io);
+                if cursor.end_reason().is_none() {
+                    let _ = segment_index::append_end(&mut write_io, &mut cursor, REASON_INTERRUPTED);
+                }
+                cleanup_transient_session_files(fs, Some(meta.active_segment));
+                return Err(StorageError::Recovery(err));
+            }
+        };
 
         if cursor.segment_count() < u64::from(meta.active_segment) {
             let record = SegmentRecord {
@@ -633,8 +971,10 @@ pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, Stor
                 sha256,
                 reason: REASON_INTERRUPTED,
             };
-            segment_index::append_segment(&mut idx_io, &mut cursor, &record)
-                .map_err(StorageError::Index)?;
+            if let Err(err) = segment_index::append_segment(&mut write_io, &mut cursor, &record) {
+                cleanup_transient_session_files(fs, Some(meta.active_segment));
+                return Err(StorageError::Index(err));
+            }
         }
         StartupRecovery::Recovered {
             segment: meta.active_segment,
@@ -646,14 +986,1021 @@ pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, Stor
     };
 
     if cursor.end_reason().is_none() {
-        segment_index::append_end(&mut idx_io, &mut cursor, REASON_INTERRUPTED)
-            .map_err(StorageError::Index)?;
+        if let Err(err) = segment_index::append_end(&mut write_io, &mut cursor, REASON_INTERRUPTED) {
+            cleanup_transient_session_files(fs, Some(meta.active_segment));
+            return Err(StorageError::Index(err));
+        }
     }
     if fs.exists(OPEN_TMP) {
         fs.remove(OPEN_TMP).map_err(|_| StorageError::Io)?;
     }
+    if fs.exists(SESSION_TMP) {
+        let _ = fs.remove(SESSION_TMP);
+    }
     fs.remove(SESSION_FILE).map_err(|_| StorageError::Io)?;
     Ok(outcome)
+}
+
+/// Counts all sealed `.wav` files pending sync across both the active session and all archived slots.
+pub fn pending_wav_count<F: FsOps>(fs: &F) -> u32 {
+    let mut count = 0u32;
+    if fs
+        .for_each_file(&mut |name| {
+            if parse_segment_filename(name).is_some()
+                || parse_archive_segment_filename(name).is_some()
+            {
+                count = count.saturating_add(1);
+            }
+            true
+        })
+        .is_ok()
+    {
+        return count;
+    }
+
+    // Fallback for minimal FsOps mocks that don't implement `for_each_file`.
+    let mut active_idx = 1u64;
+    let mut wav_path = [0u8; 24];
+    let mut idx_path = [0u8; 32];
+    while {
+        let n = format_index_name(active_idx, b".bin", &mut idx_path);
+        fs.exists(&idx_path[..n])
+    } {
+        if let Ok(seg) = u32::try_from(active_idx) {
+            let wn = format_segment_name(seg, &mut wav_path);
+            if fs.exists(&wav_path[..wn]) {
+                count = count.saturating_add(1);
+            }
+        }
+        active_idx += 1;
+    }
+    let mut slot = 1u32;
+    let mut empty_run = 0u32;
+    let mut a_idx_path = [0u8; 48];
+    let mut a_wav_path = [0u8; 32];
+    while empty_run < FALLBACK_ARCHIVE_GAP_WINDOW {
+        let n1 = format_archive_index_name(slot, 1, b".bin", &mut a_idx_path);
+        if fs.exists(&a_idx_path[..n1]) {
+            empty_run = 0;
+            let mut seq = 1u64;
+            while {
+                let n = format_archive_index_name(slot, seq, b".bin", &mut a_idx_path);
+                fs.exists(&a_idx_path[..n])
+            } {
+                if let Ok(seg) = u32::try_from(seq) {
+                    let wn = format_archive_segment_name(slot, seg, &mut a_wav_path);
+                    if fs.exists(&a_wav_path[..wn]) {
+                        count = count.saturating_add(1);
+                    }
+                }
+                seq += 1;
+            }
+        } else {
+            empty_run += 1;
+        }
+        let Some(next) = slot.checked_add(1) else {
+            break;
+        };
+        slot = next;
+    }
+    count
+}
+
+/// Finds the smallest archived session slot strictly greater than `after` (oldest-first).
+pub fn next_archive_slot_after<F: FsOps>(fs: &F, after: u32) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    if fs
+        .for_each_file(&mut |name| {
+            let slot = parse_archive_index_filename(name)
+                .map(|(s, _)| s)
+                .or_else(|| parse_archive_segment_filename(name).map(|(s, _)| s));
+            if let Some(s) = slot {
+                if s > after {
+                    best = Some(match best {
+                        Some(cur) if cur < s => cur,
+                        _ => s,
+                    });
+                }
+            }
+            true
+        })
+        .is_ok()
+    {
+        return best;
+    }
+
+    // Fallback when `for_each_file` is unimplemented: probe across a bounded gap window
+    // so cleaned-up earlier slots (e.g. slot 1 deleted while slot 2 remains) are still found.
+    let mut path = [0u8; 48];
+    let mut candidate = after;
+    for _ in 0..FALLBACK_ARCHIVE_GAP_WINDOW {
+        candidate = candidate.checked_add(1)?;
+        let n = format_archive_index_name(candidate, 1, b".bin", &mut path);
+        if fs.exists(&path[..n]) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn max_existing_archive_slot<F: FsOps>(fs: &F) -> u32 {
+    let mut max_slot = 0u32;
+    if fs
+        .for_each_file(&mut |name| {
+            let slot = parse_archive_index_filename(name)
+                .map(|(s, _)| s)
+                .or_else(|| parse_archive_segment_filename(name).map(|(s, _)| s))
+                .or_else(|| parse_archive_times_filename(name));
+            if let Some(s) = slot {
+                if s > max_slot {
+                    max_slot = s;
+                }
+            }
+            true
+        })
+        .is_ok()
+    {
+        return max_slot;
+    }
+
+    // Fallback probe for minimal mocks across a bounded gap window.
+    let mut slot = 1u32;
+    let mut empty_run = 0u32;
+    let mut path = [0u8; 48];
+    while empty_run < FALLBACK_ARCHIVE_GAP_WINDOW {
+        let n = format_archive_index_name(slot, 1, b".bin", &mut path);
+        if fs.exists(&path[..n]) {
+            max_slot = slot;
+            empty_run = 0;
+        } else {
+            empty_run += 1;
+        }
+        let Some(next) = slot.checked_add(1) else {
+            break;
+        };
+        slot = next;
+    }
+    max_slot
+}
+
+/// Checks if an archived slot has zero remaining `.wav` files; if so, deletes all
+/// `a<slot>_idx_*.bin` and `a<slot>_times.bin` files to reclaim metadata/inodes.
+pub fn cleanup_archive_slot_if_empty<F: FsOps>(fs: &F, slot: u32) {
+    if slot == 0 {
+        return;
+    }
+    let mut has_wav = false;
+    let dir_ok = fs
+        .for_each_file(&mut |name| {
+            if let Some((s, _)) = parse_archive_segment_filename(name) {
+                if s == slot {
+                    has_wav = true;
+                    return false;
+                }
+            }
+            true
+        })
+        .is_ok();
+
+    if dir_ok {
+        if has_wav {
+            return;
+        }
+        let mut times_path = [0u8; 32];
+        let tn = format_archive_times_name(slot, &mut times_path);
+        if fs.exists(&times_path[..tn]) {
+            let _ = fs.remove(&times_path[..tn]);
+        }
+        loop {
+            let mut batch = [0u64; 32];
+            let mut count = 0usize;
+            if fs
+                .for_each_file(&mut |name| {
+                    if let Some((s, seq)) = parse_archive_index_filename(name) {
+                        if s == slot {
+                            batch[count] = seq;
+                            count += 1;
+                            if count >= batch.len() {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                })
+                .is_err()
+                || count == 0
+            {
+                break;
+            }
+            let mut removed_any = false;
+            let mut idx_path = [0u8; 48];
+            for &seq in &batch[..count] {
+                let n = format_archive_index_name(slot, seq, b".bin", &mut idx_path);
+                if fs.remove(&idx_path[..n]).is_ok() {
+                    removed_any = true;
+                }
+            }
+            if !removed_any {
+                break;
+            }
+        }
+        return;
+    }
+
+    // Fallback for minimal mocks without `for_each_file`.
+    let mut a_idx = [0u8; 48];
+    let mut a_wav = [0u8; 32];
+    let mut max_seq = 0u64;
+    let mut seq = 1u64;
+    while {
+        let n = format_archive_index_name(slot, seq, b".bin", &mut a_idx);
+        fs.exists(&a_idx[..n])
+    } {
+        max_seq = seq;
+        if let Ok(seg) = u32::try_from(seq) {
+            let wn = format_archive_segment_name(slot, seg, &mut a_wav);
+            if fs.exists(&a_wav[..wn]) {
+                return;
+            }
+        }
+        seq += 1;
+    }
+    let mut times_path = [0u8; 32];
+    let tn = format_archive_times_name(slot, &mut times_path);
+    if fs.exists(&times_path[..tn]) {
+        let _ = fs.remove(&times_path[..tn]);
+    }
+    for k in 1..=max_seq {
+        let n = format_archive_index_name(slot, k, b".bin", &mut a_idx);
+        let _ = fs.remove(&a_idx[..n]);
+    }
+}
+
+fn write_rotate_marker<F: FsOps>(fs: &F, slot: u32) -> Result<(), StorageError> {
+    let fd = fs
+        .open(ROTATE_TMP, FS_CREATE | FS_WRITE | FS_TRUNC)
+        .map_err(|_| StorageError::Io)?;
+    let res = (|| -> Result<(), ()> {
+        write_all_fd(fs, fd, &slot.to_le_bytes())?;
+        fs.sync(fd)
+    })();
+    let close_res = fs.close(fd);
+    if res.is_err() || close_res.is_err() {
+        let _ = fs.remove(ROTATE_TMP);
+        return Err(StorageError::Io);
+    }
+    Ok(())
+}
+
+fn move_active_to_archive_slot<F: FsOps>(fs: &F, slot: u32) -> Result<(), StorageError> {
+    let dir_ok = fs.for_each_file(&mut |_| false).is_ok();
+    if dir_ok {
+        // 1. Rename all active <seg>.wav -> a<slot>_<seg>.wav in stack-bounded batches.
+        loop {
+            let mut batch = [0u32; 32];
+            let mut count = 0usize;
+            fs.for_each_file(&mut |name| {
+                if let Some(seg) = parse_segment_filename(name) {
+                    batch[count] = seg;
+                    count += 1;
+                    if count >= batch.len() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map_err(|_| StorageError::Io)?;
+            if count == 0 {
+                break;
+            }
+            let mut old_p = [0u8; 24];
+            let mut new_p = [0u8; 32];
+            for &seg in &batch[..count] {
+                let on = format_segment_name(seg, &mut old_p);
+                let nn = format_archive_segment_name(slot, seg, &mut new_p);
+                if fs.exists(&new_p[..nn]) {
+                    fs.remove(&old_p[..on]).map_err(|_| StorageError::Io)?;
+                } else {
+                    fs.rename(&old_p[..on], &new_p[..nn])
+                        .map_err(|_| StorageError::Io)?;
+                }
+            }
+        }
+        // 2. Rename all active idx_<k>.bin (k >= 1) -> a<slot>_idx_<k>.bin in stack-bounded batches.
+        loop {
+            let mut batch = [0u64; 32];
+            let mut count = 0usize;
+            fs.for_each_file(&mut |name| {
+                if let Some(seq) = parse_index_filename(name) {
+                    batch[count] = seq;
+                    count += 1;
+                    if count >= batch.len() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map_err(|_| StorageError::Io)?;
+            if count == 0 {
+                break;
+            }
+            let mut old_p = [0u8; 32];
+            let mut new_p = [0u8; 48];
+            for &seq in &batch[..count] {
+                let on = format_index_name(seq, b".bin", &mut old_p);
+                if seq == 0 {
+                    let _ = fs.remove(&old_p[..on]);
+                    continue;
+                }
+                let nn = format_archive_index_name(slot, seq, b".bin", &mut new_p);
+                if fs.exists(&new_p[..nn]) {
+                    fs.remove(&old_p[..on]).map_err(|_| StorageError::Io)?;
+                } else {
+                    fs.rename(&old_p[..on], &new_p[..nn])
+                        .map_err(|_| StorageError::Io)?;
+                }
+            }
+        }
+        // 3. Rename seg_times.bin -> a<slot>_times.bin if present.
+        if fs.exists(SEG_TIMES_FILE) {
+            let mut new_t = [0u8; 32];
+            let tn = format_archive_times_name(slot, &mut new_t);
+            if fs.exists(&new_t[..tn]) {
+                fs.remove(SEG_TIMES_FILE).map_err(|_| StorageError::Io)?;
+            } else {
+                fs.rename(SEG_TIMES_FILE, &new_t[..tn])
+                    .map_err(|_| StorageError::Io)?;
+            }
+        }
+        return Ok(());
+    }
+
+    // Fallback when `for_each_file` is unavailable: probe active and already-moved indices.
+    let mut max_seq = 0u64;
+    let mut seq = 1u64;
+    let mut idx_p = [0u8; 32];
+    let mut wav_p = [0u8; 24];
+    let mut a_idx = [0u8; 48];
+    let mut a_wav = [0u8; 32];
+    while {
+        let n1 = format_index_name(seq, b".bin", &mut idx_p);
+        let n2 = format_archive_index_name(slot, seq, b".bin", &mut a_idx);
+        fs.exists(&idx_p[..n1]) || fs.exists(&a_idx[..n2])
+    } {
+        max_seq = seq;
+        seq += 1;
+    }
+    for k in 1..=max_seq {
+        if let Ok(seg) = u32::try_from(k) {
+            let on = format_segment_name(seg, &mut wav_p);
+            if fs.exists(&wav_p[..on]) {
+                let nn = format_archive_segment_name(slot, seg, &mut a_wav);
+                if fs.exists(&a_wav[..nn]) {
+                    fs.remove(&wav_p[..on]).map_err(|_| StorageError::Io)?;
+                } else {
+                    fs.rename(&wav_p[..on], &a_wav[..nn])
+                        .map_err(|_| StorageError::Io)?;
+                }
+            }
+        }
+        let on = format_index_name(k, b".bin", &mut idx_p);
+        if fs.exists(&idx_p[..on]) {
+            let nn = format_archive_index_name(slot, k, b".bin", &mut a_idx);
+            if fs.exists(&a_idx[..nn]) {
+                fs.remove(&idx_p[..on]).map_err(|_| StorageError::Io)?;
+            } else {
+                fs.rename(&idx_p[..on], &a_idx[..nn])
+                    .map_err(|_| StorageError::Io)?;
+            }
+        }
+    }
+    if fs.exists(SEG_TIMES_FILE) {
+        let mut new_t = [0u8; 32];
+        let tn = format_archive_times_name(slot, &mut new_t);
+        if fs.exists(&new_t[..tn]) {
+            fs.remove(SEG_TIMES_FILE).map_err(|_| StorageError::Io)?;
+        } else {
+            fs.rename(SEG_TIMES_FILE, &new_t[..tn])
+                .map_err(|_| StorageError::Io)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resumes and completes any session rotation interrupted mid-flight by power loss or I/O error.
+pub fn finish_pending_rotation<F: FsOps>(fs: &F) -> Result<(), StorageError> {
+    if !fs.exists(ROTATE_TMP) {
+        return Ok(());
+    }
+    let slot = match read_exact_file::<F, 4>(fs, ROTATE_TMP) {
+        Ok(bytes) => u32::from_le_bytes(bytes),
+        Err(()) => {
+            let _ = fs.remove(ROTATE_TMP);
+            return Ok(());
+        }
+    };
+    if slot == 0 {
+        let _ = fs.remove(ROTATE_TMP);
+        return Ok(());
+    }
+    move_active_to_archive_slot(fs, slot)?;
+    let _ = fs.remove(ROTATE_TMP);
+    Ok(())
+}
+
+/// Rotates or cleans up any previous active session before starting a new recording session:
+/// - Resumes any interrupted prior rotation (`rot.tmp`) first so partial renames never lose data.
+/// - If `idx_1.bin` exists and 0 active `<seg>.wav` files remain, deletes old active `idx_*.bin`,
+///   `seg_times.bin`, `session.bin`, and `open.tmp`.
+/// - If `idx_1.bin` exists and >=1 active `<seg>.wav` files remain unsynced, writes `rot.tmp`,
+///   archives all active `<seg>.wav`, `idx_<k>.bin`, and `seg_times.bin` into the next monotonically
+///   increasing slot `a<slot>_...` so oldest-first order is preserved with zero data loss, and
+///   removes `rot.tmp`.
+/// - If `idx_1.bin` does NOT exist, cleans up any orphan active `<seg>.wav`, `idx_*.bin`, and
+///   `seg_times.bin` so a stale unindexed `1.wav` can never block future segment sealing.
+/// - Always clears stale `session.bin`, `session.tmp`, `open.tmp`, and active `.tmp` scratch files.
+pub fn rotate_previous_session<F: FsOps>(fs: &F) -> Result<(), StorageError> {
+    finish_pending_rotation(fs)?;
+
+    let mut idx1_path = [0u8; 32];
+    let idx1_len = format_index_name(1, b".bin", &mut idx1_path);
+    let has_idx1 = fs.exists(&idx1_path[..idx1_len]);
+
+    let mut has_active_wav = false;
+    let dir_ok = fs
+        .for_each_file(&mut |name| {
+            if parse_segment_filename(name).is_some() {
+                has_active_wav = true;
+                return false;
+            }
+            true
+        })
+        .is_ok();
+
+    if has_idx1 && dir_ok {
+        if has_active_wav {
+            let slot = max_existing_archive_slot(fs)
+                .checked_add(1)
+                .ok_or(StorageError::Io)?;
+            write_rotate_marker(fs, slot)?;
+            move_active_to_archive_slot(fs, slot)?;
+            let _ = fs.remove(ROTATE_TMP);
+        } else {
+            // 0 active .wav files remain: cleanly remove all old active idx_*.bin and seg_times.bin.
+            remove_all_active_index_bins(fs)?;
+            if fs.exists(SEG_TIMES_FILE) {
+                let _ = fs.remove(SEG_TIMES_FILE);
+            }
+        }
+    } else if has_idx1 {
+        // Fallback path when `for_each_file` is not implemented on a minimal FsOps mock.
+        let mut max_seq = 0u64;
+        let mut seq = 1u64;
+        let mut idx_p = [0u8; 32];
+        let mut wav_p = [0u8; 24];
+        while {
+            let n = format_index_name(seq, b".bin", &mut idx_p);
+            fs.exists(&idx_p[..n])
+        } {
+            max_seq = seq;
+            if let Ok(seg) = u32::try_from(seq) {
+                let wn = format_segment_name(seg, &mut wav_p);
+                if fs.exists(&wav_p[..wn]) {
+                    has_active_wav = true;
+                }
+            }
+            seq += 1;
+        }
+        if has_active_wav {
+            let slot = max_existing_archive_slot(fs)
+                .checked_add(1)
+                .ok_or(StorageError::Io)?;
+            write_rotate_marker(fs, slot)?;
+            move_active_to_archive_slot(fs, slot)?;
+            let _ = fs.remove(ROTATE_TMP);
+        } else {
+            for k in 1..=max_seq {
+                let n = format_index_name(k, b".bin", &mut idx_p);
+                let _ = fs.remove(&idx_p[..n]);
+            }
+            if fs.exists(SEG_TIMES_FILE) {
+                let _ = fs.remove(SEG_TIMES_FILE);
+            }
+        }
+    } else if dir_ok {
+        // No idx_1.bin (and any pending rot.tmp has already finished): clean up orphan active
+        // <seg>.wav, idx_*.bin, and seg_times.bin so future recording at 1.wav is never blocked.
+        remove_all_active_wav_files(fs)?;
+        remove_all_active_index_bins(fs)?;
+        if fs.exists(SEG_TIMES_FILE) {
+            let _ = fs.remove(SEG_TIMES_FILE);
+        }
+    } else {
+        // Minimal mock without `for_each_file` and no `idx_1.bin`: remove any orphan `1.wav` + `seg_times.bin`.
+        let mut wav_p = [0u8; 24];
+        let wn = format_segment_name(1, &mut wav_p);
+        if fs.exists(&wav_p[..wn]) {
+            let _ = fs.remove(&wav_p[..wn]);
+        }
+        if fs.exists(SEG_TIMES_FILE) {
+            let _ = fs.remove(SEG_TIMES_FILE);
+        }
+    }
+
+    // Remove stray active temp/checkpoint files.
+    cleanup_transient_session_files(fs, None);
+    if dir_ok {
+        remove_active_tmp_files(fs);
+    }
+    Ok(())
+}
+
+fn remove_all_active_wav_files<F: FsOps>(fs: &F) -> Result<(), StorageError> {
+    loop {
+        let mut batch = [0u32; 32];
+        let mut count = 0usize;
+        if fs
+            .for_each_file(&mut |name| {
+                if let Some(seg) = parse_segment_filename(name) {
+                    batch[count] = seg;
+                    count += 1;
+                    if count >= batch.len() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .is_err()
+            || count == 0
+        {
+            break;
+        }
+        let mut removed_any = false;
+        let mut wav_p = [0u8; 24];
+        for &seg in &batch[..count] {
+            let n = format_segment_name(seg, &mut wav_p);
+            if fs.remove(&wav_p[..n]).is_ok() {
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            return Err(StorageError::Io);
+        }
+    }
+    Ok(())
+}
+
+fn remove_all_active_index_bins<F: FsOps>(fs: &F) -> Result<(), StorageError> {
+    loop {
+        let mut batch = [0u64; 32];
+        let mut count = 0usize;
+        if fs
+            .for_each_file(&mut |name| {
+                if let Some(seq) = parse_index_filename(name) {
+                    batch[count] = seq;
+                    count += 1;
+                    if count >= batch.len() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .is_err()
+            || count == 0
+        {
+            break;
+        }
+        let mut removed_any = false;
+        let mut idx_p = [0u8; 32];
+        for &seq in &batch[..count] {
+            let n = format_index_name(seq, b".bin", &mut idx_p);
+            if fs.remove(&idx_p[..n]).is_ok() {
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            return Err(StorageError::Io);
+        }
+    }
+    Ok(())
+}
+
+fn remove_active_tmp_files<F: FsOps>(fs: &F) {
+    if fs.exists(SEG_TIMES_TMP) {
+        let _ = fs.remove(SEG_TIMES_TMP);
+    }
+    loop {
+        let mut idx_batch = [0u64; 16];
+        let mut idx_count = 0usize;
+        let mut seg_batch = [0u32; 16];
+        let mut seg_count = 0usize;
+        if fs
+            .for_each_file(&mut |name| {
+                if let Some(seq) = parse_index_tmp_filename(name) {
+                    if idx_count < idx_batch.len() {
+                        idx_batch[idx_count] = seq;
+                        idx_count += 1;
+                    }
+                } else if let Some(seg) = parse_segment_tmp_filename(name) {
+                    if seg_count < seg_batch.len() {
+                        seg_batch[seg_count] = seg;
+                        seg_count += 1;
+                    }
+                }
+                idx_count < idx_batch.len() || seg_count < seg_batch.len()
+            })
+            .is_err()
+            || (idx_count == 0 && seg_count == 0)
+        {
+            break;
+        }
+        let mut removed_any = false;
+        let mut ip = [0u8; 32];
+        for &seq in &idx_batch[..idx_count] {
+            let n = format_index_name(seq, b".tmp", &mut ip);
+            if fs.remove(&ip[..n]).is_ok() {
+                removed_any = true;
+            }
+        }
+        let mut sp = [0u8; 24];
+        for &seg in &seg_batch[..seg_count] {
+            let n = format_segment_tmp_name(seg, &mut sp);
+            if fs.remove(&sp[..n]).is_ok() {
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            break;
+        }
+    }
+}
+
+/// Appends a 12-byte `[u32 seg_le, u64 epoch_ms_le]` wall-clock record to `seg_times.bin` and syncs.
+/// Uses atomic copy-to-tmp + rename (`seg_times.tmp` -> `seg_times.bin`) because Canopus
+/// `sup_file_open` unconditionally passes `O_TRUNC` on every `FS_WRITE` open (even without
+/// `FS_TRUNC`). Discards any partial trailing bytes from a prior torn write by copying only
+/// complete 12-byte records.
+pub fn record_segment_time<F: FsOps>(
+    fs: &F,
+    segment: u32,
+    epoch_ms: u64,
+) -> Result<(), StorageError> {
+    if segment == 0 || epoch_ms == 0 {
+        return Ok(());
+    }
+    if fs.exists(SEG_TIMES_TMP) {
+        let _ = fs.remove(SEG_TIMES_TMP);
+    }
+    let out_fd = fs
+        .open(SEG_TIMES_TMP, FS_CREATE | FS_WRITE | FS_TRUNC)
+        .map_err(|_| StorageError::Io)?;
+    let res = (|| -> Result<(), ()> {
+        if fs.exists(SEG_TIMES_FILE) {
+            let in_fd = fs.open(SEG_TIMES_FILE, FS_READ)?;
+            let copy_res = (|| -> Result<(), ()> {
+                let mut buf = [0u8; SEG_TIME_RECORD_SIZE * 16]; // 192 bytes on stack
+                let mut carry = 0usize;
+                loop {
+                    let n = fs.read(in_fd, &mut buf[carry..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    if n > buf.len() - carry {
+                        return Err(());
+                    }
+                    let total = carry + n;
+                    let full_bytes = (total / SEG_TIME_RECORD_SIZE) * SEG_TIME_RECORD_SIZE;
+                    if full_bytes > 0 {
+                        write_all_fd(fs, out_fd, &buf[..full_bytes])?;
+                    }
+                    carry = total - full_bytes;
+                    if carry > 0 {
+                        buf.copy_within(full_bytes..total, 0);
+                    }
+                }
+                Ok(())
+            })();
+            let _ = fs.close(in_fd);
+            copy_res?;
+        }
+        let mut rec = [0u8; SEG_TIME_RECORD_SIZE];
+        rec[0..4].copy_from_slice(&segment.to_le_bytes());
+        rec[4..12].copy_from_slice(&epoch_ms.to_le_bytes());
+        write_all_fd(fs, out_fd, &rec)?;
+        fs.sync(out_fd)
+    })();
+    let close_res = fs.close(out_fd);
+    if res.is_err() || close_res.is_err() {
+        let _ = fs.remove(SEG_TIMES_TMP);
+        return Err(StorageError::Io);
+    }
+    if fs.rename(SEG_TIMES_TMP, SEG_TIMES_FILE).is_err() {
+        let _ = fs.remove(SEG_TIMES_TMP);
+        return Err(StorageError::Io);
+    }
+    Ok(())
+}
+
+/// Streams `seg_times.bin` (if `archive_slot == 0`) or `a<slot>_times.bin` (`archive_slot > 0`)
+/// using a fixed stack buffer (zero heap) and updates matching `(seg_ordinal, start_ms)` pairs
+/// whenever a non-zero wall-clock `epoch_ms` was recorded. Later records for the same segment win.
+pub fn load_segment_times<F: FsOps>(fs: &F, archive_slot: u32, targets: &mut [(u64, u64)]) {
+    if targets.is_empty() {
+        return;
+    }
+    let mut path_buf = [0u8; 32];
+    let path: &[u8] = if archive_slot == 0 {
+        SEG_TIMES_FILE
+    } else {
+        let n = format_archive_times_name(archive_slot, &mut path_buf);
+        &path_buf[..n]
+    };
+    if !fs.exists(path) {
+        return;
+    }
+    let Ok(fd) = fs.open(path, FS_READ) else {
+        return;
+    };
+    let mut buf = [0u8; SEG_TIME_RECORD_SIZE * 16]; // 192 bytes on stack
+    let mut carry = 0usize;
+    loop {
+        let Ok(n) = fs.read(fd, &mut buf[carry..]) else {
+            break;
+        };
+        if n == 0 || n > buf.len() - carry {
+            break;
+        }
+        let total = carry + n;
+        let full_bytes = (total / SEG_TIME_RECORD_SIZE) * SEG_TIME_RECORD_SIZE;
+        let mut off = 0usize;
+        while off < full_bytes {
+            let seg = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            let epoch_ms = u64::from_le_bytes([
+                buf[off + 4],
+                buf[off + 5],
+                buf[off + 6],
+                buf[off + 7],
+                buf[off + 8],
+                buf[off + 9],
+                buf[off + 10],
+                buf[off + 11],
+            ]);
+            if seg > 0 && epoch_ms > 0 {
+                let seg_u64 = u64::from(seg);
+                for target in targets.iter_mut() {
+                    if target.0 == seg_u64 {
+                        target.1 = epoch_ms;
+                    }
+                }
+            }
+            off += SEG_TIME_RECORD_SIZE;
+        }
+        carry = total - full_bytes;
+        if carry > 0 {
+            buf.copy_within(full_bytes..total, 0);
+        }
+    }
+    let _ = fs.close(fd);
+}
+
+fn read_index_into_stack<F: FsOps>(
+    fs: &F,
+    archive_slot: u32,
+    seq: u64,
+    out: &mut [u8; 160],
+) -> Result<Option<usize>, IndexError> {
+    let mut active_path = [0u8; 32];
+    let mut archive_path = [0u8; 48];
+    let path: &[u8] = if archive_slot == 0 {
+        let n = format_index_name(seq, b".bin", &mut active_path);
+        &active_path[..n]
+    } else {
+        let n = format_archive_index_name(archive_slot, seq, b".bin", &mut archive_path);
+        &archive_path[..n]
+    };
+    if !fs.exists(path) {
+        return Ok(None);
+    }
+    let fd = fs.open(path, FS_READ).map_err(|_| IndexError::Storage)?;
+    let Ok(sz) = fs.size(fd) else {
+        let _ = fs.close(fd);
+        return Err(IndexError::Storage);
+    };
+    if sz == 0 || sz > out.len() as u64 {
+        let _ = fs.close(fd);
+        return Err(IndexError::Corrupt);
+    }
+    let len = sz as usize;
+    let mut off = 0usize;
+    while off < len {
+        let Ok(r) = fs.read(fd, &mut out[off..len]) else {
+            let _ = fs.close(fd);
+            return Err(IndexError::Storage);
+        };
+        if r == 0 || r > len - off {
+            let _ = fs.close(fd);
+            return Err(IndexError::Storage);
+        }
+        off += r;
+    }
+    fs.close(fd).map_err(|_| IndexError::Storage)?;
+    Ok(Some(len))
+}
+
+fn has_session_index_after<F: FsOps>(
+    fs: &F,
+    archive_slot: u32,
+    seq: u64,
+) -> Result<bool, IndexError> {
+    if archive_slot == 0 {
+        return fs.has_index_after(seq).map_err(|_| IndexError::Storage);
+    }
+    let mut found = false;
+    if fs
+        .for_each_file(&mut |name| {
+            if let Some((s, idx_seq)) = parse_archive_index_filename(name) {
+                if s == archive_slot && idx_seq > seq {
+                    found = true;
+                    return false;
+                }
+            }
+            true
+        })
+        .is_ok()
+    {
+        return Ok(found);
+    }
+    // Fallback check for seq + 1 when `for_each_file` is unavailable.
+    if let Some(next) = seq.checked_add(1) {
+        let mut p = [0u8; 48];
+        let n = format_archive_index_name(archive_slot, next, b".bin", &mut p);
+        Ok(fs.exists(&p[..n]))
+    } else {
+        Ok(false)
+    }
+}
+
+/// Zero-heap `DRI2` index scanner for either the active session (`archive_slot == 0`)
+/// or an archived session (`archive_slot >= 1`).
+///
+/// Verifies the full cryptographic SHA-256 index hash chain, skips segments whose `.wav`
+/// file has already been reclaimed/deleted on disk, hashes and verifies every still-present
+/// `.wav` file before passing it to `visit`, and stops early if `visit` returns `false`.
+pub fn scan_session_segments<F: FsOps, V: FnMut(u64, &SegmentRecord) -> bool>(
+    fs: &F,
+    archive_slot: u32,
+    mut visit: V,
+) -> Result<Option<[u8; 16]>, IndexError> {
+    let mut buf = [0u8; 160];
+    let Some(first_len) = read_index_into_stack(fs, archive_slot, 1, &mut buf)? else {
+        if has_session_index_after(fs, archive_slot, 1)? {
+            return Err(IndexError::Corrupt);
+        }
+        return Ok(None);
+    };
+    if first_len < DRI2_END_SIZE || &buf[..4] != DRI2_MAGIC {
+        return Err(IndexError::Corrupt);
+    }
+    let mut session = [0u8; 16];
+    session.copy_from_slice(&buf[4..20]);
+
+    let mut next_seq = 1u64;
+    let mut seg_ordinal = 0u64;
+    let mut frame_pos = 0u64;
+    let mut open_gap = false;
+    let mut end_seen = false;
+    let mut prior = [0u8; 32];
+    let mut current_len = Some(first_len);
+
+    while let Some(len) = current_len {
+        if end_seen
+            || len < DRI2_END_SIZE
+            || &buf[..4] != DRI2_MAGIC
+            || buf[4..20] != session
+            || u64::from_le_bytes(buf[20..28].try_into().unwrap()) != next_seq
+        {
+            return Err(IndexError::Corrupt);
+        }
+        let kind = buf[28];
+        let expected_len = match kind {
+            DRI2_KIND_SEGMENT => DRI2_SEGMENT_SIZE,
+            DRI2_KIND_GAP => DRI2_GAP_SIZE,
+            DRI2_KIND_END => DRI2_END_SIZE,
+            _ => return Err(IndexError::Corrupt),
+        };
+        if len != expected_len {
+            return Err(IndexError::Corrupt);
+        }
+        let (body, digest_bytes) = buf[..expected_len].split_at(expected_len - 32);
+        if body[expected_len - 64..] != prior {
+            return Err(IndexError::Corrupt);
+        }
+        let digest: [u8; 32] = Sha256::digest(body).into();
+        if digest_bytes != digest {
+            return Err(IndexError::Corrupt);
+        }
+
+        match kind {
+            DRI2_KIND_SEGMENT => {
+                let first_frame = u64::from_le_bytes(buf[29..37].try_into().unwrap());
+                let frames = u64::from_le_bytes(buf[37..45].try_into().unwrap());
+                let sample_rate = u32::from_le_bytes(buf[45..49].try_into().unwrap());
+                let channels = u16::from_le_bytes(buf[49..51].try_into().unwrap());
+                let bytes = u64::from_le_bytes(buf[51..59].try_into().unwrap());
+                let mut sha256 = [0u8; 32];
+                sha256.copy_from_slice(&buf[59..91]);
+                let reason = buf[91];
+
+                let expected_wav_bytes = frames
+                    .checked_mul(u64::from(channels))
+                    .and_then(|v| v.checked_mul(2))
+                    .and_then(|v| v.checked_add(44));
+                if open_gap
+                    || first_frame != frame_pos
+                    || frames == 0
+                    || sample_rate == 0
+                    || channels == 0
+                    || reason > daily_record_core::segment_index::REASON_WRITE_ERROR
+                    || expected_wav_bytes != Some(bytes)
+                    || bytes > u64::from(u32::MAX)
+                {
+                    return Err(IndexError::Corrupt);
+                }
+
+                seg_ordinal = seg_ordinal.checked_add(1).ok_or(IndexError::Overflow)?;
+                frame_pos = frame_pos.checked_add(frames).ok_or(IndexError::Overflow)?;
+
+                let seg32 = u32::try_from(seg_ordinal).map_err(|_| IndexError::Overflow)?;
+                let mut active_wav = [0u8; 24];
+                let mut archive_wav = [0u8; 32];
+                let wav_path: &[u8] = if archive_slot == 0 {
+                    let n = format_segment_name(seg32, &mut active_wav);
+                    &active_wav[..n]
+                } else {
+                    let n = format_archive_segment_name(archive_slot, seg32, &mut archive_wav);
+                    &archive_wav[..n]
+                };
+
+                // Skip segments whose `.wav` was already deleted/reclaimed on disk.
+                if fs.exists(wav_path) {
+                    let actual = hash_file(fs, wav_path).map_err(|_| IndexError::Storage)?;
+                    if actual != Some((bytes, sha256)) {
+                        return Err(IndexError::Corrupt);
+                    }
+                    let rec = SegmentRecord {
+                        first_frame,
+                        frames,
+                        sample_rate,
+                        channels,
+                        bytes,
+                        sha256,
+                        reason,
+                    };
+                    if !visit(seg_ordinal, &rec) {
+                        return Ok(Some(session));
+                    }
+                }
+            }
+            DRI2_KIND_GAP => {
+                let first_frame = u64::from_le_bytes(buf[29..37].try_into().unwrap());
+                let raw_frames = u64::from_le_bytes(buf[38..46].try_into().unwrap());
+                let gap_frames = match buf[37] {
+                    0 if raw_frames == 0 => None,
+                    1 if raw_frames != 0 => Some(raw_frames),
+                    _ => return Err(IndexError::Corrupt),
+                };
+                if open_gap || first_frame != frame_pos {
+                    return Err(IndexError::Corrupt);
+                }
+                match gap_frames {
+                    Some(n) => {
+                        frame_pos = frame_pos.checked_add(n).ok_or(IndexError::Overflow)?;
+                        open_gap = false;
+                    }
+                    None => {
+                        open_gap = true;
+                    }
+                }
+            }
+            DRI2_KIND_END => {
+                let reason = buf[29];
+                if reason > daily_record_core::segment_index::REASON_WRITE_ERROR {
+                    return Err(IndexError::Corrupt);
+                }
+                end_seen = true;
+            }
+            _ => return Err(IndexError::Corrupt),
+        }
+
+        prior = digest;
+        next_seq = next_seq.checked_add(1).ok_or(IndexError::Overflow)?;
+        current_len = read_index_into_stack(fs, archive_slot, next_seq, &mut buf)?;
+    }
+
+    if has_session_index_after(fs, archive_slot, next_seq)? {
+        return Err(IndexError::Corrupt);
+    }
+    Ok(Some(session))
 }
 
 /// Appends a newly sealed segment `<segment>.wav` to the session's `SegmentIndex`.
@@ -821,6 +2168,15 @@ mod tests {
                 .filter_map(|k| parse_index_filename(k.as_bytes()))
                 .any(|s| s > seq))
         }
+        fn for_each_file(&self, visit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), ()> {
+            let names: Vec<String> = self.files.borrow().keys().cloned().collect();
+            for name in &names {
+                if !visit(name.as_bytes()) {
+                    break;
+                }
+            }
+            Ok(())
+        }
     }
 
     #[test]
@@ -881,5 +2237,506 @@ mod tests {
 
         // Second boot is clean
         assert_eq!(recover_pending_session(&fs).unwrap(), StartupRecovery::Clean);
+    }
+
+    #[test]
+    fn startup_recovery_quarantines_corrupt_session_and_truncated_open_tmp_without_panicking() {
+        // 1. Truncated session.bin + open.tmp -> MetaCorrupt, both removed, next boot clean.
+        let fs = MemFs::new();
+        fs.files.borrow_mut().insert(String::from("session.bin"), alloc::vec![0xDE, 0xAD, 0xBE]);
+        fs.files.borrow_mut().insert(String::from("open.tmp"), alloc::vec![0x55; 128]);
+        assert_eq!(recover_pending_session(&fs), Err(StorageError::MetaCorrupt));
+        assert!(!fs.exists(SESSION_FILE));
+        assert!(!fs.exists(OPEN_TMP));
+        assert_eq!(recover_pending_session(&fs).unwrap(), StartupRecovery::Clean);
+
+        // 2. Garbage 80-byte session.bin (bad magic / SHA-256) -> MetaCorrupt + cleanup.
+        fs.files.borrow_mut().insert(String::from("session.bin"), alloc::vec![0x42; 80]);
+        fs.files.borrow_mut().insert(String::from("open.tmp"), alloc::vec![0x11; 64]);
+        assert_eq!(recover_pending_session(&fs), Err(StorageError::MetaCorrupt));
+        assert!(!fs.exists(SESSION_FILE));
+        assert!(!fs.exists(OPEN_TMP));
+        assert_eq!(recover_pending_session(&fs).unwrap(), StartupRecovery::Clean);
+
+        // 3. Valid session.bin + truncated open.tmp (shorter than 44 + verified_pcm_len) -> Recovery error + cleanup.
+        let session_id = [9u8; 16];
+        checkpoint_session(
+            &fs,
+            &SessionMeta {
+                session_id,
+                active_segment: 1,
+                first_frame: 0,
+                verified_pcm_len: 200,
+                sample_rate: 16_000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+        fs.files.borrow_mut().insert(String::from("open.tmp"), alloc::vec![0u8; 10]);
+        assert!(matches!(recover_pending_session(&fs), Err(StorageError::Recovery(_))));
+        assert!(!fs.exists(SESSION_FILE));
+        assert!(!fs.exists(OPEN_TMP));
+        assert_eq!(recover_pending_session(&fs).unwrap(), StartupRecovery::Clean);
+
+        // 4. Valid session.bin + corrupt idx_1.bin -> Index error + cleanup (no panic).
+        let fs2 = MemFs::new();
+        checkpoint_session(
+            &fs2,
+            &SessionMeta {
+                session_id,
+                active_segment: 2,
+                first_frame: 100,
+                verified_pcm_len: 100,
+                sample_rate: 16_000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+        fs2.files.borrow_mut().insert(String::from("idx_1.bin"), alloc::vec![0xFF; 156]);
+        fs2.files.borrow_mut().insert(String::from("open.tmp"), alloc::vec![0u8; 144]);
+        assert_eq!(
+            recover_pending_session(&fs2),
+            Err(StorageError::Index(IndexError::Corrupt))
+        );
+        assert!(!fs2.exists(SESSION_FILE));
+        assert!(!fs2.exists(OPEN_TMP));
+
+        // 5. Stale open.tmp without session.bin -> cleaned up on startup.
+        let fs3 = MemFs::new();
+        fs3.files.borrow_mut().insert(String::from("open.tmp"), alloc::vec![0u8; 64]);
+        assert_eq!(recover_pending_session(&fs3).unwrap(), StartupRecovery::Clean);
+        assert!(!fs3.exists(OPEN_TMP));
+    }
+
+    #[test]
+    fn startup_recovery_succeeds_after_earlier_segment_was_reclaimed_and_with_stale_scratch() {
+        let fs = MemFs::new();
+        let session_id = [0x33u8; 16];
+        let mut io = FsIndexIo::new(&fs);
+        let mut cursor = segment_index::scan(&mut io, session_id, |_, _| {}).unwrap();
+
+        let hdr1 = pcm16_header(16_000, 1, 100).unwrap();
+        let mut wav1 = Vec::from(&hdr1[..]);
+        wav1.extend(core::iter::repeat(0x22u8).take(200));
+        fs.files.borrow_mut().insert(String::from("1.wav"), wav1);
+        record_sealed_segment(&fs, &mut cursor, 1, 0, 100, 16_000, 1, REASON_NORMAL).unwrap();
+
+        // Simulate auto_reclaim deleting 1.wav while segment 2 is still recording.
+        fs.remove(b"1.wav\0").unwrap();
+        // Also simulate a stale 2.tmp leftover from a previous crashed recovery.
+        fs.files.borrow_mut().insert(String::from("2.tmp"), alloc::vec![0x99; 16]);
+
+        let mut open = alloc::vec![0u8; 44];
+        open.extend(core::iter::repeat(0x44u8).take(80)); // 40 frames
+        fs.files.borrow_mut().insert(String::from("open.tmp"), open);
+        checkpoint_session(
+            &fs,
+            &SessionMeta {
+                session_id,
+                active_segment: 2,
+                first_frame: 100,
+                verified_pcm_len: 80,
+                sample_rate: 16_000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+
+        let res = recover_pending_session(&fs).unwrap();
+        assert_eq!(
+            res,
+            StartupRecovery::Recovered {
+                segment: 2,
+                frames: 40,
+                discarded_tail_bytes: 0,
+            }
+        );
+        assert!(fs.exists(b"2.wav\0"));
+        assert!(!fs.exists(b"2.tmp\0"));
+        assert!(!fs.exists(OPEN_TMP));
+        assert!(!fs.exists(SESSION_FILE));
+        assert_eq!(pending_wav_count(&fs), 1);
+    }
+
+    #[test]
+    fn rotation_preserves_monotonic_archive_slots_and_cleans_empty_sessions() {
+        let fs = MemFs::new();
+        let make_wav = |byte: u8| {
+            let hdr = pcm16_header(16_000, 1, 16).unwrap();
+            let mut w = Vec::from(&hdr[..]);
+            w.extend(core::iter::repeat(byte).take(32));
+            w
+        };
+
+        // Session 1 with 1.wav + idx_1.bin + seg_times.bin
+        let s1 = [1u8; 16];
+        let mut io = FsIndexIo::new(&fs);
+        let mut c1 = segment_index::scan(&mut io, s1, |_, _| {}).unwrap();
+        fs.files.borrow_mut().insert(String::from("1.wav"), make_wav(1));
+        record_sealed_segment(&fs, &mut c1, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        record_segment_time(&fs, 1, 1_700_000_001_000).unwrap();
+
+        // Rotate S1 -> slot 1
+        rotate_previous_session(&fs).unwrap();
+        assert!(fs.exists(b"a1_1.wav\0"));
+        assert!(fs.exists(b"a1_idx_1.bin\0"));
+        assert!(fs.exists(b"a1_times.bin\0"));
+        assert!(!fs.exists(b"1.wav\0"));
+        assert!(!fs.exists(b"idx_1.bin\0"));
+
+        // Session 2 with 1.wav + idx_1.bin
+        let s2 = [2u8; 16];
+        let mut io2 = FsIndexIo::new(&fs);
+        let mut c2 = segment_index::scan(&mut io2, s2, |_, _| {}).unwrap();
+        fs.files.borrow_mut().insert(String::from("1.wav"), make_wav(2));
+        record_sealed_segment(&fs, &mut c2, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        // Rotate S2 -> slot 2
+        rotate_previous_session(&fs).unwrap();
+        assert!(fs.exists(b"a2_1.wav\0"));
+        assert!(fs.exists(b"a2_idx_1.bin\0"));
+
+        // Delete slot 1 wav & cleanup -> slot 1 gone, slot 2 remains
+        fs.remove(b"a1_1.wav\0").unwrap();
+        cleanup_archive_slot_if_empty(&fs, 1);
+        assert!(!fs.exists(b"a1_idx_1.bin\0"));
+        assert!(!fs.exists(b"a1_times.bin\0"));
+        assert!(fs.exists(b"a2_1.wav\0"));
+
+        // Session 3 -> rotates to slot 3 (> slot 2 so oldest-first order is preserved!)
+        let s3 = [3u8; 16];
+        let mut io3 = FsIndexIo::new(&fs);
+        let mut c3 = segment_index::scan(&mut io3, s3, |_, _| {}).unwrap();
+        fs.files.borrow_mut().insert(String::from("1.wav"), make_wav(3));
+        record_sealed_segment(&fs, &mut c3, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        rotate_previous_session(&fs).unwrap();
+        assert!(!fs.exists(b"a1_1.wav\0"));
+        assert!(fs.exists(b"a3_1.wav\0"));
+        assert_eq!(next_archive_slot_after(&fs, 0), Some(2));
+        assert_eq!(next_archive_slot_after(&fs, 2), Some(3));
+        assert_eq!(next_archive_slot_after(&fs, 3), None);
+        assert_eq!(pending_wav_count(&fs), 2);
+
+        // Session 4 whose wav was already reclaimed -> rotate deletes old idx without archiving!
+        let s4 = [4u8; 16];
+        let mut io4 = FsIndexIo::new(&fs);
+        let mut c4 = segment_index::scan(&mut io4, s4, |_, _| {}).unwrap();
+        fs.files.borrow_mut().insert(String::from("1.wav"), make_wav(4));
+        record_sealed_segment(&fs, &mut c4, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        record_segment_time(&fs, 1, 1_700_000_004_000).unwrap();
+        fs.remove(b"1.wav\0").unwrap();
+        rotate_previous_session(&fs).unwrap();
+        assert!(!fs.exists(b"idx_1.bin\0"));
+        assert!(!fs.exists(SEG_TIMES_FILE));
+        assert_eq!(next_archive_slot_after(&fs, 3), None);
+    }
+
+    #[test]
+    fn seg_times_recovers_from_torn_trailing_bytes() {
+        let fs = MemFs::new();
+        record_segment_time(&fs, 1, 1_700_000_000_000).unwrap();
+        // Inject 5 partial garbage bytes simulating a mid-write power loss.
+        fs.files.borrow_mut().get_mut("seg_times.bin").unwrap().extend_from_slice(&[0xAA; 5]);
+        record_segment_time(&fs, 2, 1_700_000_008_190).unwrap();
+
+        let mut targets = [(1u64, 0u64), (2u64, 0u64), (3u64, 99u64)];
+        load_segment_times(&fs, 0, &mut targets);
+        assert_eq!(targets[0].1, 1_700_000_000_000);
+        assert_eq!(targets[1].1, 1_700_000_008_190);
+        assert_eq!(targets[2].1, 99);
+    }
+
+    #[test]
+    fn seg_times_preserves_prior_records_when_write_open_always_truncates() {
+        // Simulates Canopus Supervisor `sup_file_open`, which unconditionally passes O_TRUNC
+        // whenever FS_WRITE is set.
+        struct AlwaysTruncWriteFs(MemFs);
+        impl FsOps for AlwaysTruncWriteFs {
+            fn exists(&self, path: &[u8]) -> bool { self.0.exists(path) }
+            fn open(&self, path: &[u8], flags: u32) -> Result<i32, ()> {
+                let effective = if flags & FS_WRITE != 0 {
+                    flags | FS_TRUNC
+                } else {
+                    flags
+                };
+                self.0.open(path, effective)
+            }
+            fn read(&self, fd: i32, out: &mut [u8]) -> Result<usize, ()> { self.0.read(fd, out) }
+            fn write(&self, fd: i32, data: &[u8]) -> Result<usize, ()> { self.0.write(fd, data) }
+            fn seek(&self, fd: i32, offset: u64) -> Result<u64, ()> { self.0.seek(fd, offset) }
+            fn size(&self, fd: i32) -> Result<u64, ()> { self.0.size(fd) }
+            fn sync(&self, fd: i32) -> Result<(), ()> { self.0.sync(fd) }
+            fn close(&self, fd: i32) -> Result<(), ()> { self.0.close(fd) }
+            fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), ()> { self.0.rename(old, new) }
+            fn remove(&self, path: &[u8]) -> Result<(), ()> { self.0.remove(path) }
+            fn has_index_after(&self, seq: u64) -> Result<bool, ()> { self.0.has_index_after(seq) }
+            fn for_each_file(&self, visit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), ()> {
+                self.0.for_each_file(visit)
+            }
+        }
+
+        let fs = AlwaysTruncWriteFs(MemFs::new());
+        record_segment_time(&fs, 1, 133_629).unwrap();
+        record_segment_time(&fs, 2, 141_819).unwrap();
+        record_segment_time(&fs, 3, 150_009).unwrap();
+
+        assert_eq!(fs.0.files.borrow().get("seg_times.bin").unwrap().len(), 36);
+        assert!(!fs.exists(b"seg_times.tmp\0"));
+
+        let mut targets = [(1u64, 0u64), (2u64, 0u64), (3u64, 0u64)];
+        load_segment_times(&fs, 0, &mut targets);
+        assert_eq!(targets[0].1, 133_629);
+        assert_eq!(targets[1].1, 141_819);
+        assert_eq!(targets[2].1, 150_009);
+    }
+
+    #[test]
+    fn startup_recovery_and_rotation_clean_leftover_seg_times_tmp() {
+        let fs = MemFs::new();
+        record_segment_time(&fs, 1, 133_629).unwrap();
+        // Simulate power cut mid-record_segment_time leaving seg_times.tmp behind.
+        fs.files
+            .borrow_mut()
+            .insert(String::from("seg_times.tmp"), alloc::vec![0x55; 12]);
+        assert!(fs.exists(SEG_TIMES_TMP));
+
+        assert_eq!(recover_pending_session(&fs).unwrap(), StartupRecovery::Clean);
+        assert!(!fs.exists(SEG_TIMES_TMP));
+        let mut targets = [(1u64, 0u64)];
+        load_segment_times(&fs, 0, &mut targets);
+        assert_eq!(targets[0].1, 133_629);
+
+        // Also verify rotate_previous_session cleans leftover seg_times.tmp.
+        fs.files
+            .borrow_mut()
+            .insert(String::from("seg_times.tmp"), alloc::vec![0xAA; 12]);
+        rotate_previous_session(&fs).unwrap();
+        assert!(!fs.exists(SEG_TIMES_TMP));
+    }
+
+    #[test]
+    fn rotation_resumes_cleanly_after_mid_rename_crash_without_data_loss() {
+        let make_wav = |byte: u8| {
+            let hdr = pcm16_header(16_000, 1, 16).unwrap();
+            let mut w = Vec::from(&hdr[..]);
+            w.extend(core::iter::repeat(byte).take(32));
+            w
+        };
+
+        // Case 1: Crash after all WAVs renamed to a1_*.wav, BEFORE idx_*.bin and seg_times.bin renamed.
+        let fs = MemFs::new();
+        let s1 = [0xA1u8; 16];
+        let mut io = FsIndexIo::new(&fs);
+        let mut c = segment_index::scan(&mut io, s1, |_, _| {}).unwrap();
+        fs.files.borrow_mut().insert(String::from("1.wav"), make_wav(1));
+        record_sealed_segment(&fs, &mut c, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        fs.files.borrow_mut().insert(String::from("2.wav"), make_wav(2));
+        record_sealed_segment(&fs, &mut c, 2, 16, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        record_segment_time(&fs, 1, 1_700_000_100_000).unwrap();
+        record_segment_time(&fs, 2, 1_700_000_200_000).unwrap();
+
+        // Simulate crash mid-rotation: rot.tmp=1 written, 1.wav & 2.wav moved, idx_* still active.
+        write_rotate_marker(&fs, 1).unwrap();
+        fs.rename(b"1.wav\0", b"a1_1.wav\0").unwrap();
+        fs.rename(b"2.wav\0", b"a1_2.wav\0").unwrap();
+
+        // Reboot recovery must complete the rotation instead of deleting idx_*.bin!
+        assert_eq!(recover_pending_session(&fs).unwrap(), StartupRecovery::Clean);
+        assert!(!fs.exists(ROTATE_TMP));
+        assert!(fs.exists(b"a1_1.wav\0"));
+        assert!(fs.exists(b"a1_2.wav\0"));
+        assert!(fs.exists(b"a1_idx_1.bin\0"));
+        assert!(fs.exists(b"a1_idx_2.bin\0"));
+        assert!(fs.exists(b"a1_times.bin\0"));
+        assert!(!fs.exists(b"idx_1.bin\0"));
+        assert!(!fs.exists(SEG_TIMES_FILE));
+        let mut found = Vec::new();
+        let scanned_sid = scan_session_segments(&fs, 1, |seq, _| {
+            found.push(seq);
+            true
+        })
+        .unwrap();
+        assert_eq!(scanned_sid, Some(s1));
+        assert_eq!(found, alloc::vec![1, 2]);
+
+        // Case 2: Crash halfway through WAV renames (1.wav moved to a2_1.wav, 2.wav still active).
+        let s2 = [0xA2u8; 16];
+        let mut io2 = FsIndexIo::new(&fs);
+        let mut c2 = segment_index::scan(&mut io2, s2, |_, _| {}).unwrap();
+        fs.files.borrow_mut().insert(String::from("1.wav"), make_wav(3));
+        record_sealed_segment(&fs, &mut c2, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        fs.files.borrow_mut().insert(String::from("2.wav"), make_wav(4));
+        record_sealed_segment(&fs, &mut c2, 2, 16, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        write_rotate_marker(&fs, 2).unwrap();
+        fs.rename(b"1.wav\0", b"a2_1.wav\0").unwrap();
+
+        // Calling rotate_previous_session directly resumes slot 2 (does NOT split into slot 3!).
+        rotate_previous_session(&fs).unwrap();
+        assert!(!fs.exists(ROTATE_TMP));
+        assert!(fs.exists(b"a2_1.wav\0"));
+        assert!(fs.exists(b"a2_2.wav\0"));
+        assert!(fs.exists(b"a2_idx_1.bin\0"));
+        assert!(fs.exists(b"a2_idx_2.bin\0"));
+        assert!(!fs.exists(b"a3_2.wav\0"));
+        let mut found2 = Vec::new();
+        assert_eq!(
+            scan_session_segments(&fs, 2, |seq, _| {
+                found2.push(seq);
+                true
+            })
+            .unwrap(),
+            Some(s2)
+        );
+        assert_eq!(found2, alloc::vec![1, 2]);
+
+        // Case 3: Truncated/corrupt rot.tmp (crash before any rename) is removed safely.
+        fs.files.borrow_mut().insert(String::from("rot.tmp"), alloc::vec![0x01, 0x02]);
+        rotate_previous_session(&fs).unwrap();
+        assert!(!fs.exists(ROTATE_TMP));
+    }
+
+    #[test]
+    fn rotation_cleans_orphan_active_wav_without_idx_so_new_recording_never_bricks() {
+        let fs = MemFs::new();
+        let hdr = pcm16_header(16_000, 1, 16).unwrap();
+        let mut wav = Vec::from(&hdr[..]);
+        wav.extend(core::iter::repeat(0x77u8).take(32));
+        // Crash after open.tmp -> 1.wav rename, before idx_1.bin was published.
+        fs.files.borrow_mut().insert(String::from("1.wav"), wav);
+        record_segment_time(&fs, 1, 1_700_000_000_000).unwrap();
+
+        rotate_previous_session(&fs).unwrap();
+        assert!(!fs.exists(b"1.wav\0"));
+        assert!(!fs.exists(SEG_TIMES_FILE));
+        assert_eq!(pending_wav_count(&fs), 0);
+    }
+
+    #[test]
+    fn startup_recovery_cleans_stale_idx_tmp_and_handles_already_ended_session() {
+        // 1. Stale idx_2.tmp & idx_3.tmp from a crashed publish_new must not block recovery.
+        let fs = MemFs::new();
+        let sid = [0x55u8; 16];
+        let mut io = FsIndexIo::new(&fs);
+        let mut cursor = segment_index::scan(&mut io, sid, |_, _| {}).unwrap();
+        let hdr1 = pcm16_header(16_000, 1, 100).unwrap();
+        let mut wav1 = Vec::from(&hdr1[..]);
+        wav1.extend(core::iter::repeat(0x11u8).take(200));
+        fs.files.borrow_mut().insert(String::from("1.wav"), wav1);
+        record_sealed_segment(&fs, &mut cursor, 1, 0, 100, 16_000, 1, REASON_NORMAL).unwrap();
+
+        let mut open = alloc::vec![0u8; 44];
+        open.extend(core::iter::repeat(0x22u8).take(80));
+        fs.files.borrow_mut().insert(String::from("open.tmp"), open);
+        fs.files.borrow_mut().insert(String::from("idx_2.tmp"), alloc::vec![0xAA; 16]);
+        fs.files.borrow_mut().insert(String::from("idx_3.tmp"), alloc::vec![0xBB; 16]);
+        checkpoint_session(
+            &fs,
+            &SessionMeta {
+                session_id: sid,
+                active_segment: 2,
+                first_frame: 100,
+                verified_pcm_len: 80,
+                sample_rate: 16_000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+
+        let rec = recover_pending_session(&fs).unwrap();
+        assert_eq!(
+            rec,
+            StartupRecovery::Recovered {
+                segment: 2,
+                frames: 40,
+                discarded_tail_bytes: 0,
+            }
+        );
+        assert!(fs.exists(b"2.wav\0"));
+        assert!(!fs.exists(b"idx_2.tmp\0"));
+        assert!(!fs.exists(b"idx_3.tmp\0"));
+
+        // 2. Crash after finalize_session appended End but before removing session.bin + open.tmp.
+        let mut open2 = alloc::vec![0u8; 44];
+        open2.extend(core::iter::repeat(0x33u8).take(80));
+        fs.files.borrow_mut().insert(String::from("open.tmp"), open2);
+        checkpoint_session(
+            &fs,
+            &SessionMeta {
+                session_id: sid,
+                active_segment: 3,
+                first_frame: 140,
+                verified_pcm_len: 80,
+                sample_rate: 16_000,
+                channels: 1,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            recover_pending_session(&fs).unwrap(),
+            StartupRecovery::ClosedWithoutOpenTail
+        );
+        assert!(!fs.exists(b"3.wav\0"));
+        assert!(!fs.exists(OPEN_TMP));
+        assert!(!fs.exists(SESSION_FILE));
+    }
+
+    #[test]
+    fn fallback_without_for_each_file_handles_archive_slot_gaps_and_rotation() {
+        struct NoDirFs(MemFs);
+        impl FsOps for NoDirFs {
+            fn exists(&self, path: &[u8]) -> bool { self.0.exists(path) }
+            fn open(&self, path: &[u8], flags: u32) -> Result<i32, ()> { self.0.open(path, flags) }
+            fn read(&self, fd: i32, out: &mut [u8]) -> Result<usize, ()> { self.0.read(fd, out) }
+            fn write(&self, fd: i32, data: &[u8]) -> Result<usize, ()> { self.0.write(fd, data) }
+            fn seek(&self, fd: i32, offset: u64) -> Result<u64, ()> { self.0.seek(fd, offset) }
+            fn size(&self, fd: i32) -> Result<u64, ()> { self.0.size(fd) }
+            fn sync(&self, fd: i32) -> Result<(), ()> { self.0.sync(fd) }
+            fn close(&self, fd: i32) -> Result<(), ()> { self.0.close(fd) }
+            fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), ()> { self.0.rename(old, new) }
+            fn remove(&self, path: &[u8]) -> Result<(), ()> { self.0.remove(path) }
+            fn has_index_after(&self, seq: u64) -> Result<bool, ()> { self.0.has_index_after(seq) }
+            // Intentionally uses default `for_each_file` returning `Err(())`!
+        }
+
+        let fs = NoDirFs(MemFs::new());
+        let make_wav = |byte: u8| {
+            let hdr = pcm16_header(16_000, 1, 16).unwrap();
+            let mut w = Vec::from(&hdr[..]);
+            w.extend(core::iter::repeat(byte).take(32));
+            w
+        };
+
+        // Session 1 -> slot 1, Session 2 -> slot 2.
+        for (sid_b, wav_b) in [(1u8, 0x10u8), (2u8, 0x20u8)] {
+            let mut io = FsIndexIo::new(&fs);
+            let mut c = segment_index::scan(&mut io, [sid_b; 16], |_, _| {}).unwrap();
+            fs.0.files.borrow_mut().insert(String::from("1.wav"), make_wav(wav_b));
+            record_sealed_segment(&fs, &mut c, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
+            rotate_previous_session(&fs).unwrap();
+        }
+        assert_eq!(pending_wav_count(&fs), 2);
+        assert_eq!(next_archive_slot_after(&fs, 0), Some(1));
+        assert_eq!(next_archive_slot_after(&fs, 1), Some(2));
+
+        // Reclaim and clean slot 1, leaving a gap before slot 2.
+        fs.remove(b"a1_1.wav\0").unwrap();
+        cleanup_archive_slot_if_empty(&fs, 1);
+        assert!(!fs.exists(b"a1_idx_1.bin\0"));
+
+        // Fallback must still see slot 2 across the gap!
+        assert_eq!(pending_wav_count(&fs), 1);
+        assert_eq!(next_archive_slot_after(&fs, 0), Some(2));
+
+        // Session 3 must rotate to slot 3 (> slot 2) to preserve oldest-first ordering!
+        let mut io3 = FsIndexIo::new(&fs);
+        let mut c3 = segment_index::scan(&mut io3, [3u8; 16], |_, _| {}).unwrap();
+        fs.0.files.borrow_mut().insert(String::from("1.wav"), make_wav(0x30));
+        record_sealed_segment(&fs, &mut c3, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        rotate_previous_session(&fs).unwrap();
+        assert!(fs.exists(b"a3_1.wav\0"));
+        assert!(!fs.exists(b"a1_1.wav\0"));
+        assert_eq!(pending_wav_count(&fs), 2);
+        assert_eq!(next_archive_slot_after(&fs, 0), Some(2));
+        assert_eq!(next_archive_slot_after(&fs, 2), Some(3));
     }
 }

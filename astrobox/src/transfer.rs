@@ -1571,6 +1571,56 @@ mod tests {
         assert!(!root.0.join(format!("{id_hex2}-1.wav")).exists());
         assert_eq!(std::fs::read(root.0.join(format!("{id_hex1}-1.wav"))).unwrap(), seg1.audio);
     }
+
+    #[test]
+    fn persist_before_commit_gate_blocks_commit_until_confirmed() {
+        let root = TempDir::new("persist-gate");
+        let mut watch = SimWatch::new([0xee; 16], "daily_record", 64_000);
+        watch.grant_session_consent();
+        let seg = watch.seal_segment_with_start(200, 1_700_000_000_000); // 444 B (1 chunk)
+
+        // Establish session with HELLO + LIST first so SimWatch accepts Transfer::new_listed.
+        let hello = wire::encode(&wire::Frame {
+            opcode: 1, transfer: 601, request: 1, segment: 0, offset: 0, flags: 0, payload: control::hello(),
+        }).unwrap();
+        assert!(watch.handle_frame("daily_record", &hello).is_some());
+        let list = wire::encode(&wire::Frame {
+            opcode: 2, transfer: 601, request: 2, segment: 0, offset: 0, flags: 0, payload: control::list(0),
+        }).unwrap();
+        assert!(watch.handle_frame("daily_record", &list).is_some());
+
+        let mut client = Transfer::new_listed(root.0.clone(), seg.id, 601, 3, seg.session, seg.seq).unwrap();
+        assert!(!client.is_ready_to_commit());
+
+        // SELECT -> MANIFEST_PART
+        let sel = client.next().unwrap();
+        assert_eq!(wire::decode(&sel).unwrap().opcode, 3);
+        client.receive(&watch.handle_frame("daily_record", &sel).unwrap()).unwrap();
+        assert!(!client.is_ready_to_commit());
+
+        // READ -> DATA (last chunk)
+        let read = client.next().unwrap();
+        assert_eq!(wire::decode(&read).unwrap().opcode, 4);
+        client.receive(&watch.handle_frame("daily_record", &read).unwrap()).unwrap();
+
+        // Now staged in root, ready to commit, but COMMIT MUST BE BLOCKED until confirm_durable_persist().
+        assert!(client.is_saved());
+        assert!(client.is_ready_to_commit());
+        assert!(!client.is_done());
+        assert_eq!(client.next(), Err("persist required"));
+        assert!(watch.committed.is_empty());
+
+        // Once durable persist is confirmed, COMMIT (opcode 5) is emitted and RECEIPT completes the transfer.
+        client.confirm_durable_persist();
+        let commit = client.next().unwrap();
+        assert_eq!(wire::decode(&commit).unwrap().opcode, 5);
+        let receipt = watch.handle_frame("daily_record", &commit).unwrap();
+        assert_eq!(wire::decode(&receipt).unwrap().opcode, 133);
+        client.receive(&receipt).unwrap();
+        assert!(client.is_done());
+        assert!(!client.is_ready_to_commit());
+        assert!(watch.committed.contains(&(seg.id, seg.manifest_hash)));
+    }
 }
 use std::path::PathBuf;
 use crate::{control, manifest::{self, Manifest}, storage::{self, Segment, VerifiedSegment}, wire::{self, Frame}};
@@ -1583,26 +1633,33 @@ pub struct Transfer {
     entry: Option<([u8;16], u64)>,
     data: Vec<u8>, total: u32, hash: Option<[u8;32]>, token: Option<[u8;16]>,
     manifest: Option<Manifest>, index: usize, offset: u32, segment: Option<Segment>, sealed: Vec<VerifiedSegment>, saved: bool,
+    require_persist_ack: bool, durable_persisted: bool,
 }
 impl Transfer {
     #[allow(dead_code)]
     pub(crate) fn new_session(root: PathBuf, id: [u8;16], transfer: u64) -> Result<Self, &'static str> {
         if transfer == 0 { return Err("transfer"); }
-        Ok(Self { root, id, transfer, request: 1, phase: Phase::Hello, pending: None, retries: 0, cursor: 0, found: false, resume: false, entry: None, data: Vec::new(), total: 0, hash: None, token: None, manifest: None, index: 0, offset: 0, segment: None, sealed: Vec::new(), saved: false })
+        Ok(Self { root, id, transfer, request: 1, phase: Phase::Hello, pending: None, retries: 0, cursor: 0, found: false, resume: false, entry: None, data: Vec::new(), total: 0, hash: None, token: None, manifest: None, index: 0, offset: 0, segment: None, sealed: Vec::new(), saved: false, require_persist_ack: false, durable_persisted: false })
     }
     #[allow(dead_code)]
     pub(crate) fn new_listed(root: PathBuf, id: [u8;16], transfer: u64, request: u32, session: [u8;16], seq: u64) -> Result<Self, &'static str> {
         if transfer == 0 || request == 0 || seq == 0 { return Err("transfer"); }
-        Ok(Self { root, id, transfer, request, phase: Phase::Select, pending: None, retries: 0, cursor: 0, found: true, resume: true, entry: Some((session, seq)), data: Vec::new(), total: 0, hash: None, token: None, manifest: None, index: 0, offset: 0, segment: None, sealed: Vec::new(), saved: false })
+        Ok(Self { root, id, transfer, request, phase: Phase::Select, pending: None, retries: 0, cursor: 0, found: true, resume: true, entry: Some((session, seq)), data: Vec::new(), total: 0, hash: None, token: None, manifest: None, index: 0, offset: 0, segment: None, sealed: Vec::new(), saved: false, require_persist_ack: true, durable_persisted: false })
     }
     #[allow(dead_code)]
     pub(crate) fn next_request_id(&self) -> u32 { self.request }
+    #[allow(dead_code)]
+    pub(crate) fn transfer_id(&self) -> u64 { self.transfer }
     #[cfg(test)]
     fn test_new(root: PathBuf, id: [u8;16], transfer: u64) -> Result<Self, &'static str> {
         Self::new_session(root, id, transfer)
     }
     #[allow(dead_code)]
     pub(crate) fn is_done(&self) -> bool { self.phase == Phase::Done }
+    pub fn is_ready_to_commit(&self) -> bool { matches!(self.phase, Phase::Commit) }
+    pub fn confirm_durable_persist(&mut self) { self.durable_persisted = true; }
+    #[allow(dead_code)]
+    pub fn set_require_persist_ack(&mut self, require: bool) { self.require_persist_ack = require; }
     #[allow(dead_code)]
     pub(crate) fn bytes_progress(&self) -> (u32, u32) {
         let total = self.manifest.as_ref().and_then(|m| m.segments.get(self.index)).map_or(0, |s| s.bytes);
@@ -1622,7 +1679,12 @@ impl Transfer {
                 let len = (s.bytes - self.offset).min(448);
                 (4,s.number,self.offset,control::read(self.token.as_ref().ok_or("token")?, self.hash.as_ref().ok_or("hash")?,len).map_err(|_| "read")?)
             },
-            Phase::Commit => (5,0,0,control::commit(self.token.as_ref().ok_or("token")?, &self.id, self.hash.as_ref().ok_or("hash")?)),
+            Phase::Commit => {
+                if self.require_persist_ack && !self.durable_persisted {
+                    return Err("persist required");
+                }
+                (5,0,0,control::commit(self.token.as_ref().ok_or("token")?, &self.id, self.hash.as_ref().ok_or("hash")?))
+            },
             _ => return Err("state"),
         };
         let next = self.request.checked_add(1).ok_or("request exhausted")?;

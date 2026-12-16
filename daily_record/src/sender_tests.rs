@@ -1444,6 +1444,15 @@ fn fs_backend_reads_dri2_and_streams_sealed_wav_when_export_enabled() {
                 crate::storage::parse_index_filename(k).is_some_and(|s| s > seq)
             }))
         }
+        fn for_each_file(&self, visit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), ()> {
+            let names: Vec<Vec<u8>> = self.files.borrow().keys().cloned().collect();
+            for name in &names {
+                if !visit(name) {
+                    break;
+                }
+            }
+            Ok(())
+        }
     }
 
     let fs = TestFs::new();
@@ -1556,4 +1565,637 @@ fn fs_backend_reads_dri2_and_streams_sealed_wav_when_export_enabled() {
     endpoint.on_message(&mut enabled, &mut w, Some(8), 2, &req[..com]);
     let rec = protocol::decode_response(w.sent.last().unwrap()).unwrap();
     assert_eq!(rec.op, 133);
+    // Default FsBackend::new(...) has auto_reclaim = false, so 1.wav stays on disk.
+    assert!(fs.exists(b"1.wav\0"));
+}
+
+#[test]
+fn fs_backend_syncs_40_segments_in_batches_with_auto_reclaim_and_idempotent_commit() {
+    use core::cell::RefCell;
+    use crate::storage::{pending_wav_count, record_segment_time, FsIndexIo, FsOps, OPEN_TMP};
+    use daily_record_core::segment_index::{append_segment, scan, SegmentRecord, REASON_NORMAL};
+    use sha2::{Digest, Sha256};
+
+    struct BatchFs {
+        files: RefCell<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+        fds: RefCell<std::collections::BTreeMap<i32, (Vec<u8>, usize)>>,
+        next_fd: RefCell<i32>,
+    }
+    impl BatchFs {
+        fn new() -> Self {
+            Self {
+                files: RefCell::new(std::collections::BTreeMap::new()),
+                fds: RefCell::new(std::collections::BTreeMap::new()),
+                next_fd: RefCell::new(1),
+            }
+        }
+        fn key(path: &[u8]) -> Vec<u8> {
+            let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+            path[..end].to_vec()
+        }
+    }
+    impl FsOps for BatchFs {
+        fn exists(&self, path: &[u8]) -> bool {
+            self.files.borrow().contains_key(&Self::key(path))
+        }
+        fn open(&self, path: &[u8], flags: u32) -> Result<i32, ()> {
+            let k = Self::key(path);
+            let mut files = self.files.borrow_mut();
+            if flags & canopus_abi::FS_CREATE != 0 {
+                files.entry(k.clone()).or_default();
+            } else if !files.contains_key(&k) {
+                return Err(());
+            }
+            if flags & canopus_abi::FS_TRUNC != 0 {
+                files.get_mut(&k).unwrap().clear();
+            }
+            let mut nfd = self.next_fd.borrow_mut();
+            let fd = *nfd;
+            *nfd += 1;
+            self.fds.borrow_mut().insert(fd, (k, 0));
+            Ok(fd)
+        }
+        fn read(&self, fd: i32, out: &mut [u8]) -> Result<usize, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (k, pos) = fds.get_mut(&fd).ok_or(())?;
+            let files = self.files.borrow();
+            let data = files.get(k).ok_or(())?;
+            let avail = data.len().saturating_sub(*pos);
+            let n = core::cmp::min(out.len(), avail);
+            out[..n].copy_from_slice(&data[*pos..*pos + n]);
+            *pos += n;
+            Ok(n)
+        }
+        fn write(&self, fd: i32, data: &[u8]) -> Result<usize, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (k, pos) = fds.get_mut(&fd).ok_or(())?;
+            let mut files = self.files.borrow_mut();
+            let buf = files.get_mut(k).ok_or(())?;
+            if *pos + data.len() > buf.len() {
+                buf.resize(*pos + data.len(), 0);
+            }
+            buf[*pos..*pos + data.len()].copy_from_slice(data);
+            *pos += data.len();
+            Ok(data.len())
+        }
+        fn seek(&self, fd: i32, offset: u64) -> Result<u64, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (_, pos) = fds.get_mut(&fd).ok_or(())?;
+            *pos = offset as usize;
+            Ok(offset)
+        }
+        fn size(&self, fd: i32) -> Result<u64, ()> {
+            let fds = self.fds.borrow();
+            let (k, _) = fds.get(&fd).ok_or(())?;
+            Ok(self.files.borrow().get(k).ok_or(())?.len() as u64)
+        }
+        fn sync(&self, _fd: i32) -> Result<(), ()> { Ok(()) }
+        fn close(&self, fd: i32) -> Result<(), ()> {
+            self.fds.borrow_mut().remove(&fd);
+            Ok(())
+        }
+        fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), ()> {
+            let mut files = self.files.borrow_mut();
+            let data = files.remove(&Self::key(old)).ok_or(())?;
+            files.insert(Self::key(new), data);
+            Ok(())
+        }
+        fn remove(&self, path: &[u8]) -> Result<(), ()> {
+            self.files.borrow_mut().remove(&Self::key(path)).map(|_| ()).ok_or(())
+        }
+        fn has_index_after(&self, seq: u64) -> Result<bool, ()> {
+            let files = self.files.borrow();
+            Ok(files.keys().any(|k| {
+                crate::storage::parse_index_filename(k).is_some_and(|s| s > seq)
+            }))
+        }
+        fn for_each_file(&self, visit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), ()> {
+            let names: Vec<Vec<u8>> = self.files.borrow().keys().cloned().collect();
+            for name in &names {
+                if !visit(name) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let fs = BatchFs::new();
+    let session = [0xBB; 16];
+    let base_epoch = 1_720_000_000_000u64;
+    let mut io = FsIndexIo::new(&fs);
+    let mut cursor = scan(&mut io, session, |_, _| {}).unwrap();
+    let mut expected_wavs: Vec<Vec<u8>> = Vec::new();
+
+    for seg in 1u32..=40 {
+        let mut wav = vec![0u8; 44 + 64];
+        wav[0..4].copy_from_slice(b"RIFF");
+        wav[8..12].copy_from_slice(b"WAVE");
+        for (i, b) in wav[44..].iter_mut().enumerate() {
+            *b = (seg as u8).wrapping_add(i as u8);
+        }
+        let hash: [u8; 32] = Sha256::digest(&wav).into();
+        let name = std::format!("{}.wav", seg);
+        fs.files.borrow_mut().insert(name.into_bytes(), wav.clone());
+        append_segment(
+            &mut io,
+            &mut cursor,
+            &SegmentRecord {
+                first_frame: u64::from(seg - 1) * 32,
+                frames: 32,
+                sample_rate: 16_000,
+                channels: 1,
+                bytes: wav.len() as u64,
+                sha256: hash,
+                reason: REASON_NORMAL,
+            },
+        )
+        .unwrap();
+        record_segment_time(&fs, seg, base_epoch + u64::from(seg - 1) * 10_000).unwrap();
+        expected_wavs.push(wav);
+    }
+    // Unsealed open.tmp must NEVER be deleted or counted as pending sealed WAV.
+    fs.files.borrow_mut().insert(b"open.tmp".to_vec(), vec![0xEE; 128]);
+    assert_eq!(pending_wav_count(&fs), 40);
+
+    let mut store = crate::sender::SnapshotStore::new();
+    let mut endpoint = crate::endpoint::Endpoint::new();
+    let peer = crate::consent::Identity { device: [1; 16], plugin: [2; 16], pairing_generation: 1 };
+    let mut backend = crate::sender::FsBackend::new(&mut store, &fs, true, 1, 1000, Some(peer), (0, 0))
+        .with_auto_reclaim(true);
+    let mut w = Wire { listening: true, generation: 1, sent: Vec::new(), checks: 0, drop_on: 0, result: 0 };
+    let mut req = [0u8; 480];
+    let mut req_seq = 1u32;
+
+    let hello = protocol::encode(1, 200, req_seq, 0, 0, &[0x83, 1, 0x19, 1, 0xc0, 1], &mut req).unwrap();
+    req_seq += 1;
+    endpoint.on_message(&mut backend, &mut w, Some(1), 2, &req[..hello]);
+    assert_eq!(protocol::decode_response(w.sent.last().unwrap()).unwrap().op, 129);
+
+    let mut synced_seqs: Vec<u64> = Vec::new();
+
+    for expected_batch_len in [32usize, 8usize, 0usize] {
+        // Paginate LIST from cursor 0 until next == 0.
+        let mut cursor_val = 0u32;
+        let mut batch_entries: Vec<Entry> = Vec::new();
+        loop {
+            let mut list_pl = Vec::new();
+            list_pl.push(0x81);
+            if cursor_val < 24 {
+                list_pl.push(cursor_val as u8);
+            } else {
+                list_pl.push(0x18);
+                list_pl.push(cursor_val as u8);
+            }
+            let list_frame = protocol::encode(2, 200, req_seq, 0, 0, &list_pl, &mut req).unwrap();
+            req_seq += 1;
+            endpoint.on_message(&mut backend, &mut w, Some(1), 2, &req[..list_frame]);
+            let resp = protocol::decode_response(w.sent.last().unwrap()).unwrap();
+            assert_eq!(resp.op, 130);
+            let (next, entries) = decode_page(resp.payload);
+            batch_entries.extend(entries);
+            if next == 0 {
+                break;
+            }
+            cursor_val = next;
+        }
+        assert_eq!(batch_entries.len(), expected_batch_len);
+
+        for entry in batch_entries {
+            let expected_ts = base_epoch + (entry.seq - 1) * 10_000;
+            assert_eq!(entry.start_ms, expected_ts);
+
+            let sel_pl = select_id(entry.id, None);
+            let sel_f = protocol::encode(3, 200, req_seq, 0, 0, &sel_pl, &mut req).unwrap();
+            req_seq += 1;
+            endpoint.on_message(&mut backend, &mut w, Some(1), 2, &req[..sel_f]);
+            let sel_r = protocol::decode_response(w.sent.last().unwrap()).unwrap();
+            assert_eq!(sel_r.op, 131);
+            let (token, mhash, _total, mpart) = decode_manifest_part(sel_r.payload);
+
+            // Decode CBOR manifest and verify start_ms matches real wall-clock timestamp.
+            let mut mr = Cbor::new(&mpart);
+            assert_eq!(mr.array(), 9);
+            assert_eq!(mr.uint(), 1);
+            assert_eq!(mr.bytes(), &entry.id);
+            assert_eq!(mr.bytes(), &session);
+            assert_eq!(mr.uint(), entry.seq);
+            assert_eq!(mr.uint(), expected_ts);
+
+            // READ WAV payload
+            let mut rp = vec![0x83, 0x50];
+            rp.extend(token);
+            rp.extend([0x58, 0x20]);
+            rp.extend(mhash);
+            rp.extend([0x18, 108]);
+            let read_f = protocol::encode(4, 200, req_seq, 1, 0, &rp, &mut req).unwrap();
+            req_seq += 1;
+            endpoint.on_message(&mut backend, &mut w, Some(1), 2, &req[..read_f]);
+            let data_r = protocol::decode_response(w.sent.last().unwrap()).unwrap();
+            assert_eq!(data_r.op, 132);
+            assert_eq!(data_r.payload, expected_wavs[(entry.seq - 1) as usize].as_slice());
+
+            // COMMIT -> deletes sealed .wav immediately
+            let mut cp = vec![0x83, 0x50];
+            cp.extend(token);
+            cp.push(0x50);
+            cp.extend(entry.id);
+            cp.extend([0x58, 0x20]);
+            cp.extend(mhash);
+            let commit_seq = req_seq;
+            let com_f = protocol::encode(5, 200, commit_seq, 0, 0, &cp, &mut req).unwrap();
+            req_seq += 1;
+            endpoint.on_message(&mut backend, &mut w, Some(1), 2, &req[..com_f]);
+            assert_eq!(protocol::decode_response(w.sent.last().unwrap()).unwrap().op, 133);
+
+            let wav_name = std::format!("{}.wav\0", entry.seq);
+            assert!(!fs.exists(wav_name.as_bytes()));
+            assert!(fs.exists(OPEN_TMP));
+
+            // Idempotent duplicate COMMIT (same req_seq AND new req_seq after file deletion!)
+            if entry.seq == 1 || entry.seq == 33 {
+                endpoint.on_message(&mut backend, &mut w, Some(1), 2, &req[..com_f]);
+                assert_eq!(protocol::decode_response(w.sent.last().unwrap()).unwrap().op, 133);
+
+                let dup_f = protocol::encode(5, 200, req_seq, 0, 0, &cp, &mut req).unwrap();
+                req_seq += 1;
+                endpoint.on_message(&mut backend, &mut w, Some(1), 2, &req[..dup_f]);
+                assert_eq!(protocol::decode_response(w.sent.last().unwrap()).unwrap().op, 133);
+            }
+
+            synced_seqs.push(entry.seq);
+        }
+
+        if expected_batch_len == 32 {
+            assert_eq!(pending_wav_count(&fs), 8);
+        }
+    }
+
+    assert_eq!(synced_seqs, (1u64..=40).collect::<Vec<_>>());
+    assert_eq!(pending_wav_count(&fs), 0);
+    assert!(fs.exists(OPEN_TMP));
+}
+
+#[test]
+fn fs_backend_preserves_archived_sessions_when_active_corrupt_and_cleans_empty_archive_slots() {
+    use core::cell::RefCell;
+    use crate::storage::{pending_wav_count, rotate_previous_session, FsIndexIo, FsOps};
+    use daily_record_core::segment_index::{append_segment, scan, SegmentRecord, REASON_NORMAL};
+    use sha2::{Digest, Sha256};
+
+    struct SimpleFs {
+        files: RefCell<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+        fds: RefCell<std::collections::BTreeMap<i32, (Vec<u8>, usize)>>,
+        next_fd: RefCell<i32>,
+    }
+    impl SimpleFs {
+        fn new() -> Self {
+            Self {
+                files: RefCell::new(std::collections::BTreeMap::new()),
+                fds: RefCell::new(std::collections::BTreeMap::new()),
+                next_fd: RefCell::new(1),
+            }
+        }
+        fn key(path: &[u8]) -> Vec<u8> {
+            let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+            path[..end].to_vec()
+        }
+    }
+    impl FsOps for SimpleFs {
+        fn exists(&self, path: &[u8]) -> bool {
+            self.files.borrow().contains_key(&Self::key(path))
+        }
+        fn open(&self, path: &[u8], flags: u32) -> Result<i32, ()> {
+            let k = Self::key(path);
+            let mut files = self.files.borrow_mut();
+            if flags & canopus_abi::FS_CREATE != 0 {
+                files.entry(k.clone()).or_default();
+            } else if !files.contains_key(&k) {
+                return Err(());
+            }
+            if flags & canopus_abi::FS_TRUNC != 0 {
+                files.get_mut(&k).unwrap().clear();
+            }
+            let mut nfd = self.next_fd.borrow_mut();
+            let fd = *nfd;
+            *nfd += 1;
+            self.fds.borrow_mut().insert(fd, (k, 0));
+            Ok(fd)
+        }
+        fn read(&self, fd: i32, out: &mut [u8]) -> Result<usize, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (k, pos) = fds.get_mut(&fd).ok_or(())?;
+            let files = self.files.borrow();
+            let data = files.get(k).ok_or(())?;
+            let avail = data.len().saturating_sub(*pos);
+            let n = core::cmp::min(out.len(), avail);
+            out[..n].copy_from_slice(&data[*pos..*pos + n]);
+            *pos += n;
+            Ok(n)
+        }
+        fn write(&self, fd: i32, data: &[u8]) -> Result<usize, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (k, pos) = fds.get_mut(&fd).ok_or(())?;
+            let mut files = self.files.borrow_mut();
+            let buf = files.get_mut(k).ok_or(())?;
+            if *pos + data.len() > buf.len() {
+                buf.resize(*pos + data.len(), 0);
+            }
+            buf[*pos..*pos + data.len()].copy_from_slice(data);
+            *pos += data.len();
+            Ok(data.len())
+        }
+        fn seek(&self, fd: i32, offset: u64) -> Result<u64, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (_, pos) = fds.get_mut(&fd).ok_or(())?;
+            *pos = offset as usize;
+            Ok(offset)
+        }
+        fn size(&self, fd: i32) -> Result<u64, ()> {
+            let fds = self.fds.borrow();
+            let (k, _) = fds.get(&fd).ok_or(())?;
+            Ok(self.files.borrow().get(k).ok_or(())?.len() as u64)
+        }
+        fn sync(&self, _fd: i32) -> Result<(), ()> { Ok(()) }
+        fn close(&self, fd: i32) -> Result<(), ()> {
+            self.fds.borrow_mut().remove(&fd);
+            Ok(())
+        }
+        fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), ()> {
+            let mut files = self.files.borrow_mut();
+            let data = files.remove(&Self::key(old)).ok_or(())?;
+            files.insert(Self::key(new), data);
+            Ok(())
+        }
+        fn remove(&self, path: &[u8]) -> Result<(), ()> {
+            self.files.borrow_mut().remove(&Self::key(path)).map(|_| ()).ok_or(())
+        }
+        fn has_index_after(&self, seq: u64) -> Result<bool, ()> {
+            let files = self.files.borrow();
+            Ok(files.keys().any(|k| {
+                crate::storage::parse_index_filename(k).is_some_and(|s| s > seq)
+            }))
+        }
+        fn for_each_file(&self, visit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), ()> {
+            let names: Vec<Vec<u8>> = self.files.borrow().keys().cloned().collect();
+            for name in &names {
+                if !visit(name) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let make_wav = |seed: u8| {
+        let mut wav = vec![0u8; 44 + 64];
+        wav[0..4].copy_from_slice(b"RIFF");
+        wav[8..12].copy_from_slice(b"WAVE");
+        for (i, b) in wav[44..].iter_mut().enumerate() {
+            *b = seed.wrapping_add(i as u8);
+        }
+        wav
+    };
+
+    let fs = SimpleFs::new();
+    // Slot 1: empty archived slot (WAV removed before metadata cleanup, e.g. power cut).
+    {
+        let wav = make_wav(1);
+        let hash: [u8; 32] = Sha256::digest(&wav).into();
+        fs.files.borrow_mut().insert(b"1.wav".to_vec(), wav.clone());
+        let mut io = FsIndexIo::new(&fs);
+        let mut c = scan(&mut io, [0x11; 16], |_, _| {}).unwrap();
+        append_segment(&mut io, &mut c, &SegmentRecord {
+            first_frame: 0, frames: 32, sample_rate: 16_000, channels: 1,
+            bytes: wav.len() as u64, sha256: hash, reason: REASON_NORMAL,
+        }).unwrap();
+        rotate_previous_session(&fs).unwrap();
+        fs.remove(b"a1_1.wav\0").unwrap();
+        assert!(fs.exists(b"a1_idx_1.bin\0"));
+    }
+    // Slot 2: valid archived session with 1 WAV.
+    {
+        let wav = make_wav(2);
+        let hash: [u8; 32] = Sha256::digest(&wav).into();
+        fs.files.borrow_mut().insert(b"1.wav".to_vec(), wav.clone());
+        let mut io = FsIndexIo::new(&fs);
+        let mut c = scan(&mut io, [0x22; 16], |_, _| {}).unwrap();
+        append_segment(&mut io, &mut c, &SegmentRecord {
+            first_frame: 0, frames: 32, sample_rate: 16_000, channels: 1,
+            bytes: wav.len() as u64, sha256: hash, reason: REASON_NORMAL,
+        }).unwrap();
+        rotate_previous_session(&fs).unwrap();
+    }
+    // Active session: corrupt idx_1.bin!
+    fs.files.borrow_mut().insert(b"idx_1.bin".to_vec(), vec![0xFF; 156]);
+
+    let mut store = crate::sender::SnapshotStore::new();
+    let peer = crate::consent::Identity { device: [1; 16], plugin: [2; 16], pairing_generation: 1 };
+
+    // With auto_reclaim = false: slot 1 metadata stays intact, AND slot 2 still exports despite corrupt active idx!
+    let mut ro = crate::sender::FsBackend::new(&mut store, &fs, true, 1, 1000, Some(peer), (0, 0));
+    ro.refresh_snapshot().unwrap();
+    assert!(fs.exists(b"a1_idx_1.bin\0"));
+    let empty = Entry { id: [0; 16], session: [0; 16], seq: 0, start_ms: 0, duration_ms: 0, bytes: 0, interrupted: false };
+    let mut page = [empty; 4];
+    let (cnt, next) = ro.list(0, &mut page).unwrap();
+    assert_eq!((cnt, next), (1, 0));
+    assert_eq!(page[0].session, [0x22; 16]);
+
+    // With auto_reclaim = true: empty slot 1 metadata is cleaned up automatically, and slot 2 still exports.
+    let mut rw = crate::sender::FsBackend::new(&mut store, &fs, true, 1, 1000, Some(peer), (0, 0))
+        .with_auto_reclaim(true);
+    rw.refresh_snapshot().unwrap();
+    assert!(!fs.exists(b"a1_idx_1.bin\0"));
+    let (cnt2, _) = rw.list(0, &mut page).unwrap();
+    assert_eq!(cnt2, 1);
+    let (h2, _) = rw.manifest_info(&page[0].id).unwrap();
+    rw.commit(&page[0].id, &h2).unwrap();
+    assert_eq!(pending_wav_count(&fs), 0);
+    assert!(!fs.exists(b"a2_idx_1.bin\0"));
+
+    // Now with 0 valid archived segments and only corrupt active idx_1.bin -> refresh_snapshot returns Err(8).
+    assert_eq!(rw.refresh_snapshot(), Err(8));
+}
+
+#[test]
+fn fs_backend_continuous_consent_syncs_over_32_segments_across_batches() {
+    use core::cell::RefCell;
+    use crate::storage::{pending_wav_count, FsIndexIo, FsOps};
+    use daily_record_core::segment_index::{append_segment, scan, SegmentRecord, REASON_NORMAL};
+    use sha2::{Digest, Sha256};
+
+    struct ContFs {
+        files: RefCell<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+        fds: RefCell<std::collections::BTreeMap<i32, (Vec<u8>, usize)>>,
+        next_fd: RefCell<i32>,
+    }
+    impl ContFs {
+        fn new() -> Self {
+            Self {
+                files: RefCell::new(std::collections::BTreeMap::new()),
+                fds: RefCell::new(std::collections::BTreeMap::new()),
+                next_fd: RefCell::new(1),
+            }
+        }
+        fn key(path: &[u8]) -> Vec<u8> {
+            let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+            path[..end].to_vec()
+        }
+    }
+    impl FsOps for ContFs {
+        fn exists(&self, path: &[u8]) -> bool { self.files.borrow().contains_key(&Self::key(path)) }
+        fn open(&self, path: &[u8], flags: u32) -> Result<i32, ()> {
+            let k = Self::key(path);
+            let mut files = self.files.borrow_mut();
+            if flags & canopus_abi::FS_CREATE != 0 { files.entry(k.clone()).or_default(); }
+            else if !files.contains_key(&k) { return Err(()); }
+            if flags & canopus_abi::FS_TRUNC != 0 { files.get_mut(&k).unwrap().clear(); }
+            let mut nfd = self.next_fd.borrow_mut();
+            let fd = *nfd; *nfd += 1;
+            self.fds.borrow_mut().insert(fd, (k, 0));
+            Ok(fd)
+        }
+        fn read(&self, fd: i32, out: &mut [u8]) -> Result<usize, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (k, pos) = fds.get_mut(&fd).ok_or(())?;
+            let files = self.files.borrow();
+            let data = files.get(k).ok_or(())?;
+            let n = core::cmp::min(out.len(), data.len().saturating_sub(*pos));
+            out[..n].copy_from_slice(&data[*pos..*pos + n]);
+            *pos += n;
+            Ok(n)
+        }
+        fn write(&self, fd: i32, data: &[u8]) -> Result<usize, ()> {
+            let mut fds = self.fds.borrow_mut();
+            let (k, pos) = fds.get_mut(&fd).ok_or(())?;
+            let mut files = self.files.borrow_mut();
+            let buf = files.get_mut(k).ok_or(())?;
+            if *pos + data.len() > buf.len() { buf.resize(*pos + data.len(), 0); }
+            buf[*pos..*pos + data.len()].copy_from_slice(data);
+            *pos += data.len();
+            Ok(data.len())
+        }
+        fn seek(&self, fd: i32, offset: u64) -> Result<u64, ()> {
+            self.fds.borrow_mut().get_mut(&fd).ok_or(())?.1 = offset as usize;
+            Ok(offset)
+        }
+        fn size(&self, fd: i32) -> Result<u64, ()> {
+            let fds = self.fds.borrow();
+            let (k, _) = fds.get(&fd).ok_or(())?;
+            Ok(self.files.borrow().get(k).ok_or(())?.len() as u64)
+        }
+        fn sync(&self, _fd: i32) -> Result<(), ()> { Ok(()) }
+        fn close(&self, fd: i32) -> Result<(), ()> { self.fds.borrow_mut().remove(&fd); Ok(()) }
+        fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), ()> {
+            let mut files = self.files.borrow_mut();
+            let data = files.remove(&Self::key(old)).ok_or(())?;
+            files.insert(Self::key(new), data);
+            Ok(())
+        }
+        fn remove(&self, path: &[u8]) -> Result<(), ()> {
+            self.files.borrow_mut().remove(&Self::key(path)).map(|_| ()).ok_or(())
+        }
+        fn has_index_after(&self, seq: u64) -> Result<bool, ()> {
+            Ok(self.files.borrow().keys().any(|k| crate::storage::parse_index_filename(k).is_some_and(|s| s > seq)))
+        }
+        fn for_each_file(&self, visit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), ()> {
+            let names: Vec<Vec<u8>> = self.files.borrow().keys().cloned().collect();
+            for name in &names {
+                if !visit(name) { break; }
+            }
+            Ok(())
+        }
+    }
+
+    let fs = ContFs::new();
+    let session = [0xCC; 16];
+    let mut io = FsIndexIo::new(&fs);
+    let mut cursor = scan(&mut io, session, |_, _| {}).unwrap();
+    for seg in 1u32..=36 {
+        let mut wav = vec![0u8; 44 + 64];
+        wav[0..4].copy_from_slice(b"RIFF");
+        wav[8..12].copy_from_slice(b"WAVE");
+        wav[44] = seg as u8;
+        let hash: [u8; 32] = Sha256::digest(&wav).into();
+        fs.files.borrow_mut().insert(std::format!("{}.wav", seg).into_bytes(), wav.clone());
+        append_segment(&mut io, &mut cursor, &SegmentRecord {
+            first_frame: u64::from(seg - 1) * 32, frames: 32, sample_rate: 16_000, channels: 1,
+            bytes: wav.len() as u64, sha256: hash, reason: REASON_NORMAL,
+        }).unwrap();
+    }
+
+    let mut store = crate::sender::SnapshotStore::new();
+    let mut endpoint = crate::endpoint::Endpoint::new();
+    let peer = crate::consent::Identity { device: [5; 16], plugin: [6; 16], pairing_generation: 3 };
+    // Enable continuous session consent so `Sender::process` bypasses `approve_list`!
+    endpoint.allow_session(session, peer);
+
+    let mut w = Wire { listening: true, generation: 3, sent: Vec::new(), checks: 0, drop_on: 0, result: 0 };
+    let mut req = [0u8; 480];
+    let mut req_seq = 1u32;
+
+    // Construct a fresh FsBackend per message (matching lib.rs::on_message on device!).
+    let hello = protocol::encode(1, 300, req_seq, 0, 0, &[0x83, 1, 0x19, 1, 0xc0, 1], &mut req).unwrap();
+    req_seq += 1;
+    {
+        let mut b = crate::sender::FsBackend::new(&mut store, &fs, true, 3, 1000, Some(peer), (0, 0))
+            .with_auto_reclaim(true);
+        endpoint.on_message(&mut b, &mut w, Some(3), 2, &req[..hello]);
+    }
+    assert_eq!(protocol::decode_response(w.sent.last().unwrap()).unwrap().op, 129);
+
+    let mut synced = 0usize;
+    for expected in [32usize, 4usize, 0usize] {
+        let mut cursor_val = 0u32;
+        let mut batch = Vec::new();
+        loop {
+            let mut list_pl = vec![0x81];
+            if cursor_val < 24 { list_pl.push(cursor_val as u8); }
+            else { list_pl.push(0x18); list_pl.push(cursor_val as u8); }
+            let lf = protocol::encode(2, 300, req_seq, 0, 0, &list_pl, &mut req).unwrap();
+            req_seq += 1;
+            let mut b = crate::sender::FsBackend::new(&mut store, &fs, true, 3, 1000, Some(peer), (0, 0))
+                .with_auto_reclaim(true);
+            endpoint.on_message(&mut b, &mut w, Some(3), 2, &req[..lf]);
+            let resp = protocol::decode_response(w.sent.last().unwrap()).unwrap();
+            assert_eq!(resp.op, 130);
+            let (next, entries) = decode_page(resp.payload);
+            batch.extend(entries);
+            if next == 0 { break; }
+            cursor_val = next;
+        }
+        assert_eq!(batch.len(), expected);
+        for entry in batch {
+            let sel_pl = select_id(entry.id, None);
+            let sf = protocol::encode(3, 300, req_seq, 0, 0, &sel_pl, &mut req).unwrap();
+            req_seq += 1;
+            {
+                let mut b = crate::sender::FsBackend::new(&mut store, &fs, true, 3, 1000, Some(peer), (0, 0))
+                    .with_auto_reclaim(true);
+                endpoint.on_message(&mut b, &mut w, Some(3), 2, &req[..sf]);
+            }
+            let sr = protocol::decode_response(w.sent.last().unwrap()).unwrap();
+            assert_eq!(sr.op, 131);
+            let (token, mhash, _, _) = decode_manifest_part(sr.payload);
+
+            let mut cp = vec![0x83, 0x50];
+            cp.extend(token);
+            cp.push(0x50);
+            cp.extend(entry.id);
+            cp.extend([0x58, 0x20]);
+            cp.extend(mhash);
+            let cf = protocol::encode(5, 300, req_seq, 0, 0, &cp, &mut req).unwrap();
+            req_seq += 1;
+            {
+                let mut b = crate::sender::FsBackend::new(&mut store, &fs, true, 3, 1000, Some(peer), (0, 0))
+                    .with_auto_reclaim(true);
+                endpoint.on_message(&mut b, &mut w, Some(3), 2, &req[..cf]);
+            }
+            assert_eq!(protocol::decode_response(w.sent.last().unwrap()).unwrap().op, 133);
+            synced += 1;
+        }
+    }
+    assert_eq!(synced, 36);
+    assert_eq!(pending_wav_count(&fs), 0);
 }

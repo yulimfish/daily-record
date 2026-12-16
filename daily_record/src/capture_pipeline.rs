@@ -2,6 +2,7 @@
 //!
 //! Keeps all audio capture and free-space queries inside `daily_record` without modifying upstream Canopus.
 
+use core::cell::Cell;
 use canopus_abi::*;
 use daily_record_core::recording::{
     Error as RecordingError, Recorder, Sink, DEFAULT_SEGMENT_BUDGET_BYTES,
@@ -12,8 +13,8 @@ use daily_record_core::segment_index::{self, Cursor, REASON_NORMAL};
 use crate::fs_space::{Q66cn179SpaceQuery, SpaceQuery, LOW_SPACE_WARN_BYTES};
 use crate::mic::{FirmwareMicOps, MicCapture, MicError, Q66cn179FirmwareMic, CHANNELS, SAMPLE_RATE_HZ};
 use crate::storage::{
-    checkpoint_session, finalize_session, record_sealed_segment, CanopusFs, FsIndexIo, FsOps,
-    SessionMeta, OPEN_TMP,
+    checkpoint_session, finalize_session, record_sealed_segment, record_segment_time,
+    rotate_previous_session, CanopusFs, FsIndexIo, FsOps, SessionMeta, OPEN_TMP,
 };
 
 const WAV_HEADER_BYTES: u64 = 44;
@@ -79,11 +80,28 @@ pub struct CanopusFsSink<Q: SpaceQuery = Q66cn179SpaceQuery> {
     active_segment: u32,
     first_frame: u64,
     pcm_written: u64,
+    epoch_anchor_ms: u64,
+    epoch_anchor_frame: u64,
+    active_segment_epoch_ms: u64,
+    active_segment_time_persisted: bool,
+    pending_epoch_ms: Cell<u64>,
+    clock_fn: Cell<Option<fn() -> u64>>,
 }
 
 impl<Q: SpaceQuery> CanopusFsSink<Q> {
     pub fn new(ctx: *const ContextV1, fs: *const CanopusFsObj, space: Q, session_id: [u8; 16]) -> Result<Self, ()> {
+        Self::new_with_epoch(ctx, fs, space, session_id, 0)
+    }
+
+    pub fn new_with_epoch(
+        ctx: *const ContextV1,
+        fs: *const CanopusFsObj,
+        space: Q,
+        session_id: [u8; 16],
+        start_epoch_ms: u64,
+    ) -> Result<Self, ()> {
         let cfs = CanopusFs::new(ctx, fs);
+        rotate_previous_session(&cfs).map_err(|_| ())?;
         let mut idx_io = FsIndexIo::new(&cfs);
         let cursor = segment_index::scan(&mut idx_io, session_id, |_, _| {}).map_err(|_| ())?;
         Ok(Self {
@@ -97,7 +115,52 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
             active_segment: 0,
             first_frame: 0,
             pcm_written: 0,
+            epoch_anchor_ms: start_epoch_ms,
+            epoch_anchor_frame: 0,
+            active_segment_epoch_ms: 0,
+            active_segment_time_persisted: false,
+            pending_epoch_ms: Cell::new(0),
+            clock_fn: Cell::new(None),
         })
+    }
+
+    /// Attaches an optional wall-clock UTC millisecond supplier queried at each segment `begin()`.
+    pub fn with_clock(self, clock_fn: fn() -> u64) -> Self {
+        self.clock_fn.set(Some(clock_fn));
+        self
+    }
+
+    pub fn set_clock_fn(&self, clock_fn: Option<fn() -> u64>) {
+        self.clock_fn.set(clock_fn);
+    }
+
+    /// Updates the wall-clock UTC timestamp (ms) to be latched on the next segment `begin()`
+    /// (or on the first PCM write of an empty open segment), e.g. after `resume_from_sleep()`.
+    pub fn set_current_epoch_ms(&self, epoch_ms: u64) {
+        self.pending_epoch_ms.set(epoch_ms);
+    }
+
+    fn resolve_segment_epoch_ms(&mut self, first_frame: u64) -> u64 {
+        let pending = self.pending_epoch_ms.replace(0);
+        if pending > 0 {
+            self.epoch_anchor_ms = pending;
+            self.epoch_anchor_frame = first_frame;
+            return pending;
+        }
+        if let Some(clock) = self.clock_fn.get() {
+            let now = clock();
+            if now > 0 {
+                self.epoch_anchor_ms = now;
+                self.epoch_anchor_frame = first_frame;
+                return now;
+            }
+        }
+        if self.epoch_anchor_ms > 0 {
+            let delta_frames = first_frame.saturating_sub(self.epoch_anchor_frame);
+            let delta_ms = delta_frames.saturating_mul(1000) / u64::from(SAMPLE_RATE_HZ);
+            return self.epoch_anchor_ms.saturating_add(delta_ms);
+        }
+        0
     }
 
     pub fn checkpoint(&self) -> Result<(), ()> {
@@ -185,6 +248,15 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
         self.active_segment = segment;
         self.first_frame = first_frame;
         self.pcm_written = 0;
+        let seg_epoch = self.resolve_segment_epoch_ms(first_frame);
+        self.active_segment_epoch_ms = seg_epoch;
+        self.active_segment_time_persisted = false;
+        if seg_epoch > 0 {
+            let cfs = CanopusFs::new(self.ctx, self.fs);
+            if record_segment_time(&cfs, segment, seg_epoch).is_ok() {
+                self.active_segment_time_persisted = true;
+            }
+        }
         self.write_all_fd(&[0u8; 44])?;
         self.header_written = true;
         let _ = self.checkpoint();
@@ -194,6 +266,29 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
     fn append(&mut self, bytes: &[u8]) -> Result<usize, ()> {
         if self.fd < 0 {
             return Err(());
+        }
+        if self.header_written && self.pcm_written == 0 && self.active_segment > 0 {
+            let pending = self.pending_epoch_ms.replace(0);
+            let updated_epoch = if pending > 0 {
+                Some(pending)
+            } else if let Some(clock) = self.clock_fn.get() {
+                let now = clock();
+                if now > 0 && now != self.active_segment_epoch_ms {
+                    Some(now)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(epoch) = updated_epoch {
+                self.epoch_anchor_ms = epoch;
+                self.epoch_anchor_frame = self.first_frame;
+                self.active_segment_epoch_ms = epoch;
+                let cfs = CanopusFs::new(self.ctx, self.fs);
+                self.active_segment_time_persisted =
+                    record_segment_time(&cfs, self.active_segment, epoch).is_ok();
+            }
         }
         let n = unsafe {
             ((*self.fs).write)(self.ctx, self.fd, bytes.as_ptr().cast(), bytes.len() as u32)
@@ -233,6 +328,11 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
             }
         }
         let cfs = CanopusFs::new(self.ctx, self.fs);
+        if self.active_segment_epoch_ms > 0 && !self.active_segment_time_persisted {
+            if record_segment_time(&cfs, segment, self.active_segment_epoch_ms).is_ok() {
+                self.active_segment_time_persisted = true;
+            }
+        }
         record_sealed_segment(
             &cfs,
             &mut self.cursor,
@@ -485,6 +585,20 @@ impl<Q: SpaceQuery, O: FirmwareMicOps> CapturePipeline<CanopusFsSink<Q>, O> {
         rec.sink().checkpoint().map_err(|_| PipelineError::SinkIo)
     }
 
+    /// Updates the wall-clock UTC timestamp (ms) for the next opened segment
+    /// (e.g. when resuming after a sleep pause).
+    pub fn set_current_epoch_ms(&mut self, epoch_ms: u64) {
+        if let Some(rec) = self.recorder.as_ref() {
+            rec.sink().set_current_epoch_ms(epoch_ms);
+        }
+    }
+
+    /// Convenience helper combining `set_current_epoch_ms(epoch_ms)` and `resume_from_sleep()`.
+    pub fn resume_from_sleep_at(&mut self, epoch_ms: u64) -> Result<(), PipelineError> {
+        self.set_current_epoch_ms(epoch_ms);
+        self.resume_from_sleep()
+    }
+
     pub fn stop_and_finalize(&mut self, reason: u8) -> Result<(), PipelineError> {
         if self.recorder.is_none() && !self.mic.is_running() {
             return Err(PipelineError::NotRunning);
@@ -709,5 +823,425 @@ mod tests {
         assert_eq!(sink.sealed[0].1, 320);
         assert_eq!(sink.sealed[1].0, 2);
         assert_eq!(sink.sealed[1].1, 320);
+    }
+
+    // Host-side CanopusFsObj harness to test real CanopusFsSink + CapturePipeline + FsBackend.
+    struct HostCanopusFs {
+        files: std::cell::RefCell<std::collections::BTreeMap<std::string::String, Vec<u8>>>,
+        fds: std::cell::RefCell<std::collections::BTreeMap<i32, (std::string::String, usize)>>,
+        next_fd: std::cell::RefCell<i32>,
+    }
+
+    struct HostDirIter {
+        entries: Vec<std::string::String>,
+        idx: usize,
+    }
+
+    impl HostCanopusFs {
+        fn new() -> Self {
+            Self {
+                files: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+                fds: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+                next_fd: std::cell::RefCell::new(3),
+            }
+        }
+        unsafe fn from_ctx<'a>(ctx: *const ContextV1) -> &'a Self {
+            &*(ctx as *const Self)
+        }
+        unsafe fn cstr(path: *const core::ffi::c_char) -> std::string::String {
+            let mut len = 0usize;
+            while *path.add(len) != 0 {
+                len += 1;
+            }
+            let slice = core::slice::from_raw_parts(path.cast::<u8>(), len);
+            std::string::String::from_utf8_lossy(slice).into_owned()
+        }
+        unsafe extern "C" fn open(ctx: *const ContextV1, path: *const core::ffi::c_char, flags: u32) -> i32 {
+            let fs = Self::from_ctx(ctx);
+            let k = Self::cstr(path);
+            let mut files = fs.files.borrow_mut();
+            if !files.contains_key(&k) {
+                if flags & FS_CREATE == 0 {
+                    return -1;
+                }
+                files.insert(k.clone(), Vec::new());
+            } else if flags & FS_TRUNC != 0 {
+                files.get_mut(&k).unwrap().clear();
+            }
+            let mut nfd = fs.next_fd.borrow_mut();
+            let fd = *nfd;
+            *nfd += 1;
+            fs.fds.borrow_mut().insert(fd, (k, 0));
+            fd
+        }
+        unsafe extern "C" fn read(ctx: *const ContextV1, fd: i32, buf: *mut c_void, size: u32) -> i32 {
+            let fs = Self::from_ctx(ctx);
+            let mut fds = fs.fds.borrow_mut();
+            let Some((k, pos)) = fds.get_mut(&fd) else { return -1; };
+            let files = fs.files.borrow();
+            let Some(data) = files.get(k) else { return -1; };
+            if *pos >= data.len() {
+                return 0;
+            }
+            let n = (size as usize).min(data.len() - *pos);
+            core::ptr::copy_nonoverlapping(data.as_ptr().add(*pos), buf.cast::<u8>(), n);
+            *pos += n;
+            n as i32
+        }
+        unsafe extern "C" fn write(ctx: *const ContextV1, fd: i32, buf: *const c_void, size: u32) -> i32 {
+            let fs = Self::from_ctx(ctx);
+            let mut fds = fs.fds.borrow_mut();
+            let Some((k, pos)) = fds.get_mut(&fd) else { return -1; };
+            let mut files = fs.files.borrow_mut();
+            let Some(file) = files.get_mut(k) else { return -1; };
+            let slice = core::slice::from_raw_parts(buf.cast::<u8>(), size as usize);
+            if *pos + slice.len() > file.len() {
+                file.resize(*pos + slice.len(), 0);
+            }
+            file[*pos..*pos + slice.len()].copy_from_slice(slice);
+            *pos += slice.len();
+            slice.len() as i32
+        }
+        unsafe extern "C" fn seek(ctx: *const ContextV1, fd: i32, offset: i64, whence: i32) -> i64 {
+            let fs = Self::from_ctx(ctx);
+            let mut fds = fs.fds.borrow_mut();
+            let Some((_, pos)) = fds.get_mut(&fd) else { return -1; };
+            if whence != FS_SEEK_SET || offset < 0 {
+                return -1;
+            }
+            *pos = offset as usize;
+            offset
+        }
+        unsafe extern "C" fn tell(ctx: *const ContextV1, fd: i32) -> i64 {
+            let fs = Self::from_ctx(ctx);
+            fs.fds.borrow().get(&fd).map(|(_, p)| *p as i64).unwrap_or(-1)
+        }
+        unsafe extern "C" fn size(ctx: *const ContextV1, fd: i32) -> i64 {
+            let fs = Self::from_ctx(ctx);
+            let fds = fs.fds.borrow();
+            let Some((k, _)) = fds.get(&fd) else { return -1; };
+            fs.files.borrow().get(k).map(|v| v.len() as i64).unwrap_or(-1)
+        }
+        unsafe extern "C" fn sync(_: *const ContextV1, _: i32) -> i32 { 0 }
+        unsafe extern "C" fn close(ctx: *const ContextV1, fd: i32) -> i32 {
+            let fs = Self::from_ctx(ctx);
+            if fs.fds.borrow_mut().remove(&fd).is_some() { 0 } else { -1 }
+        }
+        unsafe extern "C" fn remove(ctx: *const ContextV1, path: *const core::ffi::c_char) -> i32 {
+            let fs = Self::from_ctx(ctx);
+            if fs.files.borrow_mut().remove(&Self::cstr(path)).is_some() { 0 } else { -1 }
+        }
+        unsafe extern "C" fn rename(ctx: *const ContextV1, old: *const core::ffi::c_char, new: *const core::ffi::c_char) -> i32 {
+            let fs = Self::from_ctx(ctx);
+            let mut files = fs.files.borrow_mut();
+            let Some(data) = files.remove(&Self::cstr(old)) else { return -1; };
+            files.insert(Self::cstr(new), data);
+            0
+        }
+        unsafe extern "C" fn stat(_: *const ContextV1, _: *const core::ffi::c_char, _: *mut CanopusFsStat) -> i32 { -1 }
+        unsafe extern "C" fn exists(ctx: *const ContextV1, path: *const core::ffi::c_char) -> i32 {
+            let fs = Self::from_ctx(ctx);
+            i32::from(fs.files.borrow().contains_key(&Self::cstr(path)))
+        }
+        unsafe extern "C" fn mkdir(_: *const ContextV1, _: *const core::ffi::c_char) -> i32 { -1 }
+        unsafe extern "C" fn opendir(ctx: *const ContextV1, _: *const core::ffi::c_char) -> *mut c_void {
+            let fs = Self::from_ctx(ctx);
+            let entries: Vec<std::string::String> = fs.files.borrow().keys().cloned().collect();
+            std::boxed::Box::into_raw(std::boxed::Box::new(HostDirIter { entries, idx: 0 })).cast()
+        }
+        unsafe extern "C" fn readdir(_: *const ContextV1, dir: *mut c_void, out: *mut CanopusFsDirent) -> i32 {
+            let it = &mut *(dir as *mut HostDirIter);
+            if it.idx >= it.entries.len() {
+                return 1; // Canopus FS v1: >0 = EOF
+            }
+            let name = it.entries[it.idx].as_bytes();
+            it.idx += 1;
+            let ent = &mut *out;
+            ent.name = [0u8; 64];
+            let n = name.len().min(63);
+            ent.name[..n].copy_from_slice(&name[..n]);
+            ent.is_dir = 0;
+            0 // Canopus FS v1: 0 = entry read
+        }
+        unsafe extern "C" fn closedir(_: *const ContextV1, dir: *mut c_void) -> i32 {
+            let _ = std::boxed::Box::from_raw(dir as *mut HostDirIter);
+            0
+        }
+        unsafe extern "C" fn read_all(_: *const ContextV1, _: *const core::ffi::c_char, _: *mut c_void, _: u32) -> i32 { -1 }
+        unsafe extern "C" fn write_all(_: *const ContextV1, _: *const core::ffi::c_char, _: *const c_void, _: u32) -> i32 { -1 }
+        unsafe extern "C" fn get_data_path(_: *const ContextV1, _: *mut core::ffi::c_char, _: u32) -> i32 { -1 }
+        unsafe extern "C" fn rmdir(_: *const ContextV1, _: *const core::ffi::c_char) -> i32 { -1 }
+
+        fn vtable() -> CanopusFsObj {
+            CanopusFsObj {
+                open: Self::open,
+                read: Self::read,
+                write: Self::write,
+                seek: Self::seek,
+                tell: Self::tell,
+                size: Self::size,
+                sync: Self::sync,
+                close: Self::close,
+                remove: Self::remove,
+                rename: Self::rename,
+                stat: Self::stat,
+                exists: Self::exists,
+                mkdir: Self::mkdir,
+                opendir: Self::opendir,
+                readdir: Self::readdir,
+                closedir: Self::closedir,
+                read_all: Self::read_all,
+                write_all: Self::write_all,
+                get_data_path: Self::get_data_path,
+                rmdir: Self::rmdir,
+            }
+        }
+    }
+
+    struct FixedSpace(u64);
+    impl SpaceQuery for FixedSpace {
+        fn query_data_space(&self) -> Option<crate::fs_space::SpaceReport> {
+            Some(crate::fs_space::SpaceReport {
+                block_size: 4096,
+                total_bytes: self.0,
+                free_bytes: self.0,
+                avail_bytes: self.0,
+            })
+        }
+    }
+
+    #[test]
+    fn canopus_sink_multi_session_rotation_and_sleep_wall_clock_timestamps() {
+        use crate::sender::{Backend, Entry, FsBackend, SnapshotStore};
+        use crate::storage::{pending_wav_count, CanopusFs};
+
+        let _g = lock_mic();
+        let host_fs = HostCanopusFs::new();
+        let vtable = HostCanopusFs::vtable();
+        let ctx = (&host_fs as *const HostCanopusFs).cast::<ContextV1>();
+        let fs_ptr = &vtable as *const CanopusFsObj;
+        let cfs = CanopusFs::new(ctx, fs_ptr);
+
+        let mut pipe = CapturePipeline::new(MicCapture::with_ops(FakeMicOps), DEFAULT_RESERVE_BYTES);
+        let t0 = 1_700_000_000_000u64;
+        let t_wake = t0 + 21_600_000; // +6 hours sleep jump
+        let t_s2 = t_wake + 60_000;
+
+        // Session 1: record seg 1 at t0, pause for sleep, resume at t_wake, record seg 2, stop & finalize.
+        let sid1 = [0x11u8; 16];
+        let sink1 = CanopusFsSink::new_with_epoch(ctx, fs_ptr, FixedSpace(32 * 1024 * 1024), sid1, t0).unwrap();
+        pipe.start(sink1).unwrap();
+
+        let mut raw = [0u8; 640];
+        for i in 0..320 {
+            let s = (i as u16).to_le_bytes();
+            raw[2 * i] = s[0];
+            raw[2 * i + 1] = s[1];
+        }
+        unsafe { af_capture_callback(raw.as_mut_ptr(), 640); }
+        pipe.poll_drain().unwrap();
+        pipe.pause_for_sleep().unwrap();
+
+        pipe.resume_from_sleep_at(t_wake).unwrap();
+        unsafe { af_capture_callback(raw.as_mut_ptr(), 640); }
+        pipe.poll_drain().unwrap();
+        pipe.stop_and_finalize(REASON_NORMAL).unwrap();
+
+        // Active flat filenames must be preserved for Session 1 before rotation.
+        assert!(cfs.exists(b"1.wav\0"));
+        assert!(cfs.exists(b"2.wav\0"));
+        assert!(cfs.exists(b"idx_1.bin\0"));
+        assert!(cfs.exists(b"seg_times.bin\0"));
+        assert_eq!(pending_wav_count(&cfs), 2);
+
+        // Session 2 starts while Session 1 is STILL unsynced (previously failed with SessionMismatch!).
+        let sid2 = [0x22u8; 16];
+        let sink2 = CanopusFsSink::new_with_epoch(ctx, fs_ptr, FixedSpace(32 * 1024 * 1024), sid2, t_s2).unwrap();
+        pipe.start(sink2).unwrap();
+        unsafe { af_capture_callback(raw.as_mut_ptr(), 640); }
+        pipe.poll_drain().unwrap();
+        pipe.stop_and_finalize(REASON_NORMAL).unwrap();
+
+        // Session 1 rotated to archive slot 1; Session 2 uses active flat filenames.
+        assert!(cfs.exists(b"a1_1.wav\0"));
+        assert!(cfs.exists(b"a1_2.wav\0"));
+        assert!(cfs.exists(b"a1_idx_1.bin\0"));
+        assert!(cfs.exists(b"a1_times.bin\0"));
+        assert!(cfs.exists(b"1.wav\0"));
+        assert!(cfs.exists(b"idx_1.bin\0"));
+        assert_eq!(pending_wav_count(&cfs), 3);
+
+        // FsBackend lists oldest-first across archive slot 1 + active session with real wall-clock timestamps.
+        let mut store = SnapshotStore::new();
+        let peer = crate::consent::Identity { device: [1; 16], plugin: [2; 16], pairing_generation: 1 };
+        let mut backend = FsBackend::new(&mut store, &cfs, true, 1, 1000, Some(peer), (0, 0))
+            .with_auto_reclaim(true);
+        backend.refresh_snapshot().unwrap();
+        let empty = Entry { id: [0; 16], session: [0; 16], seq: 0, start_ms: 0, duration_ms: 0, bytes: 0, interrupted: false };
+        let mut page = [empty; 4];
+        let (cnt, next) = backend.list(0, &mut page).unwrap();
+        assert_eq!(cnt, 3);
+        assert_eq!(next, 0);
+        assert_eq!((page[0].session, page[0].seq, page[0].start_ms), (sid1, 1, t0));
+        assert_eq!((page[1].session, page[1].seq, page[1].start_ms), (sid1, 2, t_wake));
+        assert_eq!((page[2].session, page[2].seq, page[2].start_ms), (sid2, 1, t_s2));
+
+        // Commit both archived segments -> archive slot 1 cleans up completely!
+        for e in &page[..2] {
+            let (hash, mlen) = backend.manifest_info(&e.id).unwrap();
+            let mut mbuf = [0u8; 256];
+            let got = backend.manifest_read(&e.id, &hash, 0, &mut mbuf).unwrap();
+            assert_eq!(got, mlen as usize);
+            // Verify real start_ms is encoded inside CBOR manifest bytes as well.
+            let expected_ts_be = e.start_ms.to_be_bytes();
+            assert!(mbuf[..got].windows(8).any(|w| w == expected_ts_be));
+            let mut wav_head = [0u8; 4];
+            assert_eq!(backend.read_sealed(&e.id, &hash, 1, 0, &mut wav_head).unwrap(), 4);
+            assert_eq!(&wav_head, b"RIFF");
+            backend.commit(&e.id, &hash).unwrap();
+        }
+        assert!(!cfs.exists(b"a1_1.wav\0"));
+        assert!(!cfs.exists(b"a1_2.wav\0"));
+        assert!(!cfs.exists(b"a1_idx_1.bin\0"));
+        assert!(!cfs.exists(b"a1_idx_2.bin\0"));
+        assert!(!cfs.exists(b"a1_idx_3.bin\0"));
+        assert!(!cfs.exists(b"a1_times.bin\0"));
+        assert_eq!(pending_wav_count(&cfs), 1);
+
+        // Commit active Session 2 segment -> pending count reaches 0.
+        let (h2, _) = backend.manifest_info(&page[2].id).unwrap();
+        backend.commit(&page[2].id, &h2).unwrap();
+        assert!(!cfs.exists(b"1.wav\0"));
+        assert_eq!(pending_wav_count(&cfs), 0);
+
+        // Session 3 starts when Session 2 has 0 WAVs left -> removes old idx without creating archive slot.
+        let sid3 = [0x33u8; 16];
+        let sink3 = CanopusFsSink::new_with_epoch(ctx, fs_ptr, FixedSpace(32 * 1024 * 1024), sid3, t_s2 + 10_000).unwrap();
+        assert!(!cfs.exists(b"a1_idx_1.bin\0"));
+        assert!(!cfs.exists(b"a2_idx_1.bin\0"));
+        pipe.start(sink3).unwrap();
+        unsafe { af_capture_callback(raw.as_mut_ptr(), 640); }
+        pipe.poll_drain().unwrap();
+        pipe.stop_and_finalize(REASON_NORMAL).unwrap();
+        assert!(cfs.exists(b"1.wav\0"));
+        assert_eq!(pending_wav_count(&cfs), 1);
+    }
+
+    #[test]
+    fn canopus_sink_with_clock_callback_records_dynamic_segment_timestamps() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use crate::storage::{load_segment_times, CanopusFs};
+
+        static TEST_CLOCK: AtomicU64 = AtomicU64::new(0);
+        fn read_clock() -> u64 {
+            TEST_CLOCK.load(Ordering::Acquire)
+        }
+
+        let _g = lock_mic();
+        let host_fs = HostCanopusFs::new();
+        let vtable = HostCanopusFs::vtable();
+        let ctx = (&host_fs as *const HostCanopusFs).cast::<ContextV1>();
+        let fs_ptr = &vtable as *const CanopusFsObj;
+        let cfs = CanopusFs::new(ctx, fs_ptr);
+
+        TEST_CLOCK.store(1_710_000_000_000, Ordering::Release);
+        let mut pipe = CapturePipeline::new(MicCapture::with_ops(FakeMicOps), DEFAULT_RESERVE_BYTES);
+        let sink = CanopusFsSink::new(ctx, fs_ptr, FixedSpace(32 * 1024 * 1024), [0x44; 16])
+            .unwrap()
+            .with_clock(read_clock);
+        pipe.start(sink).unwrap();
+
+        let raw = [0u8; 640];
+        unsafe { af_capture_callback(raw.as_ptr().cast_mut(), 640); }
+        pipe.poll_drain().unwrap();
+        pipe.pause_for_sleep().unwrap();
+
+        TEST_CLOCK.store(1_710_003_600_000, Ordering::Release);
+        pipe.resume_from_sleep().unwrap();
+        unsafe { af_capture_callback(raw.as_ptr().cast_mut(), 640); }
+        pipe.poll_drain().unwrap();
+        pipe.stop_and_finalize(REASON_NORMAL).unwrap();
+
+        let mut times = [(1u64, 0u64), (2u64, 0u64)];
+        load_segment_times(&cfs, 0, &mut times);
+        assert_eq!(times[0].1, 1_710_000_000_000);
+        assert_eq!(times[1].1, 1_710_003_600_000);
+    }
+
+    #[test]
+    fn canopus_sink_with_clock_updates_empty_open_segment_and_handles_concurrent_reclaim() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use crate::sender::{Backend, Entry, FsBackend, SnapshotStore};
+        use crate::storage::{load_segment_times, pending_wav_count, CanopusFs};
+
+        static EMPTY_SEG_CLOCK: AtomicU64 = AtomicU64::new(0);
+        fn read_clock2() -> u64 {
+            EMPTY_SEG_CLOCK.load(Ordering::Acquire)
+        }
+
+        let _g = lock_mic();
+        let host_fs = HostCanopusFs::new();
+        let vtable = HostCanopusFs::vtable();
+        let ctx = (&host_fs as *const HostCanopusFs).cast::<ContextV1>();
+        let fs_ptr = &vtable as *const CanopusFsObj;
+        let cfs = CanopusFs::new(ctx, fs_ptr);
+
+        // 1. Start at T0 (opens empty segment 1), pause BEFORE any PCM arrives, sleep +6h, resume, then write PCM.
+        let t0 = 1_715_000_000_000u64;
+        let t_wake = t0 + 21_600_000;
+        EMPTY_SEG_CLOCK.store(t0, Ordering::Release);
+        let mut pipe = CapturePipeline::new(MicCapture::with_ops(FakeMicOps), DEFAULT_RESERVE_BYTES);
+        let sink = CanopusFsSink::new(ctx, fs_ptr, FixedSpace(32 * 1024 * 1024), [0x66; 16])
+            .unwrap()
+            .with_clock(read_clock2);
+        pipe.start(sink).unwrap();
+        pipe.pause_for_sleep().unwrap();
+
+        EMPTY_SEG_CLOCK.store(t_wake, Ordering::Release);
+        pipe.resume_from_sleep().unwrap();
+
+        let raw = [0x12u8; 640];
+        unsafe { af_capture_callback(raw.as_ptr().cast_mut(), 640); }
+        pipe.poll_drain().unwrap();
+        pipe.pause_for_sleep().unwrap(); // seals segment 1
+
+        // 2. While session is STILL active, FsBackend syncs & auto-reclaims 1.wav!
+        assert!(cfs.exists(b"1.wav\0"));
+        let mut store = SnapshotStore::new();
+        let peer = crate::consent::Identity { device: [1; 16], plugin: [2; 16], pairing_generation: 1 };
+        let mut backend = FsBackend::new(&mut store, &cfs, true, 1, 1000, Some(peer), (0, 0))
+            .with_auto_reclaim(true);
+        backend.refresh_snapshot().unwrap();
+        let empty = Entry { id: [0; 16], session: [0; 16], seq: 0, start_ms: 0, duration_ms: 0, bytes: 0, interrupted: false };
+        let mut page = [empty; 4];
+        let (cnt, _) = backend.list(0, &mut page).unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(page[0].start_ms, t_wake);
+        let (h1, _) = backend.manifest_info(&page[0].id).unwrap();
+        backend.commit(&page[0].id, &h1).unwrap();
+        assert!(!cfs.exists(b"1.wav\0"));
+
+        // 3. Recording continues into segment 2 and finalizes cleanly even though 1.wav was deleted!
+        let t_seg2 = t_wake + 60_000;
+        EMPTY_SEG_CLOCK.store(t_seg2, Ordering::Release);
+        pipe.resume_from_sleep().unwrap();
+        unsafe { af_capture_callback(raw.as_ptr().cast_mut(), 640); }
+        pipe.poll_drain().unwrap();
+        pipe.stop_and_finalize(REASON_NORMAL).unwrap();
+
+        assert!(cfs.exists(b"2.wav\0"));
+        assert_eq!(pending_wav_count(&cfs), 1);
+
+        let mut times = [(1u64, 0u64), (2u64, 0u64)];
+        load_segment_times(&cfs, 0, &mut times);
+        assert_eq!(times[0].1, t_wake);
+        assert_eq!(times[1].1, t_seg2);
+
+        // FsBackend skips reclaimed 1.wav and lists only 2.wav with real timestamp t_seg2.
+        backend.refresh_snapshot().unwrap();
+        let (cnt2, _) = backend.list(0, &mut page).unwrap();
+        assert_eq!(cnt2, 1);
+        assert_eq!(page[0].seq, 2);
+        assert_eq!(page[0].start_ms, t_seg2);
     }
 }

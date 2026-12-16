@@ -1,12 +1,14 @@
 use serde::Deserialize;
 
 use crate::astrobox::psys_host_v4::ui;
+use crate::persist;
 use crate::sync;
 use crate::view::{Kind, On, View};
 
 const EV_REFRESH: &str = "action:devices.refresh";
 const EV_DEVICE: &str = "input:device";
 const EV_SYNC: &str = "action:sync.start";
+const EV_AUTO_SYNC: &str = "action:sync.auto_toggle";
 const EV_EXPORT_ALL: &str = "action:export.all";
 const EV_EXPORT_SEG_PREFIX: &str = "action:export.seg.";
 
@@ -38,15 +40,16 @@ pub async fn on_event(event_id: &str, payload: &str) {
         }
         EV_DEVICE => {
             if let Some(addr) = parsed.value {
-                sync::with_state(|s| {
-                    s.selected_addr = addr;
-                    s.watch_entries.clear();
-                });
+                sync::select_device(addr);
                 rerender();
             }
         }
         EV_SYNC => {
             sync::start_sync().await;
+            rerender();
+        }
+        EV_AUTO_SYNC => {
+            sync::toggle_auto_sync();
             rerender();
         }
         EV_EXPORT_ALL => {
@@ -79,6 +82,11 @@ fn hex_16(id: &[u8; 16]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn format_segment_line(seq: u64, start_ms: u64, duration_ms: u64, bytes: u64) -> String {
+    let ts = persist::format_epoch_ms(start_ms);
+    format!("#{seq}  {ts}  {:.1}s  {bytes} B", duration_ms as f64 / 1000.0)
+}
+
 fn build_page() -> View {
     let downloaded = sync::downloaded_segments();
     let (
@@ -88,6 +96,7 @@ fn build_page() -> View {
         status,
         last_error,
         syncing,
+        auto_sync,
         current_seq,
         done_bytes,
         total_bytes,
@@ -99,6 +108,7 @@ fn build_page() -> View {
             s.status.clone(),
             s.last_error.clone(),
             s.syncing,
+            s.auto_sync,
             s.current_seq,
             s.current_bytes_done,
             s.current_bytes_total,
@@ -119,11 +129,18 @@ fn build_page() -> View {
         }
     }
 
-    let sync_btn = if syncing || selected_addr.is_empty() {
+    let sync_btn = if syncing {
         View::button("Syncing...", EV_SYNC).disabled()
+    } else if selected_addr.is_empty() {
+        View::button("Sync from Watch", EV_SYNC).disabled()
     } else {
         View::button("Sync from Watch", EV_SYNC)
     };
+
+    let auto_sync_btn = View::button(
+        if auto_sync { "Auto-Sync: ON" } else { "Auto-Sync: OFF" },
+        EV_AUTO_SYNC,
+    );
 
     let export_all_btn = if downloaded.is_empty() {
         View::button("Export Stitched WAV", EV_EXPORT_ALL).disabled()
@@ -157,7 +174,13 @@ fn build_page() -> View {
                             .child(device_select)
                             .child(View::button("Refresh", EV_REFRESH)),
                     )
-                    .child(View::row().gap(8).child(sync_btn).child(export_all_btn)),
+                    .child(
+                        View::row()
+                            .gap(8)
+                            .child(sync_btn)
+                            .child(auto_sync_btn)
+                            .child(export_all_btn),
+                    ),
             ),
         );
 
@@ -181,53 +204,73 @@ fn build_page() -> View {
 
     root = root.child(View::separator());
 
-    if watch_entries.is_empty() && downloaded.is_empty() {
+    let unsynced_watch: Vec<_> = watch_entries
+        .iter()
+        .filter(|e| !sync::has_downloaded(&e.id))
+        .collect();
+
+    if unsynced_watch.is_empty() && downloaded.is_empty() {
         root = root.child(View::p("No recordings loaded yet. Click Sync from Watch.").font_size(13));
-    } else if !watch_entries.is_empty() {
-        root = root.child(View::p(format!("Recordings ({})", watch_entries.len())).font_size(15));
-        for e in &watch_entries {
-            let is_dl = sync::has_downloaded(&e.id);
-            let badge_txt = if is_dl { "Downloaded" } else { "On Watch" };
-            let mut row = View::row()
-                .align_center()
-                .gap(8)
-                .padding_y(4)
-                .child(View::span(format!(
-                    "#{}  {:.1}s  {} B",
-                    e.seq,
-                    e.duration_ms as f64 / 1000.0,
-                    e.bytes
-                )))
-                .child(View::badge(badge_txt));
-            if is_dl {
-                row = row.child(View::button(
-                    "Export WAV",
-                    format!("{EV_EXPORT_SEG_PREFIX}{}", hex_16(&e.id)),
-                ));
-            }
-            root = root.child(row);
-        }
     } else {
-        root = root.child(View::p(format!("Downloaded Segments ({})", downloaded.len())).font_size(15));
-        for s in &downloaded {
-            root = root.child(
-                View::row()
-                    .align_center()
-                    .gap(8)
-                    .padding_y(4)
-                    .child(View::span(format!(
-                        "#{}  {:.1}s  {} B",
-                        s.seq,
-                        s.duration_ms as f64 / 1000.0,
-                        s.wav_bytes.len()
-                    )))
-                    .child(View::button(
-                        "Export WAV",
-                        format!("{EV_EXPORT_SEG_PREFIX}{}", hex_16(&s.id)),
-                    )),
-            );
+        if !unsynced_watch.is_empty() {
+            root = root.child(View::p(format!("On Watch ({})", unsynced_watch.len())).font_size(15));
+            for e in &unsynced_watch {
+                root = root.child(
+                    View::row()
+                        .align_center()
+                        .gap(8)
+                        .padding_y(4)
+                        .child(View::span(format_segment_line(
+                            e.seq,
+                            e.start_ms,
+                            e.duration_ms,
+                            e.bytes,
+                        )))
+                        .child(View::badge("On Watch")),
+                );
+            }
+        }
+        if !downloaded.is_empty() {
+            root = root.child(View::p(format!("Downloaded Segments ({})", downloaded.len())).font_size(15));
+            for s in &downloaded {
+                root = root.child(
+                    View::row()
+                        .align_center()
+                        .gap(8)
+                        .padding_y(4)
+                        .child(View::span(format_segment_line(
+                            s.seq,
+                            s.start_ms,
+                            s.duration_ms,
+                            s.wav_bytes.len() as u64,
+                        )))
+                        .child(View::badge("Downloaded"))
+                        .child(View::button(
+                            "Export WAV",
+                            format!("{EV_EXPORT_SEG_PREFIX}{}", hex_16(&s.id)),
+                        )),
+                );
+            }
         }
     }
 
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_segment_line_displays_utc_and_relative_timestamps() {
+        let dec_2026 = (20_803u64 * 86_400 + 20 * 3_600 + 15 * 60 + 30) * 1_000;
+        assert_eq!(
+            format_segment_line(1, dec_2026, 8_190, 262_144),
+            "#1  2026-12-16 20:15:30  8.2s  262144 B"
+        );
+        assert_eq!(
+            format_segment_line(2, 8_190, 8_190, 262_144),
+            "#2  +00:08  8.2s  262144 B"
+        );
+    }
 }
