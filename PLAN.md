@@ -4,7 +4,8 @@
 
 Use only Q66CN 4.100.179, isolated Mirage storage and synthetic audio. See [current evidence](q66-test/q66cn-179/RESULT.md) and [handoff](HANDOFF.md). Older sections record earlier milestones.
 
-- [x] Review the core, watch and AstroBox code and test the recording, recovery and transfer fixes. Host tests passed for core (52), watch (106) and plugin (77).
+- [x] Review the core, watch and AstroBox code and test the recording, recovery and transfer fixes. Host tests passed for core (52), watch (116) and plugin (77).
+- [x] Preserve contiguous index records after interrupted cleanup. Reject ambiguous session IDs and failed timestamp reads before publishing a watch snapshot.
 - [x] Reject duplicate object IDs across LIST pages before starting a transfer. Retry on the same transport after the invalid list is corrected.
 - [x] Reproduce and fix conflicting recovery files, unindexed active WAVs, expired grants on a bound transport and an incomplete inventory after directory sync retry.
 - [x] Exercise manual recording, archive rotation, preferences, corrupt startup files and denial of export in the production module on Mirage. Test low space and injected sleep/wake separately with probes.

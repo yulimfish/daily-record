@@ -1221,42 +1221,9 @@ pub fn cleanup_archive_slot_if_empty<F: FsOps>(fs: &F, slot: u32) {
         }
         let mut times_path = [0u8; 32];
         let tn = format_archive_times_name(slot, &mut times_path);
-        if fs.exists(&times_path[..tn]) {
-            let _ = fs.remove(&times_path[..tn]);
-        }
-        loop {
-            let mut batch = [0u64; 32];
-            let mut count = 0usize;
-            if fs
-                .for_each_file(&mut |name| {
-                    if let Some((s, seq)) = parse_archive_index_filename(name) {
-                        if s == slot {
-                            batch[count] = seq;
-                            count += 1;
-                            if count >= batch.len() {
-                                return false;
-                            }
-                        }
-                    }
-                    true
-                })
-                .is_err()
-                || count == 0
-            {
-                break;
-            }
-            let mut removed_any = false;
-            let mut idx_path = [0u8; 48];
-            for &seq in &batch[..count] {
-                let n = format_archive_index_name(slot, seq, b".bin", &mut idx_path);
-                if fs.remove(&idx_path[..n]).is_ok() {
-                    removed_any = true;
-                }
-            }
-            if !removed_any {
-                break;
-            }
-        }
+        if fs.exists(&times_path[..tn]) && fs.remove(&times_path[..tn]).is_err() { return; }
+        // A failed cleanup leaves an enumerable prefix for the next LIST.
+        let _ = remove_index_tail(fs, slot);
         return;
     }
 
@@ -1284,9 +1251,9 @@ pub fn cleanup_archive_slot_if_empty<F: FsOps>(fs: &F, slot: u32) {
     if fs.exists(&times_path[..tn]) {
         let _ = fs.remove(&times_path[..tn]);
     }
-    for k in 1..=max_seq {
+    for k in (1..=max_seq).rev() {
         let n = format_archive_index_name(slot, k, b".bin", &mut a_idx);
-        let _ = fs.remove(&a_idx[..n]);
+        if fs.remove(&a_idx[..n]).is_err() { return; }
     }
 }
 
@@ -1490,7 +1457,7 @@ pub fn rotate_previous_session<F: FsOps>(fs: &F) -> Result<(), StorageError> {
             fs.remove(ROTATE_TMP).map_err(|_| StorageError::Io)?;
         } else {
             // 0 active .wav files remain: cleanly remove all old active idx_*.bin and seg_times.bin.
-            remove_all_active_index_bins(fs)?;
+            remove_index_tail(fs, 0)?;
             if fs.exists(SEG_TIMES_FILE) {
                 fs.remove(SEG_TIMES_FILE).map_err(|_| StorageError::Io)?;
             }
@@ -1522,7 +1489,7 @@ pub fn rotate_previous_session<F: FsOps>(fs: &F) -> Result<(), StorageError> {
             move_active_to_archive_slot(fs, slot)?;
             fs.remove(ROTATE_TMP).map_err(|_| StorageError::Io)?;
         } else {
-            for k in 1..=max_seq {
+            for k in (1..=max_seq).rev() {
                 let n = format_index_name(k, b".bin", &mut idx_p);
                 fs.remove(&idx_p[..n]).map_err(|_| StorageError::Io)?;
             }
@@ -1545,37 +1512,36 @@ pub fn rotate_previous_session<F: FsOps>(fs: &F) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn remove_all_active_index_bins<F: FsOps>(fs: &F) -> Result<(), StorageError> {
+// Only called after confirming no WAVs remain. Delete highest sequence first,
+// stopping at the first failure. Re-scan at gaps instead of probing a sparse range.
+fn remove_index_tail<F: FsOps>(fs: &F, slot: u32) -> Result<(), StorageError> {
     loop {
-        let mut batch = [0u64; 32];
-        let mut count = 0usize;
+        let mut highest = 0;
         fs.for_each_file(&mut |name| {
-                if let Some(seq) = parse_index_filename(name) {
-                    batch[count] = seq;
-                    count += 1;
-                    if count >= batch.len() {
-                        return false;
-                    }
-                }
-                true
-            })
-            .map_err(|_| StorageError::Io)?;
-        if count == 0 {
-            break;
-        }
-        let mut removed_any = false;
-        let mut idx_p = [0u8; 32];
-        for &seq in &batch[..count] {
-            let n = format_index_name(seq, b".bin", &mut idx_p);
-            if fs.remove(&idx_p[..n]).is_ok() {
-                removed_any = true;
-            }
-        }
-        if !removed_any {
-            return Err(StorageError::Io);
+            let seq = if slot == 0 {
+                parse_index_filename(name)
+            } else {
+                parse_archive_index_filename(name).filter(|&(s, _)| s == slot).map(|(_, n)| n)
+            };
+            highest = highest.max(seq.unwrap_or(0));
+            true
+        }).map_err(|_| StorageError::Io)?;
+        if highest == 0 { return Ok(()); }
+        let mut active = [0; 32];
+        let mut archive = [0; 48];
+        for seq in (1..=highest).rev() {
+            let path = if slot == 0 {
+                let n = format_index_name(seq, b".bin", &mut active);
+                &active[..n]
+            } else {
+                let n = format_archive_index_name(slot, seq, b".bin", &mut archive);
+                &archive[..n]
+            };
+            if seq != highest && !fs.exists(path) { break; }
+            fs.remove(path).map_err(|_| StorageError::Io)?;
+            if seq == 1 { return Ok(()); }
         }
     }
-    Ok(())
 }
 
 fn remove_active_tmp_files<F: FsOps>(fs: &F) {
@@ -1628,6 +1594,32 @@ fn remove_active_tmp_files<F: FsOps>(fs: &F) {
     }
 }
 
+// Ignore only a torn trailing record. A short read within the file must not
+// replace earlier timestamps or change a previously advertised manifest.
+fn stream_segment_times<F: FsOps>(fs: &F, path: &[u8], mut visit: impl FnMut(&[u8]) -> Result<(), ()>) -> Result<(), ()> {
+    if !fs.exists(path) { return Ok(()); }
+    let fd = fs.open(path, FS_READ)?;
+    let result = (|| {
+        let size = fs.size(fd)?;
+        let mut remaining = size - size % SEG_TIME_RECORD_SIZE as u64;
+        let mut buf = [0u8; SEG_TIME_RECORD_SIZE * 16];
+        while remaining != 0 {
+            let len = remaining.min(buf.len() as u64) as usize;
+            let mut off = 0;
+            while off < len {
+                let n = fs.read(fd, &mut buf[off..len])?;
+                if n == 0 || n > len - off { return Err(()); }
+                off += n;
+            }
+            visit(&buf[..len])?;
+            remaining -= len as u64;
+        }
+        Ok(())
+    })();
+    fs.close(fd)?;
+    result
+}
+
 /// Appends a 12-byte `[u32 seg_le, u64 epoch_ms_le]` wall-clock record to `seg_times.bin` and syncs.
 /// Uses atomic copy-to-tmp + rename (`seg_times.tmp` -> `seg_times.bin`) because Canopus
 /// `sup_file_open` unconditionally passes `O_TRUNC` on every `FS_WRITE` open (even without
@@ -1648,34 +1640,7 @@ pub fn record_segment_time<F: FsOps>(
         .open(SEG_TIMES_TMP, FS_CREATE | FS_WRITE | FS_TRUNC)
         .map_err(|_| StorageError::Io)?;
     let res = (|| -> Result<(), ()> {
-        if fs.exists(SEG_TIMES_FILE) {
-            let in_fd = fs.open(SEG_TIMES_FILE, FS_READ)?;
-            let copy_res = (|| -> Result<(), ()> {
-                let mut buf = [0u8; SEG_TIME_RECORD_SIZE * 16]; // 192 bytes on stack
-                let mut carry = 0usize;
-                loop {
-                    let n = fs.read(in_fd, &mut buf[carry..])?;
-                    if n == 0 {
-                        break;
-                    }
-                    if n > buf.len() - carry {
-                        return Err(());
-                    }
-                    let total = carry + n;
-                    let full_bytes = (total / SEG_TIME_RECORD_SIZE) * SEG_TIME_RECORD_SIZE;
-                    if full_bytes > 0 {
-                        write_all_fd(fs, out_fd, &buf[..full_bytes])?;
-                    }
-                    carry = total - full_bytes;
-                    if carry > 0 {
-                        buf.copy_within(full_bytes..total, 0);
-                    }
-                }
-                Ok(())
-            })();
-            let _ = fs.close(in_fd);
-            copy_res?;
-        }
+        stream_segment_times(fs, SEG_TIMES_FILE, |chunk| write_all_fd(fs, out_fd, chunk))?;
         let mut rec = [0u8; SEG_TIME_RECORD_SIZE];
         rec[0..4].copy_from_slice(&segment.to_le_bytes());
         rec[4..12].copy_from_slice(&epoch_ms.to_le_bytes());
@@ -1697,9 +1662,9 @@ pub fn record_segment_time<F: FsOps>(
 /// Streams `seg_times.bin` (if `archive_slot == 0`) or `a<slot>_times.bin` (`archive_slot > 0`)
 /// using a fixed stack buffer (zero heap) and updates matching `(seg_ordinal, start_ms)` pairs
 /// whenever a non-zero wall-clock `epoch_ms` was recorded. Later records for the same segment win.
-pub fn load_segment_times<F: FsOps>(fs: &F, archive_slot: u32, targets: &mut [(u64, u64)]) {
+pub fn load_segment_times<F: FsOps>(fs: &F, archive_slot: u32, targets: &mut [(u64, u64)]) -> Result<(), ()> {
     if targets.is_empty() {
-        return;
+        return Ok(());
     }
     let mut path_buf = [0u8; 32];
     let path: &[u8] = if archive_slot == 0 {
@@ -1708,36 +1673,10 @@ pub fn load_segment_times<F: FsOps>(fs: &F, archive_slot: u32, targets: &mut [(u
         let n = format_archive_times_name(archive_slot, &mut path_buf);
         &path_buf[..n]
     };
-    if !fs.exists(path) {
-        return;
-    }
-    let Ok(fd) = fs.open(path, FS_READ) else {
-        return;
-    };
-    let mut buf = [0u8; SEG_TIME_RECORD_SIZE * 16]; // 192 bytes on stack
-    let mut carry = 0usize;
-    loop {
-        let Ok(n) = fs.read(fd, &mut buf[carry..]) else {
-            break;
-        };
-        if n == 0 || n > buf.len() - carry {
-            break;
-        }
-        let total = carry + n;
-        let full_bytes = (total / SEG_TIME_RECORD_SIZE) * SEG_TIME_RECORD_SIZE;
-        let mut off = 0usize;
-        while off < full_bytes {
-            let seg = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-            let epoch_ms = u64::from_le_bytes([
-                buf[off + 4],
-                buf[off + 5],
-                buf[off + 6],
-                buf[off + 7],
-                buf[off + 8],
-                buf[off + 9],
-                buf[off + 10],
-                buf[off + 11],
-            ]);
+    stream_segment_times(fs, path, |chunk| {
+        for record in chunk.chunks_exact(SEG_TIME_RECORD_SIZE) {
+            let seg = u32::from_le_bytes(record[..4].try_into().map_err(|_| ())?);
+            let epoch_ms = u64::from_le_bytes(record[4..].try_into().map_err(|_| ())?);
             if seg > 0 && epoch_ms > 0 {
                 let seg_u64 = u64::from(seg);
                 for target in targets.iter_mut() {
@@ -1746,14 +1685,9 @@ pub fn load_segment_times<F: FsOps>(fs: &F, archive_slot: u32, targets: &mut [(u
                     }
                 }
             }
-            off += SEG_TIME_RECORD_SIZE;
         }
-        carry = total - full_bytes;
-        if carry > 0 {
-            buf.copy_within(full_bytes..total, 0);
-        }
-    }
-    let _ = fs.close(fd);
+        Ok(())
+    })
 }
 
 fn read_index_into_stack<F: FsOps>(
@@ -1835,6 +1769,31 @@ fn has_unindexed_tail<F: FsOps>(
     } else {
         Ok(false)
     }
+}
+
+// Check even the slots beyond a full LIST page. Object IDs and receipt anchors
+// both use session + ordinal, so the same session in two slots is ambiguous.
+pub(crate) fn check_session_slots<F: FsOps>(fs: &F, mut valid: impl FnMut(u32, [u8; 16]) -> bool) -> Result<(), IndexError> {
+    let mut result = Ok(());
+    fs.for_each_file(&mut |name| {
+        let slot = match parse_archive_index_filename(name) {
+            Some((slot, 1)) => slot,
+            _ if name == b"idx_1.bin" => 0,
+            _ => return true,
+        };
+        let mut buf = [0; 160];
+        result = match read_index_into_stack(fs, slot, 1, &mut buf) {
+            Ok(Some(len)) if len >= DRI2_END_SIZE && &buf[..4] == DRI2_MAGIC => {
+                let mut session = [0; 16];
+                session.copy_from_slice(&buf[4..20]);
+                if valid(slot, session) { Ok(()) } else { Err(IndexError::Corrupt) }
+            }
+            Err(err) => Err(err),
+            _ => Err(IndexError::Corrupt),
+        };
+        result.is_ok()
+    }).map_err(|_| IndexError::Storage)?;
+    result
 }
 
 /// Zero-heap `DRI2` index scanner for either the active session (`archive_slot == 0`)
@@ -2090,6 +2049,8 @@ mod tests {
         next_fd: RefCell<i32>,
         fail_open: core::cell::Cell<Option<&'static [u8]>>,
         fail_remove: core::cell::Cell<Option<&'static [u8]>>,
+        short_time_read: core::cell::Cell<bool>,
+        fail_time_close: core::cell::Cell<bool>,
         wav_reads: core::cell::Cell<usize>,
     }
 
@@ -2101,6 +2062,8 @@ mod tests {
                 next_fd: RefCell::new(3),
                 fail_open: Default::default(),
                 fail_remove: Default::default(),
+                short_time_read: Default::default(),
+                fail_time_close: Default::default(),
                 wav_reads: Default::default(),
             }
         }
@@ -2139,6 +2102,9 @@ mod tests {
             let files = self.files.borrow();
             let data = files.get(&ofd.path).ok_or(())?;
             if ofd.path.ends_with(".wav") { self.wav_reads.set(self.wav_reads.get() + 1); }
+            if self.short_time_read.get() && ofd.path.ends_with("_times.bin") && ofd.pos > 0 {
+                return Ok(0);
+            }
             if ofd.pos >= data.len() {
                 return Ok(0);
             }
@@ -2173,7 +2139,9 @@ mod tests {
         }
         fn sync(&self, _fd: i32) -> Result<(), ()> { Ok(()) }
         fn close(&self, fd: i32) -> Result<(), ()> {
-            self.fds.borrow_mut().remove(&fd).map(|_| ()).ok_or(())
+            let file = self.fds.borrow_mut().remove(&fd).ok_or(())?;
+            if self.fail_time_close.get() && file.path.ends_with("_times.bin") { return Err(()); }
+            Ok(())
         }
         fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), ()> {
             let ok = Self::key(old);
@@ -2392,6 +2360,154 @@ mod tests {
         let mut page = [crate::sender::Entry { id: [0;16], session: [0;16], seq: 0, start_ms: 0, duration_ms: 0, bytes: 0, interrupted: false }; 4];
         assert!(b.list(0, &mut page).unwrap().0 > 0);
         page[0]
+    }
+
+    #[test]
+    fn duplicate_session_in_two_slots_cannot_alias_recordings() {
+        use crate::sender::{FsBackend, SnapshotStore};
+        for auto in [false, true] {
+            let fs = MemFs::new();
+            sealed(&fs, 1, 1);
+            rotate_previous_session(&fs).unwrap();
+            sealed(&fs, 1, 1);
+            record_segment_time(&fs, 1, 7900).unwrap();
+            let mut store = SnapshotStore::new();
+            let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0)).with_auto_reclaim(auto);
+            assert_eq!(b.refresh_snapshot(), Err(8));
+            assert_eq!(pending_wav_count(&fs), 2);
+        }
+    }
+
+    #[test]
+    fn duplicate_session_beyond_page_capacity_blocks_reclamation() {
+        use crate::sender::{FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 3, 32);
+        rotate_previous_session(&fs).unwrap();
+        sealed(&fs, 3, 1);
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0)).with_auto_reclaim(true);
+        assert_eq!(b.refresh_snapshot(), Err(8));
+        assert_eq!(pending_wav_count(&fs), 33);
+    }
+
+    #[test]
+    fn repeated_session_after_retained_batch_cannot_restart_ordinal_one() {
+        use crate::sender::{Backend, FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 1, 32);
+        rotate_previous_session(&fs).unwrap();
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0));
+        let mut page = [first_page(&mut b); 4];
+        for cursor in (0..32).step_by(4) {
+            assert_eq!(b.list(cursor, &mut page).unwrap().0, 4);
+            for entry in page {
+                let hash = b.manifest_info(&entry.id).unwrap().0;
+                b.commit(&entry.id, &hash).unwrap();
+            }
+        }
+        sealed(&fs, 1, 1);
+        assert_eq!(b.list(0, &mut page), Err(8));
+        assert_eq!(pending_wav_count(&fs), 33);
+    }
+
+    #[test]
+    fn time_read_shorter_than_file_cannot_rewrite_existing_timestamps() {
+        let fs = MemFs::new();
+        for i in 1..=17 { record_segment_time(&fs, i, u64::from(i) * 1000).unwrap(); }
+        let original = fs.files.borrow()["seg_times.bin"].clone();
+        fs.short_time_read.set(true);
+        assert_eq!(record_segment_time(&fs, 18, 18000), Err(StorageError::Io));
+        assert_eq!(fs.files.borrow()["seg_times.bin"], original);
+        assert!(fs.fds.borrow().is_empty());
+        fs.short_time_read.set(false);
+        record_segment_time(&fs, 18, 18000).unwrap();
+        assert!(fs.files.borrow()["seg_times.bin"].starts_with(&original));
+    }
+
+    #[test]
+    fn failed_time_close_cannot_publish_partial_metadata() {
+        use crate::sender::{FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 1, 1);
+        record_segment_time(&fs, 1, 1000).unwrap();
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0));
+        fs.fail_time_close.set(true);
+        assert_eq!(b.refresh_snapshot(), Err(8));
+        assert_eq!(record_segment_time(&fs, 1, 2000), Err(StorageError::Io));
+        assert!(fs.fds.borrow().is_empty());
+        fs.fail_time_close.set(false);
+        assert_eq!(first_page(&mut b).start_ms, 1000);
+    }
+
+    #[test]
+    fn early_eof_during_list_does_not_publish_an_old_timestamp() {
+        use crate::sender::{FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 1, 1);
+        for i in 1..=17 { record_segment_time(&fs, 1, i * 1000).unwrap(); }
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0));
+        fs.short_time_read.set(true);
+        assert_eq!(b.refresh_snapshot(), Err(8));
+        assert!(fs.fds.borrow().is_empty());
+        fs.short_time_read.set(false);
+        assert_eq!(first_page(&mut b).start_ms, 17000);
+    }
+
+    #[test]
+    fn unreadable_time_file_does_not_change_the_retry_manifest() {
+        use crate::sender::{Backend, FsBackend, SnapshotStore};
+        for archived in [false, true] {
+            let fs = MemFs::new();
+            sealed(&fs, 1, 1);
+            record_segment_time(&fs, 1, 133_629).unwrap();
+            if archived { rotate_previous_session(&fs).unwrap(); }
+            let mut store = SnapshotStore::new();
+            let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0)).with_auto_reclaim(true);
+            let original = first_page(&mut b);
+            let digest = b.manifest_info(&original.id).unwrap().0;
+            fs.fail_open.set(Some(if archived { b"a1_times.bin\0" } else { SEG_TIMES_FILE }));
+            assert_eq!(b.list(0, &mut [original; 4]), Err(8));
+            assert_eq!(b.snapshot_contains(&original.id), Ok(false));
+            assert_eq!(pending_wav_count(&fs), 1);
+            fs.fail_open.set(None);
+            assert_eq!(first_page(&mut b).start_ms, 133_629);
+            assert_eq!(b.manifest_info(&original.id).unwrap().0, digest);
+        }
+    }
+
+    #[test]
+    fn interrupted_index_cleanup_keeps_list_readable_across_batches() {
+        use crate::sender::{FsBackend, SnapshotStore};
+        for archived in [false, true] {
+            let fs = MemFs::new();
+            sealed(&fs, 1, 35);
+            if archived { rotate_previous_session(&fs).unwrap(); }
+            fs.files.borrow_mut().retain(|name, _| !name.ends_with(".wav"));
+            let slot = u32::from(archived);
+            if archived {
+                sealed(&fs, 2, 1);
+                fs.fail_remove.set(Some(b"a1_idx_11.bin\0"));
+                cleanup_archive_slot_if_empty(&fs, slot);
+            } else {
+                fs.fail_remove.set(Some(b"idx_11.bin\0"));
+                assert_eq!(rotate_previous_session(&fs), Err(StorageError::Io));
+            }
+            fs.fail_remove.set(None);
+            assert_eq!(scan_session_segments(&fs, slot, |_, _| panic!()), Ok(Some([1; 16])));
+            if !archived {
+                rotate_previous_session(&fs).unwrap();
+                sealed(&fs, 2, 1);
+            }
+            let mut store = SnapshotStore::new();
+            let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0)).with_auto_reclaim(true);
+            assert_eq!(first_page(&mut b).session, [2; 16]);
+            assert_eq!(pending_wav_count(&fs), 1);
+            assert_eq!(next_archive_slot_after(&fs, 0), None);
+        }
     }
 
     #[test]
@@ -2729,7 +2845,7 @@ mod tests {
         record_segment_time(&fs, 2, 1_700_000_008_190).unwrap();
 
         let mut targets = [(1u64, 0u64), (2u64, 0u64), (3u64, 99u64)];
-        load_segment_times(&fs, 0, &mut targets);
+        load_segment_times(&fs, 0, &mut targets).unwrap();
         assert_eq!(targets[0].1, 1_700_000_000_000);
         assert_eq!(targets[1].1, 1_700_000_008_190);
         assert_eq!(targets[2].1, 99);
@@ -2773,7 +2889,7 @@ mod tests {
         assert!(!fs.exists(b"seg_times.tmp\0"));
 
         let mut targets = [(1u64, 0u64), (2u64, 0u64), (3u64, 0u64)];
-        load_segment_times(&fs, 0, &mut targets);
+        load_segment_times(&fs, 0, &mut targets).unwrap();
         assert_eq!(targets[0].1, 133_629);
         assert_eq!(targets[1].1, 141_819);
         assert_eq!(targets[2].1, 150_009);
@@ -2792,7 +2908,7 @@ mod tests {
         assert_eq!(recover_pending_session(&fs).unwrap(), StartupRecovery::Clean);
         assert!(!fs.exists(SEG_TIMES_TMP));
         let mut targets = [(1u64, 0u64)];
-        load_segment_times(&fs, 0, &mut targets);
+        load_segment_times(&fs, 0, &mut targets).unwrap();
         assert_eq!(targets[0].1, 133_629);
 
         // Also verify rotate_previous_session cleans leftover seg_times.tmp.

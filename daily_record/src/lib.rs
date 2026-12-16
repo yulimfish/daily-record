@@ -1758,7 +1758,7 @@ mod tests {
 
         let cfs = storage::CanopusFs::new(ctx_ptr, &MOCK_FS_OBJ);
         let mut times = [(1u64, 0u64), (2u64, 0u64)];
-        storage::load_segment_times(&cfs, 0, &mut times);
+        storage::load_segment_times(&cfs, 0, &mut times).unwrap();
         assert_eq!(times[0], (1, start_epoch));
         assert_eq!(times[1], (2, wake_epoch));
     }

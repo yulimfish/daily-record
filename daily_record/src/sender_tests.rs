@@ -1848,6 +1848,7 @@ mod archive_list {
         fds: RefCell<std::collections::BTreeMap<i32, (Vec<u8>, usize)>>,
         next_fd: RefCell<i32>,
         fail_dir_after: Cell<Option<usize>>,
+        removes_left: Cell<Option<usize>>,
     }
     impl SimpleFs {
         fn new() -> Self {
@@ -1856,6 +1857,7 @@ mod archive_list {
                 fds: RefCell::new(std::collections::BTreeMap::new()),
                 next_fd: RefCell::new(1),
                 fail_dir_after: Cell::new(None),
+                removes_left: Cell::new(None),
             }
         }
         fn seal(&self, sid: u8) {
@@ -1937,6 +1939,10 @@ mod archive_list {
             Ok(())
         }
         fn remove(&self, path: &[u8]) -> Result<(), ()> {
+            if let Some(left) = self.removes_left.get() {
+                if left == 0 { return Err(()); }
+                self.removes_left.set(Some(left - 1));
+            }
             self.files.borrow_mut().remove(&Self::key(path)).map(|_| ()).ok_or(())
         }
         fn has_index_after(&self, seq: u64) -> Result<bool, ()> {
@@ -2062,6 +2068,54 @@ mod archive_list {
         assert!(!fs.exists(b"a1_idx_1.bin\0"));
         fs.remove(b"1.wav\0").unwrap();
         assert_eq!(b.list(0, &mut page), Ok((0, 0)));
+    }
+
+    #[test]
+    fn interrupted_active_cleanup_keeps_index_prefix_readable() {
+        let fs = SimpleFs::new();
+        fs.seal(1);
+        let mut io = FsIndexIo::new(&fs);
+        let mut cur = scan(&mut io, [1; 16], |_, _| {}).unwrap();
+        daily_record_core::segment_index::append_end(&mut io, &mut cur, REASON_NORMAL).unwrap();
+        fs.remove(b"1.wav\0").unwrap();
+        fs.removes_left.set(Some(1));
+        assert!(rotate_previous_session(&fs).is_err());
+        fs.removes_left.set(None);
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1000, None, (0, 0));
+        assert_eq!(b.list(0, &mut [EMPTY; 4]), Ok((0, 0)));
+        rotate_previous_session(&fs).unwrap();
+        fs.seal(2);
+        assert_eq!(b.list(0, &mut [EMPTY; 4]), Ok((1, 0)));
+    }
+
+    #[test]
+    fn interrupted_archive_cleanup_does_not_block_later_recordings() {
+        let fs = SimpleFs::new();
+        fs.seal(1);
+        let mut io = FsIndexIo::new(&fs);
+        let mut cur = scan(&mut io, [1; 16], |_, _| {}).unwrap();
+        daily_record_core::segment_index::append_end(&mut io, &mut cur, REASON_NORMAL).unwrap();
+        rotate_previous_session(&fs).unwrap();
+        fs.seal(2);
+        let mut page = [EMPTY; 4];
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1000, None, (0, 0)).with_auto_reclaim(true);
+        assert_eq!(b.list(0, &mut page), Ok((2, 0)));
+        let id = page[0].id;
+        let hash = b.manifest_info(&id).unwrap().0;
+        // Reclaim the WAV and one index, then lose storage access.
+        fs.removes_left.set(Some(2));
+        b.commit(&id, &hash).unwrap();
+        assert!(!fs.exists(b"a1_1.wav\0"));
+        assert_ne!(fs.exists(b"a1_idx_1.bin\0"), fs.exists(b"a1_idx_2.bin\0"));
+        fs.removes_left.set(None);
+        let mut fresh = SnapshotStore::new();
+        let mut next = FsBackend::new(&mut fresh, &fs, true, 2, 2000, None, (0, 0)).with_auto_reclaim(true);
+        assert_eq!(next.list(0, &mut page), Ok((1, 0)));
+        assert_eq!(page[0].session, [2; 16]);
+        assert_eq!(fs.files.borrow()[b"1.wav".as_slice()], synthetic_wav());
+        assert!(!fs.exists(b"a1_idx_1.bin\0") && !fs.exists(b"a1_idx_2.bin\0"));
     }
 
     #[test]

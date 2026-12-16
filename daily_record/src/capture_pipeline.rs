@@ -1380,7 +1380,7 @@ mod tests {
         pipe.stop_and_finalize(REASON_NORMAL).unwrap();
 
         let mut times = [(1u64, 0u64), (2u64, 0u64)];
-        load_segment_times(&cfs, 0, &mut times);
+        load_segment_times(&cfs, 0, &mut times).unwrap();
         assert_eq!(times[0].1, 1_710_000_000_000);
         assert_eq!(times[1].1, 1_710_003_600_000);
     }
@@ -1450,7 +1450,7 @@ mod tests {
         assert_eq!(pending_wav_count(&cfs), 1);
 
         let mut times = [(1u64, 0u64), (2u64, 0u64)];
-        load_segment_times(&cfs, 0, &mut times);
+        load_segment_times(&cfs, 0, &mut times).unwrap();
         assert_eq!(times[0].1, t_wake);
         assert_eq!(times[1].1, t_seg2);
 

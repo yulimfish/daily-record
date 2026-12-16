@@ -1155,7 +1155,7 @@ impl<'a, F: crate::storage::FsOps> FsBackend<'a, F> {
             let e = &self.store.entries[start_idx + i];
             times[i] = (e.seq, e.start_ms);
         }
-        crate::storage::load_segment_times(self.fs, archive_slot, &mut times[..added]);
+        crate::storage::load_segment_times(self.fs, archive_slot, &mut times[..added]).map_err(|_| 8u8)?;
 
         let mut mbuf = [0u8; 256];
         for i in 0..added {
@@ -1231,6 +1231,12 @@ impl<'a, F: crate::storage::FsOps> FsBackend<'a, F> {
         if self.store.len == 0 { self.store.retained_after = None; }
         // A missing receipt anchor did not establish that all later files were synced.
         if after.is_some() { return Err(8); }
+        let entries = &self.store.entries[..self.store.len];
+        if !entries.is_empty() {
+            crate::storage::check_session_slots(self.fs, |slot, session| {
+                entries.iter().all(|e| e.session != session || e.archive_slot == slot)
+            }).map_err(|_| 8u8)?;
+        }
         Ok(())
     }
 }
