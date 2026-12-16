@@ -437,17 +437,20 @@ impl SyncState {
                         return NextAction::SyncFinished;
                     } else {
                         // LIST is already oldest-first. Wall clocks can roll back.
-                        let mut listed = std::mem::take(&mut ls.entries);
+                        let listed = std::mem::take(&mut ls.entries);
                         self.active_transfer_id = ls.transfer_id;
                         self.active_request = ls.request;
                         self.list_session = None;
                         // A retained snapshot advances only after every object is
                         // committed, including local copies. Detect cycles by the
                         // set of IDs, without retaining audio or a history of lists.
-                        let mut seen = HashSet::new();
-                        listed.retain(|entry| seen.insert(entry.id));
-                        let mut ids: Vec<_> = seen.into_iter().collect();
+                        let mut ids: Vec<_> = listed.iter().map(|entry| entry.id).collect();
                         ids.sort_unstable();
+                        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+                            self.abort_sync(segments_dir, "Protocol error".into(),
+                                Some("Duplicate recording ID in watch list".into()), false);
+                            return NextAction::SyncFinished;
+                        }
                         self.watch_entries = listed.clone();
                         if self.seen_batches.insert(crate::storage::sha256(ids.as_flattened())) {
                             self.queue = listed;
@@ -1940,6 +1943,27 @@ mod tests {
         assert!(store.has_segment(&seg_id));
         assert!(!seg_wav_path.exists(), "temporary staging wav must be removed on RECEIPT");
         assert!(!state.syncing);
+        assert!(state.last_error.is_none());
+    }
+
+    #[test]
+    fn duplicate_id_across_list_pages_never_commits_or_reports_success() {
+        let stage = TempDir::new("duplicate-list-stage");
+        let dir = TempDir::new("duplicate-list-persist");
+        let store = FsPersistStore::new(&dir.0);
+        let mut watch = MiniWatch::new(5, false);
+        watch.segments[4].entry.id = watch.segments[0].entry.id;
+        let mut state = SyncState::new();
+        let addr = "test-watch";
+        state.selected_addr = addr.into();
+        drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, addr, |_, _| {});
+        assert_eq!(watch.commits_received, 0);
+        assert!(state.last_error.is_some() && !state.syncing);
+        assert_eq!(store.count(), 0);
+        watch.segments.pop();
+        drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, addr, |_, _| {});
+        assert_eq!(watch.commits_received, 4);
+        assert_eq!(store.count(), 4);
         assert!(state.last_error.is_none());
     }
 
