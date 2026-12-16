@@ -75,6 +75,10 @@ def stage_daily_record(work: Path) -> Path:
         'daily-record-core = { path = ".." }',
         f'daily-record-core = {{ path = "{WT_ROOT}" }}',
     )
+    cargo_toml = cargo_toml.replace(
+        '../build/Aeris-UI/crates/aeris-ui',
+        f'{WT_ROOT}/build/Aeris-UI/crates/aeris-ui',
+    )
     (stage / "Cargo.toml").write_text(cargo_toml)
     shutil.copy2(WT_ROOT / "daily_record/Cargo.lock", stage / "Cargo.lock")
     shutil.copy2(WT_ROOT / "daily_record/Canopus-179.toml", stage / "Canopus.toml")
