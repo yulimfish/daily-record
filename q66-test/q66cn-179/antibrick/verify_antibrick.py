@@ -407,6 +407,13 @@ def validate_config_bin(raw: bytes, expected_sleep: bool, expected_autofree: boo
     return {"magic": "DRC1", "version": raw[4], "flags": flags, "sleep": sleep_on, "autofree": autofree_on}
 
 
+def recovery_banner(shot: Path) -> bytes:
+    # Only the subtitle in the non-scrolled 212x520 view, excluding dynamic stats.
+    rows, bpp = png_rows(shot)
+    assert len(rows) == 520 and len(rows[0]) == 212 * bpp
+    return b''.join(row[18 * bpp:194 * bpp] for row in rows[122:146])
+
+
 def verify_session(env, names, prefix, logger, *, end_reason=0):
     root = '/canopus/m.daily_record'
     directory = WORK / 'readback' / (prefix or ('interrupted' if end_reason else 'active'))
@@ -481,12 +488,19 @@ def verify_checkpoint_faults(env, abstate, logger, previous_wav, previous_idx):
 
         boot_and_reload(env, abstate, logger, fault)
         open_daily_record_ui(env, logger, fault)
+        initial = OUT_DIR / f'{fault}-initial.png'
+        ctl(env, 'screenshot', DEVICE, initial)
+        assert recovery_banner(initial) == recovery_banner(OUT_DIR / 'ui_post_chaos.png'), fault
         ctl(env, 'tap', DEVICE, 106, 346)
         time.sleep(4)
         shot = OUT_DIR / f'{fault}-recording.png'
         ctl(env, 'screenshot', DEVICE, shot)
         red, _, blue = pixel_rgb(shot, 106, 318)
         assert red > 150 and red > blue + 50, f'{fault}: Record did not start'
+        if step < 8:
+            assert recovery_banner(shot) == recovery_banner(OUT_DIR / 'ui_idle.png'), f'{fault}: stale recovery status'
+        else:
+            assert recovery_banner(shot) != recovery_banner(initial), 'Stale conflict status'
         ctl(env, 'tap', DEVICE, 106, 346)
         time.sleep(3)
         ctl(env, 'shutdown', DEVICE)
@@ -552,6 +566,7 @@ def verify_recording_interruption(env, abstate, logger):
     ctl(env, 'screenshot', DEVICE, shot)
     red, _, blue = pixel_rgb(shot, 106, 318)
     assert blue > 150 and blue > red + 50, 'Unexpected automatic recording after reboot'
+    assert recovery_banner(shot) == recovery_banner(OUT_DIR / 'conflicting-wav-recording.png'), 'Recovered tail status mismatch'
     ctl(env, 'shutdown', DEVICE)
     after = fs_ls_dict(env, root)
     assert not {'open.tmp', 'session.bin', 'session.tmp', 'rot.tmp'} & after.keys()
@@ -838,6 +853,9 @@ def main() -> int:
         post_rec_probe = WORK / "post-chaos-recording.png"
         ctl(env, "screenshot", DEVICE, post_rec_probe)
         post_rec_rgb = pixel_rgb(post_rec_probe, 106, 318)
+        clean = recovery_banner(OUT_DIR / 'ui_idle.png')
+        assert recovery_banner(OUT_DIR / 'ui_post_chaos.png') != clean, 'Missing recovery warning'
+        assert recovery_banner(post_rec_probe) == clean, 'Stale recovery warning on new recording'
         logger.log(f"Post-chaos recording btn RGB={post_rec_rgb}")
         assert post_rec_rgb[0] > 150 and post_rec_rgb[0] > post_rec_rgb[2] + 50, (
             f"Post-chaos Record failed to start (RGB={post_rec_rgb})"

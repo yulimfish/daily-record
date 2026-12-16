@@ -360,6 +360,8 @@ mod device_ui {
         pending_wavs: u32,
         pending_ticks: u8,
         banner_dot: Obj,
+        recovery_label: Obj,
+        recovery_code: u32,
         state_label: Obj,
         stats_label: Obj,
         space_label: Obj,
@@ -381,6 +383,8 @@ mod device_ui {
         pending_wavs: 0,
         pending_ticks: 0,
         banner_dot: core::ptr::null_mut(),
+        recovery_label: core::ptr::null_mut(),
+        recovery_code: 0,
         state_label: core::ptr::null_mut(),
         stats_label: core::ptr::null_mut(),
         space_label: core::ptr::null_mut(),
@@ -470,6 +474,15 @@ mod device_ui {
         update_label(label, text);
     }
 
+    fn recovery_text(code: u32) -> &'static str {
+        match code {
+            1 => "Recovered tail",
+            2 => "Session closed",
+            3 => "Recovery error",
+            _ => "Q66CN 16kHz",
+        }
+    }
+
     fn banner_dot_color(snap: &UiSnapshot) -> u32 {
         match snap.recording {
             RecordingUiState::Error | RecordingUiState::RestartRequired => Color::Error.resolve(),
@@ -509,6 +522,10 @@ mod device_ui {
         let mut b4 = [0u8; 48];
 
         lv::style(ui.banner_dot, 28, banner_dot_color(&snap));
+        if ui.recovery_code != snap.startup_recovery {
+            update_label(ui.recovery_label, recovery_text(snap.startup_recovery));
+            ui.recovery_code = snap.startup_recovery;
+        }
         update_label(ui.state_label, format_state_line(&snap, &mut b1));
         update_label(ui.stats_label, format_stats_line(&snap, &mut b2));
         update_label(ui.space_label, format_space_line(&snap, &mut b3));
@@ -741,6 +758,7 @@ mod device_ui {
             let banner_color = banner_dot_color(&snap);
             let banner = lv::background(scroll, 204, 96, 0x1C1C1E, 26);
             let mut banner_dot = core::ptr::null_mut();
+            let mut recovery_label = core::ptr::null_mut();
             if !banner.is_null() {
                 style_box(banner, 204, 96, 0x1C1C1E, 255, 26);
                 lvx_object_align(banner, 1, 4, 4);
@@ -763,14 +781,9 @@ mod device_ui {
                     Font::Medium24,
                     24,
                 );
-                let _banner_sub = cards::text_font(
+                recovery_label = cards::text_font(
                     banner,
-                    match snap.startup_recovery {
-                        1 => "Recovered tail",
-                        2 => "Session closed",
-                        3 => "Recovery error",
-                        _ => "Q66CN 16kHz",
-                    },
+                    recovery_text(snap.startup_recovery),
                     14,
                     50,
                     176,
@@ -913,6 +926,8 @@ mod device_ui {
             ui.pending_wavs = pending_wavs;
             ui.pending_ticks = 0;
             ui.banner_dot = banner_dot;
+            ui.recovery_label = recovery_label;
+            ui.recovery_code = snap.startup_recovery;
             ui.state_label = state_label;
             ui.stats_label = stats_label;
             ui.space_label = space_label;
@@ -957,6 +972,7 @@ mod device_ui {
         ui.pending_wavs = 0;
         ui.pending_ticks = 0;
         ui.banner_dot = core::ptr::null_mut();
+        ui.recovery_label = core::ptr::null_mut();
         ui.state_label = core::ptr::null_mut();
         ui.stats_label = core::ptr::null_mut();
         ui.space_label = core::ptr::null_mut();
