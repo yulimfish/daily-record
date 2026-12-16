@@ -1,10 +1,11 @@
 """Verify Mirage Q66CN 4.100.179 16-minute screen-off long-run capture output."""
 import array
-import hashlib
 import struct
 import sys
 import wave
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from verify_index import verify_index
 
 DONE_BYTES = 76
 LONGRUN_MS = 16 * 60 * 1000
@@ -77,12 +78,14 @@ def verify(directory: Path) -> None:
         raise ValueError(f"capture stopped on drain error code {drain_err}")
     if dropped != 0:
         raise ValueError(f"mic ring dropped {dropped} bytes; capture is not lossless")
-    if screen_off + screen_on != ticks:
+    if not screen_off or screen_off + screen_on != ticks:
         raise ValueError(f"screen accounting mismatch: off={screen_off} on={screen_on} ticks={ticks}")
     if elapsed_ms < LONGRUN_MS:
         raise ValueError(f"run shorter than {LONGRUN_MS} ms: {elapsed_ms} ms")
     if end_reason != 0:
         raise ValueError(f"unexpected index end reason {REASON_NAMES.get(end_reason, end_reason)}")
+    if sleep_probe_err:
+        raise ValueError("sleep status could not be read reliably")
     if sleep_seen:
         raise ValueError("real sleep transition ended the run early; long-run evidence is incomplete")
 
@@ -101,15 +104,7 @@ def verify(directory: Path) -> None:
     if total_frames != idx_frames:
         raise ValueError(f"total_frames {total_frames} != idx_frames {idx_frames}")
 
-    for seq in range(1, idx_segs + 2):
-        idx_path = directory / f"idx_{seq}.bin"
-        if not idx_path.exists():
-            raise ValueError(f"missing {idx_path.name}")
-        idx_raw = idx_path.read_bytes()
-        if idx_raw[:4] != b"DRI2":
-            raise ValueError(f"{idx_path.name}: bad magic")
-        if hashlib.sha256(idx_raw[:-32]).digest() != idx_raw[-32:]:
-            raise ValueError(f"{idx_path.name}: sha256 mismatch")
+    verify_index(directory, idx_segs, end_reason)
 
     expected_frames = elapsed_ms * SAMPLE_RATE // 1000
     ratio = total_frames / expected_frames

@@ -1,10 +1,11 @@
 """Verify Mirage Q66CN 4.100.179 low-space acceptance output."""
 import array
-import hashlib
 import struct
 import sys
 import wave
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from verify_index import verify_index
 
 DONE_BYTES = 92
 RESERVE_BYTES = 8 * 1024 * 1024
@@ -109,17 +110,7 @@ def verify(directory: Path) -> None:
     if total_frames != idx_frames:
         raise ValueError(f"total_frames {total_frames} != idx_frames {idx_frames}")
 
-    for seq in range(1, idx_segs + 2):
-        idx_path = directory / f"idx_{seq}.bin"
-        if not idx_path.exists():
-            if seq == idx_segs + 1 and end_reason == 255:
-                break  # no End record was appended; reported by the finalize check below
-            raise ValueError(f"missing {idx_path.name}")
-        idx_raw = idx_path.read_bytes()
-        if idx_raw[:4] != b"DRI2":
-            raise ValueError(f"{idx_path.name}: bad magic")
-        if hashlib.sha256(idx_raw[:-32]).digest() != idx_raw[-32:]:
-            raise ValueError(f"{idx_path.name}: sha256 mismatch")
+    verify_index(directory, idx_segs, end_reason)
 
     sizes = parse_listing(directory / "ls.txt")
     filler_sizes = {name: size for name, size in sizes.items() if name.startswith("fill_")}
@@ -151,7 +142,7 @@ def verify(directory: Path) -> None:
             "accepted tail frames were left unsealed in open.tmp; DESIGN requires sealing accepted "
             "frames on a low-space stop"
         )
-    if finalize_ok != 1 or end_reason == 255:
+    if finalize_ok != 1 or end_reason != 2 or idx_frames < written or not idx_frames:
         raise ValueError(
             f"SegmentIndex was not closed after the low-space stop (finalize_ok={finalize_ok}, "
             f"end_reason={REASON_NAMES.get(end_reason, end_reason)})"

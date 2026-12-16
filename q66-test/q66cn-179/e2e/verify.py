@@ -1,9 +1,10 @@
 """Verify end-to-end live simulated-mic capture, 256 KiB sealing, SegmentIndex, and SIGKILL recovery."""
-import hashlib
 import struct
 import sys
 import wave
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from verify_index import verify_index
 
 SEG_FULL_FRAMES = 131_050
 
@@ -63,16 +64,7 @@ def verify(directory: Path) -> None:
     if total_frames != idx_frames:
         raise ValueError(f"total_frames {total_frames} != idx_frames {idx_frames}")
 
-    # Verify all SegmentIndex records (1..=seg + End record seg+1)
-    for seq in range(1, seg + 2):
-        idx_path = directory / f"idx_{seq}.bin"
-        if not idx_path.exists():
-            raise ValueError(f"missing {idx_path.name}")
-        raw = idx_path.read_bytes()
-        if raw[:4] != b"DRI2":
-            raise ValueError(f"{idx_path.name}: bad magic")
-        if hashlib.sha256(raw[:-32]).digest() != raw[-32:]:
-            raise ValueError(f"{idx_path.name}: sha256 mismatch")
+    verify_index(directory, seg, end_reason)
 
     print(
         f"VERIFIED E2E: {seg - 1} full 256 KiB WAVs + post-SIGKILL recovered {seg}.wav ({rec_frames} frames, "

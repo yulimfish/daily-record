@@ -1,10 +1,11 @@
 """Verify Mirage Q66CN 4.100.179 algo_sleep uORB injection probe output."""
 import array
-import hashlib
 import struct
 import sys
 import wave
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from verify_index import verify_index
 
 DONE_BYTES = 4 + 4 * 17
 SEG_FULL_FRAMES = 131_050
@@ -97,10 +98,7 @@ def verify(directory: Path) -> None:
     if total_frames != s1_frames:
         raise ValueError(f"total_frames {total_frames} != s1_frames {s1_frames}")
 
-    for seq in range(1, s1_segs + 2):
-        idx_raw = (directory / f"idx_{seq}.bin").read_bytes()
-        if idx_raw[:4] != b"DRI2" or hashlib.sha256(idx_raw[:-32]).digest() != idx_raw[-32:]:
-            raise ValueError(f"idx_{seq}.bin invalid")
+    verify_index(directory, s1_segs, s1_end_reason)
 
     print(
         f"VERIFIED SLEEP_INJECT: uORB algo_sleep injected (adv={orb_adv_ok}, pub_sleep={orb_pub_sleep_ok}, "

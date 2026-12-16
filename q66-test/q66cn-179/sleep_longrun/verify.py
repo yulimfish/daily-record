@@ -1,9 +1,10 @@
 """Verify Mirage Q66CN 4.100.179 screen-off long-run + sleep-detection acceptance output."""
-import hashlib
 import struct
 import sys
 import wave
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from verify_index import verify_index
 
 SEG_FULL_FRAMES = 131_050
 
@@ -79,15 +80,7 @@ def verify(directory: Path) -> None:
     if total_frames != idx_frames:
         raise ValueError(f"total_frames {total_frames} != idx_frames {idx_frames}")
 
-    for seq in range(1, idx_segs + 2):
-        idx_path = directory / f"idx_{seq}.bin"
-        if not idx_path.exists():
-            raise ValueError(f"missing {idx_path.name}")
-        idx_raw = idx_path.read_bytes()
-        if idx_raw[:4] != b"DRI2":
-            raise ValueError(f"{idx_path.name}: bad magic")
-        if hashlib.sha256(idx_raw[:-32]).digest() != idx_raw[-32:]:
-            raise ValueError(f"{idx_path.name}: sha256 mismatch")
+    verify_index(directory, idx_segs, end_reason)
 
     print(
         f"VERIFIED SLEEP+LONGRUN: {idx_segs - 1} full 256 KiB WAVs + sleep-sealed {idx_segs}.wav, "
