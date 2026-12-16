@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""End-to-end verification of production daily_record.ko + AstroBox-NG daily-record.abp:
+"""End-to-end verification using a synthetic-only Mirage test-peer fixture and AstroBox-NG:
 - Live multi-session recording on Mirage Q66CN 4.100.179 (Session 1 archived a1_* + Session 2 active)
-- Watch UI Export: ON + AutoFree: ON (default)
+- Watch UI Export: ON + AutoFree: explicitly enabled for this test
 - Real AstroBox-NG headless pluginsystem sync over RFCOMM + CanopusConnect (Two-Phase Persist-Before-Commit)
 - Immediate watch storage reclaim (all synced .wav + archived a1_idx_*.bin & a1_times.bin deleted)
 - Plugin reload (disable -> enable -> render) persistence verification
+
+The staged Cargo.toml enables mirage-test-peer for this synthetic fixture only; it is not a production build.
 """
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import zlib
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO = SCRIPT_DIR.parents[2]
@@ -23,16 +28,17 @@ MIRAGE = Path("/Volumes/Yulimfish/Mirage")
 CTL_BIN = MIRAGE / "Packages/MirageKit/.build/debug/miragectl"
 BRIDGE_BIN = BUILD / "mirage-bridge/AstroBoxBridge/target/smoke"
 FACETORY_PACKAGER = BUILD / "Facetory/rust/target/debug/examples/package_lua_watchface"
-E2E_BIN = Path("/tmp/astrobox-ng-target/debug/astrobox-mirage-e2e")
-ABP_PATH = BUILD / "astrobox/dist/daily-record.abp"
+E2E_BIN = Path(os.environ.get("Q66_E2E_BIN", "/tmp/astrobox-ng-target/debug/astrobox-mirage-e2e"))
+ABP_PATH: Path | None = None
 
-WORK = Path("/tmp/mirage-sync-e2e")
+WORK_ROOT = Path(os.environ.get("Q66_TEST_TMP_ROOT", Path(tempfile.gettempdir()) / "opencode" / "q66-test"))
+WORK = WORK_ROOT / "not-started"
 LIB = WORK / "lib"
 TMP = WORK / "tmp"
 SHOTS = WORK / "shots"
-BUILD_WORK = Path("/tmp/dr-wave2-sync")
+BUILD_WORK = WORK / "build"
 STAGE = BUILD_WORK / "stage"
-E2E_DATA = Path("/tmp/daily-record-sync-reclaim-data")
+E2E_DATA = WORK / "astrobox-data"
 DEVICE = "Daily-Q66-SyncReclaim"
 FW_NAME = "miwear.watch.q66cn_v4.100.179_full_a93678a9"
 
@@ -82,6 +88,8 @@ def make_env() -> dict[str, str]:
         CANOPUS_ROOT=str(RUN179 / "canopus"),
         CANOPUS_SMOKE_DEVICE=DEVICE,
         CARGO_NET_OFFLINE="true",
+        DAILY_RECORD_MIRAGE_FIXTURE="1",
+        CARGO_TARGET_DIR=str(BUILD_WORK / "cargo-target"),
         PATH="/opt/homebrew/opt/llvm/bin:" + os.environ["PATH"],
     )
 
@@ -91,6 +99,25 @@ def ctl(env: dict[str, str], *args: object, check: bool = True) -> str:
     if check and r.returncode != 0:
         raise RuntimeError(f"miragectl {' '.join(map(str, args))}: {r.stderr or r.stdout}")
     return r.stdout
+
+
+def ctl_bytes(env: dict[str, str], *args: object) -> bytes:
+    r = subprocess.run([str(CTL_BIN), *map(str, args)], env=env, capture_output=True)
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).decode("utf-8", errors="replace")
+        raise RuntimeError(f"miragectl {' '.join(map(str, args))}: {detail}")
+    return r.stdout
+
+
+def validate_autofree_config(raw: bytes) -> None:
+    if len(raw) != 16 or raw[:4] != b"DRC1" or raw[4] != 1:
+        raise RuntimeError(f"AutoFree config has invalid DRC1 header/length: {raw[:5]!r}, {len(raw)} bytes")
+    flags = raw[5]
+    if flags != 0x06:
+        raise RuntimeError(f"Expected AutoFree ON + explicit opt-in DRC1 flags 0x06, got {flags:#04x}")
+    stored_crc = int.from_bytes(raw[12:16], "little")
+    if zlib.crc32(raw[:12]) & 0xFFFFFFFF != stored_crc:
+        raise RuntimeError("AutoFree config CRC mismatch")
 
 
 def run_bridge(env: dict[str, str], port: str, key: str, addr: str, state: Path, *methods: str) -> str:
@@ -103,13 +130,13 @@ def run_bridge(env: dict[str, str], port: str, key: str, addr: str, state: Path,
     )
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode != 0 or '"ok":false' in out:
-        raise RuntimeError("bridge failed:\n" + out[-2000:])
+        raise RuntimeError(f"Bridge request failed (exit {r.returncode})")
     return out
 
 
-def stage_production_module() -> Path:
+def stage_synthetic_module() -> Path:
     if BUILD_WORK.exists():
-        shutil.rmtree(BUILD_WORK)
+        raise RuntimeError(f"Refusing to overwrite existing isolated build directory: {BUILD_WORK}")
     STAGE.mkdir(parents=True)
     shutil.copytree(REPO / "daily_record/src", STAGE / "src")
     cargo_toml = (REPO / "daily_record/Cargo.toml").read_text()
@@ -121,11 +148,26 @@ def stage_production_module() -> Path:
         '../build/Aeris-UI/crates/aeris-ui',
         f'{REPO}/build/Aeris-UI/crates/aeris-ui',
     )
+    if not re.search(r"(?m)^mirage-test-peer\s*=\s*\[\s*\]\s*$", cargo_toml):
+        raise RuntimeError("daily_record Cargo.toml is missing the non-default mirage-test-peer feature")
+    # Canopus builds with --no-default-features --features device. Only the
+    # temporary manifest may include the synthetic peer in that feature.
+    cargo_toml, count = re.subn(
+        r"(?m)^device\s*=\s*\[", 'device = [\n    "mirage-test-peer",', cargo_toml
+    )
+    if count != 1:
+        raise RuntimeError("Expected exactly one device feature for the Mirage fixture")
     (STAGE / "Cargo.toml").write_text(cargo_toml)
     shutil.copy2(REPO / "daily_record/Cargo.lock", STAGE / "Cargo.lock")
     shutil.copy2(REPO / "daily_record/Canopus-179.toml", STAGE / "Canopus.toml")
-    log(f"Staged unmodified production daily_record to {STAGE}")
+    log(f"Staged synthetic Mirage test-peer fixture at {STAGE}; this is not a production build")
     return STAGE
+
+
+def toggle_is_on(path: Path, y: int) -> bool:
+    rows, bpp = png_rows(path)
+    samples = [rows[row][106 * bpp : 106 * bpp + 3] for row in range(max(0, y - 18), min(len(rows), y + 19), 2)]
+    return any(g > 100 and g > r + 30 for r, g, _ in samples)
 
 
 def installer_page(path: Path) -> str | None:
@@ -171,7 +213,7 @@ def boot_and_activate(env: dict[str, str], abstate: Path, tag: str) -> tuple[str
     addr = [l.split()[-1] for l in info.splitlines() if l.startswith("bt addr")][0]
     key = [l.split()[-1] for l in info.splitlines() if l.startswith("bound")][0]
     port = [l for l in ctl(env, "list").splitlines() if DEVICE in l][0].split("BT :")[1].rstrip(")")
-    log(f"[{tag}] Booted: addr={addr} port={port}")
+    log(f"[{tag}] Device booted")
 
     log(f"[{tag}] Loading Canopus Supervisor via watchface 000000000031 (auto-activates daily_record)...")
     run_bridge(env, port, key, addr, abstate, 'setWatchface={"id":"000000000031"}')
@@ -272,60 +314,74 @@ def parse_fs_ls(ls_output: str) -> list[str]:
 
 
 def main() -> int:
+    global WORK, LIB, TMP, SHOTS, BUILD_WORK, STAGE, E2E_DATA, DEVICE, ABP_PATH, E2E_BIN
     parser = argparse.ArgumentParser()
-    parser.add_argument("--keep-tmp", action="store_true", help="Do not delete /tmp work dirs after exit")
-    parser.add_argument("--skip-smoke", action="store_true", help="Reuse existing activated device in /tmp/mirage-sync-e2e")
+    parser.add_argument("--keep-tmp", action="store_true", help="Keep this run's isolated temporary directory")
+    parser.add_argument("--abp-path", type=Path, required=True, help="New daily-record.abp built by the parent run")
+    parser.add_argument("--e2e-bin", type=Path, default=E2E_BIN, help="AstroBox-NG Mirage E2E host binary")
     args = parser.parse_args()
 
-    if not E2E_BIN.exists():
-        raise RuntimeError(f"Missing prebuilt AstroBox E2E binary: {E2E_BIN}")
-    if not ABP_PATH.exists():
-        raise RuntimeError(f"Missing plugin package: {ABP_PATH}")
+    WORK_ROOT.mkdir(parents=True, exist_ok=True)
+    WORK = Path(tempfile.mkdtemp(prefix="sync-reclaim-", dir=WORK_ROOT))
+    LIB, TMP, SHOTS = WORK / "lib", WORK / "tmp", WORK / "shots"
+    BUILD_WORK, STAGE = WORK / "build", WORK / "build" / "stage"
+    E2E_DATA = WORK / "astrobox-data"
+    DEVICE = f"Daily-Q66-SyncReclaim-{os.getpid()}"
+    ABP_PATH = args.abp_path.expanduser().resolve()
+    E2E_BIN = args.e2e_bin.expanduser().resolve()
+
+    def remove_isolated_work() -> None:
+        if WORK.parent.resolve() != WORK_ROOT.resolve() or not WORK.name.startswith("sync-reclaim-"):
+            raise RuntimeError(f"Refusing cleanup outside isolated sync_reclaim root: {WORK}")
+        shutil.rmtree(WORK, ignore_errors=True)
+
+    if not E2E_BIN.is_file():
+        remove_isolated_work()
+        raise RuntimeError(f"Missing AstroBox-NG E2E host binary: {E2E_BIN}")
+    if not ABP_PATH.is_file():
+        remove_isolated_work()
+        raise RuntimeError(f"Missing newly built plugin package: {ABP_PATH}")
 
     env = make_env()
-    log("=== Subagent 5: Production daily_record.ko + AstroBox-NG Live Sync & Auto-Reclaim E2E ===")
+    log("=== Mirage Q66CN 4.100.179 synthetic fixture + AstroBox-NG sync/reclaim E2E ===")
     log(f"DEVICE={DEVICE} MIRAGE_LIBRARY={LIB} BUILD_WORK={BUILD_WORK} E2E_DATA={E2E_DATA}")
+    log(f"ABP_PATH={ABP_PATH} E2E_BIN={E2E_BIN} synthetic_test_peer=true (not production)")
 
-    if not args.skip_smoke:
-        # Clean any stale instance of OUR OWN device only
+    try:
+        return exercise_sync(env)
+    finally:
+        log("Shutting down our Mirage device cleanly...")
         ctl(env, "shutdown", DEVICE, check=False)
-        ctl(env, "delete", DEVICE, check=False)
-        ensure_firmware()
+        (WORK / "run.log").write_text("\n".join(LOG_LINES) + "\n")
+        if not args.keep_tmp:
+            ctl(env, "delete", DEVICE, check=False)
+            remove_isolated_work()
 
-        stage_production_module()
 
-        # Step 1: Build & activate production daily_record.ko via band11_smoke.py
-        cmd = [
-            sys.executable,
-            "-B",
-            "-u",
-            "scripts/emu/band11_smoke.py",
-            "179",
-            "--region",
-            "cn",
-            "--module",
-            str(STAGE),
-            "--activate",
-            "--keep-device",
-        ]
-        log("Step 1: Running band11_smoke.py to build, deploy, and activate production daily_record.ko...")
-        smoke_log = WORK / "band11_smoke.log"
-        with smoke_log.open("w") as f:
-            res = subprocess.run(cmd, cwd=RUN179 / "canopus", env=env, stdout=f, stderr=subprocess.STDOUT)
-        smoke_out = smoke_log.read_text(errors="replace")
-        log("--- band11_smoke.py output ---")
-        for line in smoke_out.splitlines():
-            log("  " + line)
-        if res.returncode != 0:
-            raise RuntimeError(f"band11_smoke.py failed with rc={res.returncode}")
-    else:
-        log("Step 1: Reusing already-built & activated Daily-Q66-SyncReclaim (--skip-smoke)")
-        ctl(env, "shutdown", DEVICE, check=False)
-        smoke_log = WORK / "band11_smoke.log"
-        if smoke_log.exists():
-            log("--- cached band11_smoke.py output ---")
-            for line in smoke_log.read_text(errors="replace").splitlines():
-                log("  " + line)
+def exercise_sync(env: dict[str, str]) -> int:
+    stage_synthetic_module()
+
+    # Step 1 builds a synthetic test-peer fixture, never a production module.
+    cmd = [
+        sys.executable,
+        "-B",
+        "-u",
+        "scripts/emu/band11_smoke.py",
+        "179",
+        "--region",
+        "cn",
+        "--module",
+        str(STAGE),
+        "--activate",
+        "--keep-device",
+    ]
+    log("Step 1: Building and activating the synthetic Mirage test-peer fixture (not production)...")
+    smoke_log = WORK / "band11_smoke.log"
+    with smoke_log.open("w") as f:
+        res = subprocess.run(cmd, cwd=RUN179 / "canopus", env=env, stdout=f, stderr=subprocess.STDOUT)
+    log(f"Installer log saved under {smoke_log}")
+    if res.returncode != 0:
+        raise RuntimeError(f"band11_smoke.py failed with rc={res.returncode}")
 
     abstates = sorted(TMP.glob("canopus-b11-*/abstate"))
     if not abstates:
@@ -333,6 +389,10 @@ def main() -> int:
     abstate = abstates[-1]
     log(f"Using abstate={abstate}")
 
+    return record_and_sync(env, abstate)
+
+
+def record_and_sync(env: dict[str, str], abstate: Path) -> int:
     try:
         # Step 2: Boot, open Daily Record UI, record Session 1 (~10s) and Session 2 (~6s)
         boot_and_activate(env, abstate, "rec")
@@ -381,8 +441,11 @@ def main() -> int:
             raise RuntimeError(f"Expected active Session 2 WAVs (1.wav), got: {pre_files}")
         if "seg_times.bin" not in pre_files or "a1_times.bin" not in pre_files:
             raise RuntimeError(f"Expected seg_times.bin and a1_times.bin before sync, got: {pre_files}")
+        expected_wavs = sorted(hashlib.sha256(ctl_bytes(
+            env, "fs", "get", DEVICE, "nand_data", f"/canopus/m.daily_record/{name}"
+        )).digest() for name in all_pre_wavs)
 
-        # Step 3: Reboot, activate, open Daily Record UI, toggle Export: ON, verify AutoFree: ON
+        # Step 3: Reboot, activate, open Daily Record UI, explicitly enable Export and AutoFree.
         port, key, addr = boot_and_activate(env, abstate, "sync")
         open_daily_record_ui(env, "sync")
         ctl(env, "screenshot", DEVICE, SHOTS / "sync-04-before-export-on.png")
@@ -391,11 +454,17 @@ def main() -> int:
         ctl(env, "tap", DEVICE, 106, 421)
         time.sleep(1.5)
         ctl(env, "screenshot", DEVICE, SHOTS / "sync-05-export-on.png")
+        if not toggle_is_on(SHOTS / "sync-05-export-on.png", 421):
+            raise RuntimeError("Synthetic export is unavailable")
 
-        log("Step 3b: Scrolling down to capture AutoFree: ON (enabled by default)...")
+        log("Step 3b: Scrolling down to explicitly enable AutoFree (default is OFF)...")
         ctl(env, "swipe", DEVICE, 106, 450, 106, 150, 250)
         time.sleep(1.2)
+        ctl(env, "tap", DEVICE, 106, 466)
+        time.sleep(1.0)
         ctl(env, "screenshot", DEVICE, SHOTS / "sync-06-autofree-visible.png")
+        if not toggle_is_on(SHOTS / "sync-06-autofree-visible.png", 466):
+            raise RuntimeError("AutoFree did not turn ON; refusing to run the reclaim test")
 
         # Scroll back up so top banner + hooks line are visible
         ctl(env, "swipe", DEVICE, 106, 150, 106, 450, 250)
@@ -404,10 +473,11 @@ def main() -> int:
         # Step 4: Drive real AstroBox-NG headless sync over live RFCOMM + CanopusConnect
         log(
             f"Step 4: Launching AstroBox-NG headless E2E ({E2E_BIN}) against {DEVICE} "
-            f"(port={port}, mac={addr}, expected_segs={len(all_pre_wavs)})..."
+            f"(expected_segs={len(all_pre_wavs)})..."
         )
         e2e_env = dict(
             os.environ,
+            TMPDIR=str(TMP),
             E2E_DATA_DIR=str(E2E_DATA),
             E2E_MAC=addr,
             E2E_AUTHKEY=key,
@@ -431,9 +501,18 @@ def main() -> int:
         e2e_out = (e2e_res.stdout or "") + (e2e_res.stderr or "")
         log("--- astrobox-mirage-e2e output ---")
         for line in e2e_out.splitlines():
-            log("  " + line)
+            if "[PERSIST OK]" in line or "PASS astrobox-mirage-e2e:" in line:
+                log("  " + line)
         if e2e_res.returncode != 0:
+            (WORK / "host-failure.log").write_text(e2e_out.replace(key, "[redacted]").replace(addr, "[redacted]"))
             raise RuntimeError(f"astrobox-mirage-e2e failed with rc={e2e_res.returncode}")
+        if "PASS astrobox-mirage-e2e:" not in e2e_out:
+            raise RuntimeError("Missing AstroBox plugin reload verification")
+        saved_wavs = sorted(hashlib.sha256(path.read_bytes()).digest()
+                            for path in E2E_DATA.glob("plugin-data/*/files/persist/*.wav"))
+        if not saved_wavs or saved_wavs != expected_wavs:
+            raise RuntimeError("Persisted WAVs differ from the pre-sync watch recordings")
+        log(f"Verified SHA-256 of all {len(saved_wavs)} persisted WAVs against the source")
 
         # Capture post-sync watch screenshot
         ctl(env, "tap", DEVICE, 106, 30)
@@ -446,6 +525,11 @@ def main() -> int:
         time.sleep(2.0)
         post_ls_raw = ctl(env, "fs", "ls", DEVICE, "nand_data", "/canopus/m.daily_record")
         log("AFTER SYNC /canopus/m.daily_record:\n" + post_ls_raw.strip())
+        if "config.bin" not in parse_fs_ls(post_ls_raw):
+            raise RuntimeError("Expected persisted AutoFree config.bin after sync")
+        config_raw = ctl_bytes(env, "fs", "get", DEVICE, "nand_data", "/canopus/m.daily_record/config.bin")
+        validate_autofree_config(config_raw)
+        log("Verified DRC1 AutoFree flags=0x06 (enabled + explicit opt-in) and CRC")
 
         post_files = parse_fs_ls(post_ls_raw)
         rem_wavs = [f for f in post_files if f.endswith(".wav")]
@@ -463,21 +547,13 @@ def main() -> int:
             )
 
         log(
-            f"PASS ALL CHECKS: {len(all_pre_wavs)} segments across 2 sessions (archived + active) "
-            "recorded on production daily_record.ko, synced via real AstroBox-NG Two-Phase Persist-Before-Commit, "
-            "verified on disk & across plugin reload, and immediately reclaimed from watch NAND!"
+            f"PASS ALL CHECKS: {len(all_pre_wavs)} segments across 2 sessions from the synthetic test-peer fixture "
+            "synced via AstroBox-NG, verified on disk & across plugin reload, and immediately reclaimed from watch NAND!"
         )
         return 0
-    finally:
-        log("Shutting down our Mirage device cleanly...")
-        ctl(env, "shutdown", DEVICE, check=False)
-        (SCRIPT_DIR / "run.log").write_text("\n".join(LOG_LINES) + "\n")
-        if not args.keep_tmp:
-            ctl(env, "delete", DEVICE, check=False)
-            if WORK.exists():
-                shutil.rmtree(WORK, ignore_errors=True)
-            if BUILD_WORK.exists():
-                shutil.rmtree(BUILD_WORK, ignore_errors=True)
+    except Exception as exc:
+        log(f"Sync verification failed ({type(exc).__name__})")
+        raise
 
 
 if __name__ == "__main__":
