@@ -343,11 +343,12 @@ mod device_ui {
     use super::*;
     use aeris_ui::device::{
         cards,
-        header::{HeaderBar, HeaderOptions, HeaderStyle},
         lv::{self, Font, Obj},
         page,
         router::firmware_back,
     };
+    use aeris_ui::geometry::Rect;
+    use aeris_ui::header::ShrinkingTitleLayout;
     use aeris_ui::theme::Color;
     use canopus_abi::{AppEntryV1, ContextV1};
     use canopus_runtime::launcher;
@@ -366,7 +367,6 @@ mod device_ui {
     const DISPLAY_NAME_ZH_HANT: &[u8] = "日常錄音\0".as_bytes();
     const PAGE_NAME: &[u8] = b"daily_record_main\0";
     const REFRESH_PERIOD_MS: u32 = 250;
-    const TOGGLE_OFF_COLOR: u32 = 0x2C2C2E;
 
     static CONTEXT: AtomicPtr<ContextV1> = AtomicPtr::new(core::ptr::null_mut());
     static APP_ID: AtomicU32 = AtomicU32::new(0);
@@ -375,12 +375,52 @@ mod device_ui {
     static mut PAGE_DESCRIPTOR: core::mem::MaybeUninit<firmware_page_descriptor> =
         core::mem::MaybeUninit::uninit();
 
+    const HEADER_HEIGHT: i32 = 82;
+    const SWITCH_OFF_COLOR: u32 = 0x3A3A3C;
+    const DISABLED_BTN_COLOR: u32 = 0x2C2C2E;
+
+    struct CompactHeader {
+        title_label: Obj,
+        shrinking: ShrinkingTitleLayout,
+    }
+
+    impl CompactHeader {
+        fn update_scroll(&self, scroll_y: i32) {
+            if self.title_label.is_null() {
+                return;
+            }
+            let scale = self.shrinking.scale(scroll_y, 24).min(256);
+            lv::style(self.title_label, lv::TRANSFORM_SCALE_X, scale);
+            lv::style(self.title_label, lv::TRANSFORM_SCALE_Y, scale);
+        }
+    }
+
+    struct SwitchWidget {
+        track: Obj,
+        thumb: Obj,
+    }
+
+    impl SwitchWidget {
+        fn set_selected(&self, selected: bool) {
+            if self.track.is_null() || self.thumb.is_null() {
+                return;
+            }
+            let color = if selected {
+                Color::Switch.resolve()
+            } else {
+                SWITCH_OFF_COLOR
+            };
+            lv::style(self.track, 28, color);
+            unsafe { lvx_object_align(self.thumb, 1, if selected { 36 } else { 4 }, 4) };
+        }
+    }
+
     struct UiHandles {
         active: bool,
         interactive: bool,
         timer: *mut c_void,
         scroll: Obj,
-        header: Option<HeaderBar>,
+        header: Option<CompactHeader>,
         pending_wavs: u32,
         pending_ticks: u8,
         banner_dot: Obj,
@@ -393,12 +433,9 @@ mod device_ui {
         hooks_label: Obj,
         action_btn: Obj,
         action_label: Obj,
-        export_btn: Obj,
-        export_label: Obj,
-        sleep_btn: Obj,
-        sleep_label: Obj,
-        autofree_btn: Obj,
-        autofree_label: Obj,
+        export_switch: Option<SwitchWidget>,
+        sleep_switch: Option<SwitchWidget>,
+        autofree_switch: Option<SwitchWidget>,
     }
 
     static mut UI: UiHandles = UiHandles {
@@ -419,12 +456,9 @@ mod device_ui {
         hooks_label: core::ptr::null_mut(),
         action_btn: core::ptr::null_mut(),
         action_label: core::ptr::null_mut(),
-        export_btn: core::ptr::null_mut(),
-        export_label: core::ptr::null_mut(),
-        sleep_btn: core::ptr::null_mut(),
-        sleep_label: core::ptr::null_mut(),
-        autofree_btn: core::ptr::null_mut(),
-        autofree_label: core::ptr::null_mut(),
+        export_switch: None,
+        sleep_switch: None,
+        autofree_switch: None,
     };
 
     pub fn set_context(ctx: *const ContextV1) {
@@ -501,14 +535,14 @@ mod device_ui {
         unsafe { lvx_label_set_text(label, cbuf.as_ptr()) };
     }
 
-    fn update_toggle_button(btn: Obj, label: Obj, text: &str, enabled: bool) {
-        let color = if enabled {
-            Color::Switch.resolve()
+    fn primary_btn_color(recording: RecordingUiState) -> u32 {
+        if recording == RecordingUiState::RestartRequired || recording == RecordingUiState::Saving {
+            DISABLED_BTN_COLOR
+        } else if is_primary_button_active(recording) {
+            Color::Error.resolve()
         } else {
-            TOGGLE_OFF_COLOR
-        };
-        lv::style(btn, 28, color);
-        update_label(label, text);
+            Color::Accent.resolve()
+        }
     }
 
     fn recovery_text(code: u32) -> &'static str {
@@ -533,13 +567,9 @@ mod device_ui {
         }
     }
 
-    fn primary_btn_color(recording: RecordingUiState) -> u32 {
-        if recording == RecordingUiState::RestartRequired {
-            TOGGLE_OFF_COLOR
-        } else if is_primary_button_active(recording) {
-            Color::Error.resolve()
-        } else {
-            Color::Accent.resolve()
+    fn primary_dot_style(obj: Obj, color: u32) {
+        if !obj.is_null() {
+            lv::style(obj, 28, color);
         }
     }
 
@@ -559,7 +589,7 @@ mod device_ui {
         let mut b3 = [0u8; 48];
         let mut b4 = [0u8; 48];
 
-        lv::style(ui.banner_dot, 28, banner_dot_color(&snap));
+        primary_dot_style(ui.banner_dot, banner_dot_color(&snap));
         if ui.recovery_code != snap.startup_recovery {
             update_label(ui.recovery_label, recovery_text(snap.startup_recovery));
             ui.recovery_code = snap.startup_recovery;
@@ -572,32 +602,20 @@ mod device_ui {
             format_hooks_pending_line(&snap, ui.pending_wavs, &mut b4),
         );
 
-        lv::style(ui.action_btn, 28, primary_btn_color(snap.recording));
+        if !ui.action_btn.is_null() {
+            lv::style(ui.action_btn, 28, primary_btn_color(snap.recording));
+        }
         update_label(ui.action_label, primary_button_label(snap.recording));
 
-        let export_on = crate::is_export_enabled();
-        update_toggle_button(
-            ui.export_btn,
-            ui.export_label,
-            export_toggle_label(export_on),
-            export_on,
-        );
-
-        let sleep_on = crate::is_sleep_pause_enabled();
-        update_toggle_button(
-            ui.sleep_btn,
-            ui.sleep_label,
-            sleep_pause_toggle_label(sleep_on),
-            sleep_on,
-        );
-
-        let autofree_on = crate::is_auto_free_enabled();
-        update_toggle_button(
-            ui.autofree_btn,
-            ui.autofree_label,
-            auto_free_toggle_label(autofree_on),
-            autofree_on,
-        );
+        if let Some(ref sw) = ui.export_switch {
+            sw.set_selected(crate::is_export_enabled());
+        }
+        if let Some(ref sw) = ui.sleep_switch {
+            sw.set_selected(crate::is_sleep_pause_enabled());
+        }
+        if let Some(ref sw) = ui.autofree_switch {
+            sw.set_selected(crate::is_auto_free_enabled());
+        }
     }
 
     fn refresh_ui() {
@@ -676,46 +694,173 @@ mod device_ui {
         refresh_ui_inner(false);
     }
 
-    unsafe fn create_toggle_button(
+    unsafe fn create_compact_header(
+        screen: Obj,
+        viewport: aeris_ui::geometry::Viewport,
+        title: &str,
+    ) -> Option<CompactHeader> {
+        let bounds = viewport.bounds();
+        let root = lv::background(screen, bounds.w, HEADER_HEIGHT, Color::Background.resolve(), 0);
+        if root.is_null() {
+            return None;
+        }
+        unsafe {
+            style_box(root, bounds.w, HEADER_HEIGHT, Color::Background.resolve(), 248, 0);
+            lvx_object_align(root, 1, 0, 0);
+            lvx_object_clear_flag(root, lv::CLICKABLE | lv::SCROLLABLE);
+        }
+        // Band 11 curved ArcClock matching AerisUI.ArcClock geometry.
+        let face = lv::background(root, 90, 36, 0, 0);
+        let time = page::clock_bytes();
+        if !face.is_null() {
+            unsafe {
+                style_box(face, 90, 36, 0, 0, 0);
+                lvx_object_align(face, 1, (bounds.w - 90) / 2, 2);
+                lvx_object_clear_flag(face, lv::CLICKABLE | lv::SCROLLABLE);
+            }
+            for (digit, x, y, angle) in [
+                (time[0], 6, 6, -150i32),
+                (time[1], 22, 3, -70),
+                (time[2], 36, 2, 0),
+                (time[3], 48, 3, 70),
+                (time[4], 64, 6, 150),
+            ] {
+                let glyph = unsafe {
+                    lv::label(
+                        face,
+                        &[digit, 0],
+                        x,
+                        y,
+                        22,
+                        28,
+                        Color::PrimaryText.resolve(),
+                        Font::Small24,
+                    )
+                };
+                if !glyph.is_null() {
+                    lv::style(glyph, lv::TRANSFORM_PIVOT_X, 11);
+                    lv::style(glyph, lv::TRANSFORM_PIVOT_Y, 14);
+                    lv::style(glyph, 110, angle as u32); // LV_STYLE_TRANSFORM_ROTATION = 110
+                }
+            }
+        }
+        let shrinking = ShrinkingTitleLayout::new(viewport);
+        let title_w = bounds.w - 8;
+        let title_label = unsafe {
+            cards::text_font(
+                root,
+                title,
+                4,
+                36,
+                title_w,
+                34,
+                Color::PrimaryText.resolve(),
+                Font::Medium24,
+                24,
+            )
+        };
+        if !title_label.is_null() {
+            unsafe {
+                lvx_label_set_text_align_center(title_label);
+                lvx_label_set_long_mode(title_label, 1);
+            }
+            lv::style(title_label, lv::TRANSFORM_PIVOT_X, (title_w / 2) as u32);
+            lv::style(title_label, lv::TRANSFORM_PIVOT_Y, 0);
+        }
+        Some(CompactHeader {
+            title_label,
+            shrinking,
+        })
+    }
+
+    unsafe fn aeris_card_in(parent: Obj, area: Rect, viewport: aeris_ui::geometry::Viewport) -> Obj {
+        let radius = aeris_ui::card::CardSpacing::for_viewport(viewport).radius;
+        let card = unsafe { lv::background(parent, area.w, area.h, 0x1C1C1E, radius) };
+        if !card.is_null() {
+            unsafe {
+                style_box(card, area.w, area.h, 0x1C1C1E, 255, radius);
+                lvx_object_align(card, 1, area.x, area.y);
+                lvx_object_clear_flag(card, lv::SCROLLABLE);
+            }
+        }
+        card
+    }
+
+    unsafe fn create_switch_card(
         parent: Obj,
+        x: i32,
         y: i32,
-        text: &str,
+        width: i32,
+        viewport: aeris_ui::geometry::Viewport,
+        title: &str,
+        subtitle: &str,
         enabled: bool,
         cb: LvxEventCallback,
-    ) -> (Obj, Obj) {
-        let color = if enabled {
-            Color::Switch.resolve()
-        } else {
-            TOGGLE_OFF_COLOR
-        };
-        let btn = unsafe { lv::background(parent, 204, 58, color, 24) };
-        let mut label = core::ptr::null_mut();
-        if !btn.is_null() {
-            unsafe {
-                style_box(btn, 204, 58, color, 255, 24);
-                lvx_object_align(btn, 1, 4, y);
-                lvx_object_clear_flag(btn, lv::SCROLLABLE);
-                lvx_object_add_flag(btn, lv::CLICKABLE);
+    ) -> (i32, Option<SwitchWidget>) {
+        let height = 104;
+        let card = unsafe { aeris_card_in(parent, Rect::new(x, y, width, height), viewport) };
+        let widget = if !card.is_null() {
+            unsafe { lvx_object_add_flag(card, lv::CLICKABLE) };
+            lv::bind(card, cb, 0);
+            let track_color = if enabled {
+                Color::Switch.resolve()
+            } else {
+                SWITCH_OFF_COLOR
+            };
+            let track = unsafe { lv::background(card, 64, 32, track_color, 16) };
+            let mut thumb = core::ptr::null_mut();
+            if !track.is_null() {
+                unsafe {
+                    style_box(track, 64, 32, track_color, 255, 16);
+                    lvx_object_align(track, 1, (width - 64) / 2, 12);
+                    lvx_object_clear_flag(track, lv::CLICKABLE | lv::SCROLLABLE);
+                }
+                thumb = unsafe { lv::background(track, 24, 24, 0xFFFFFF, 12) };
+                if !thumb.is_null() {
+                    unsafe {
+                        style_box(thumb, 24, 24, 0xFFFFFF, 255, 12);
+                        lvx_object_align(thumb, 1, if enabled { 36 } else { 4 }, 4);
+                        lvx_object_clear_flag(thumb, lv::CLICKABLE | lv::SCROLLABLE);
+                    }
+                }
             }
-            lv::bind(btn, cb, 0);
-            label = unsafe {
+            let title_lbl = unsafe {
                 cards::text_font(
-                    btn,
-                    text,
-                    10,
-                    16,
-                    184,
-                    26,
-                    0xFFFFFF,
-                    Font::Small24,
+                    card,
+                    title,
+                    12,
+                    50,
+                    width - 24,
+                    24,
+                    Color::PrimaryText.resolve(),
+                    Font::Medium24,
                     20,
                 )
             };
-            if !label.is_null() {
-                unsafe { lvx_label_set_text_align_center(label) };
+            if !title_lbl.is_null() {
+                unsafe { lvx_label_set_text_align_center(title_lbl) };
             }
-        }
-        (btn, label)
+            let sub_lbl = unsafe {
+                cards::text_font(
+                    card,
+                    subtitle,
+                    12,
+                    78,
+                    width - 24,
+                    24,
+                    Color::SecondaryText.resolve_or(0xAAAAAA),
+                    Font::Small24,
+                    16,
+                )
+            };
+            if !sub_lbl.is_null() {
+                unsafe { lvx_label_set_text_align_center(sub_lbl) };
+            }
+            Some(SwitchWidget { track, thumb })
+        } else {
+            None
+        };
+        (height, widget)
     }
 
     extern "C" fn page_on_signal(
@@ -772,45 +917,40 @@ mod device_ui {
                 return -1;
             }
             let viewport = aeris_ui::device::display_profile().viewport;
-            let scroll = page::scroll_with_options(
+            let bounds = viewport.bounds();
+            style_box(screen, bounds.w, bounds.h, Color::Background.resolve(), 255, 0);
+            lvx_object_align(screen, 1, 0, 0);
+
+            let header = create_compact_header(screen, viewport, strings.app_title);
+
+            let scroll = page::scroll_in(
                 screen,
-                page::ScrollOptions {
-                    reveal_cards_on_scroll: true,
-                },
+                Rect::new(0, HEADER_HEIGHT, bounds.w, bounds.h - HEADER_HEIGHT),
             );
             if scroll.is_null() {
                 return -1;
             }
+            style_box(scroll, bounds.w, bounds.h - HEADER_HEIGHT, 0, 0, 0);
+            lvx_object_align(scroll, 1, 0, HEADER_HEIGHT);
 
-            let header = HeaderBar::new_for_viewport(
-                screen,
-                viewport,
-                strings.app_title,
-                Some(scroll),
-                HeaderOptions {
-                    style: HeaderStyle::Top,
-                    large_title: true,
-                    on_left: None,
-                    on_right: None,
-                },
-            );
-            page::scroll_bars(scroll, header.as_ref().map(|h| h as &dyn page::PageBar), None);
             if let Some(ref h) = header {
                 h.update_scroll(lvx_object_scroll_y(scroll));
             }
             lvx_event_add(scroll, on_scroll, 11, core::ptr::null_mut());
             lvx_event_add(scroll, on_scroll, 12, core::ptr::null_mut());
 
-            // Status summary banner at top of scroll container (204 x 96 on 212 px Q66).
+            let inset = 4;
+            let card_width = viewport.bounds().w - 2 * inset;
+            let mut y = 4;
+
+            // Status summary banner using standard AerisUI.Card container.
             let banner_color = banner_dot_color(&snap);
-            let banner = lv::background(scroll, 204, 96, 0x1C1C1E, 26);
+            let banner = aeris_card_in(scroll, Rect::new(inset, y, card_width, 96), viewport);
             let mut banner_dot = core::ptr::null_mut();
             let mut banner_title_label = core::ptr::null_mut();
             let mut recovery_label = core::ptr::null_mut();
             if !banner.is_null() {
-                style_box(banner, 204, 96, 0x1C1C1E, 255, 26);
-                lvx_object_align(banner, 1, 4, 4);
-                lvx_object_clear_flag(banner, lv::CLICKABLE | lv::SCROLLABLE);
+                lvx_object_clear_flag(banner, lv::CLICKABLE);
                 let dot = lv::background(banner, 14, 14, banner_color, 7);
                 if !dot.is_null() {
                     style_box(dot, 14, 14, banner_color, 255, 7);
@@ -823,7 +963,7 @@ mod device_ui {
                     strings.banner_title,
                     36,
                     12,
-                    154,
+                    card_width - 50,
                     28,
                     Color::PrimaryText.resolve(),
                     Font::Medium24,
@@ -834,31 +974,30 @@ mod device_ui {
                     recovery_text(snap.startup_recovery),
                     14,
                     50,
-                    176,
+                    card_width - 28,
                     24,
                     Color::SecondaryText.resolve_or(0xAAAAAA),
                     Font::Small24,
                     20,
                 );
             }
+            y += 96 + 8;
 
-            // Live metrics & status card (204 x 124, single-column).
-            let card = lv::background(scroll, 204, 124, 0x1C1C1E, 26);
+            // Live metrics & status card using standard AerisUI.Card container.
+            let card = aeris_card_in(scroll, Rect::new(inset, y, card_width, 124), viewport);
             let mut state_label = core::ptr::null_mut();
             let mut stats_label = core::ptr::null_mut();
             let mut space_label = core::ptr::null_mut();
             let mut hooks_label = core::ptr::null_mut();
             if !card.is_null() {
-                style_box(card, 204, 124, 0x1C1C1E, 255, 26);
-                lvx_object_align(card, 1, 4, 108);
-                lvx_object_clear_flag(card, lv::CLICKABLE | lv::SCROLLABLE);
+                lvx_object_clear_flag(card, lv::CLICKABLE);
                 state_label = cards::text_font(
                     card,
                     format_state_line(&snap, &mut b1),
                     12,
                     10,
-                    180,
-                    26,
+                    card_width - 24,
+                    24,
                     Color::PrimaryText.resolve(),
                     Font::Medium24,
                     20,
@@ -870,9 +1009,9 @@ mod device_ui {
                     card,
                     format_stats_line(&snap, &mut b2),
                     12,
-                    38,
-                    180,
-                    26,
+                    36,
+                    card_width - 24,
+                    24,
                     Color::PrimaryText.resolve(),
                     Font::Small24,
                     20,
@@ -884,8 +1023,8 @@ mod device_ui {
                     card,
                     format_space_line(&snap, &mut b3),
                     12,
-                    66,
-                    180,
+                    62,
+                    card_width - 24,
                     24,
                     Color::SecondaryText.resolve_or(0xAAAAAA),
                     Font::Small24,
@@ -895,8 +1034,8 @@ mod device_ui {
                     card,
                     format_hooks_pending_line(&snap, pending_wavs, &mut b4),
                     12,
-                    92,
-                    180,
+                    88,
+                    card_width - 24,
                     22,
                     Color::SecondaryText.resolve_or(0xAAAAAA),
                     Font::Small24,
@@ -906,24 +1045,26 @@ mod device_ui {
                     lvx_label_set_long_mode(hooks_label, 1);
                 }
             }
+            y += 124 + 8;
 
-            let initial_btn_text = primary_button_label(snap.recording);
+            // Primary recording capsule button (AerisUI pill geometry).
+            let btn_h = 64;
             let initial_btn_color = primary_btn_color(snap.recording);
-            let action_btn = lv::background(scroll, 204, 72, initial_btn_color, 36);
+            let action_btn = lv::background(scroll, card_width, btn_h, initial_btn_color, 32);
             let mut action_label = core::ptr::null_mut();
             if !action_btn.is_null() {
-                style_box(action_btn, 204, 72, initial_btn_color, 255, 36);
-                lvx_object_align(action_btn, 1, 4, 242);
+                style_box(action_btn, card_width, btn_h, initial_btn_color, 255, 32);
+                lvx_object_align(action_btn, 1, inset, y);
                 lvx_object_clear_flag(action_btn, lv::SCROLLABLE);
                 lvx_object_add_flag(action_btn, lv::CLICKABLE);
                 lv::bind(action_btn, on_toggle_click, 0);
                 action_label = cards::text_font(
                     action_btn,
-                    initial_btn_text,
+                    primary_button_label(snap.recording),
                     12,
-                    20,
-                    180,
-                    32,
+                    18,
+                    card_width - 24,
+                    28,
                     0xFFFFFF,
                     Font::Medium24,
                     24,
@@ -932,39 +1073,53 @@ mod device_ui {
                     lvx_label_set_text_align_center(action_label);
                 }
             }
+            y += btn_h + 8;
 
-            let export_on = crate::is_export_enabled();
-            let (export_btn, export_label) = create_toggle_button(
+            // Standard AerisUI Switch cards.
+            let (export_h, export_switch) = create_switch_card(
                 scroll,
-                324,
-                export_toggle_label(export_on),
-                export_on,
+                inset,
+                y,
+                card_width,
+                viewport,
+                strings.switch_export_title,
+                strings.switch_export_sub,
+                crate::is_export_enabled(),
                 on_export_toggle_click,
             );
+            y += export_h + 8;
 
-            let sleep_on = crate::is_sleep_pause_enabled();
-            let (sleep_btn, sleep_label) = create_toggle_button(
+            let (sleep_h, sleep_switch) = create_switch_card(
                 scroll,
-                392,
-                sleep_pause_toggle_label(sleep_on),
-                sleep_on,
+                inset,
+                y,
+                card_width,
+                viewport,
+                strings.switch_sleep_title,
+                strings.switch_sleep_sub,
+                crate::is_sleep_pause_enabled(),
                 on_sleep_toggle_click,
             );
+            y += sleep_h + 8;
 
-            let autofree_on = crate::is_auto_free_enabled();
-            let (autofree_btn, autofree_label) = create_toggle_button(
+            let (autofree_h, autofree_switch) = create_switch_card(
                 scroll,
-                460,
-                auto_free_toggle_label(autofree_on),
-                autofree_on,
+                inset,
+                y,
+                card_width,
+                viewport,
+                strings.switch_autofree_title,
+                strings.switch_autofree_sub,
+                crate::is_auto_free_enabled(),
                 on_autofree_toggle_click,
             );
+            y += autofree_h + 8;
 
             // Bottom scroll breathing room for rounded Band 11 display.
-            let spacer = lv::background(scroll, 204, 24, 0, 0);
+            let spacer = lv::background(scroll, card_width, 24, 0, 0);
             if !spacer.is_null() {
-                style_box(spacer, 204, 24, 0, 0, 0);
-                lvx_object_align(spacer, 1, 4, 526);
+                style_box(spacer, card_width, 24, 0, 0, 0);
+                lvx_object_align(spacer, 1, inset, y);
                 lvx_object_clear_flag(spacer, lv::CLICKABLE | lv::SCROLLABLE);
             }
 
@@ -985,12 +1140,9 @@ mod device_ui {
             ui.hooks_label = hooks_label;
             ui.action_btn = action_btn;
             ui.action_label = action_label;
-            ui.export_btn = export_btn;
-            ui.export_label = export_label;
-            ui.sleep_btn = sleep_btn;
-            ui.sleep_label = sleep_label;
-            ui.autofree_btn = autofree_btn;
-            ui.autofree_label = autofree_label;
+            ui.export_switch = export_switch;
+            ui.sleep_switch = sleep_switch;
+            ui.autofree_switch = autofree_switch;
             ui.timer = lvx_timer_create(refresh_timer, REFRESH_PERIOD_MS, core::ptr::null_mut());
         }
         0
@@ -1039,12 +1191,9 @@ mod device_ui {
         ui.hooks_label = core::ptr::null_mut();
         ui.action_btn = core::ptr::null_mut();
         ui.action_label = core::ptr::null_mut();
-        ui.export_btn = core::ptr::null_mut();
-        ui.export_label = core::ptr::null_mut();
-        ui.sleep_btn = core::ptr::null_mut();
-        ui.sleep_label = core::ptr::null_mut();
-        ui.autofree_btn = core::ptr::null_mut();
-        ui.autofree_label = core::ptr::null_mut();
+        ui.export_switch = None;
+        ui.sleep_switch = None;
+        ui.autofree_switch = None;
         0
     }
 }

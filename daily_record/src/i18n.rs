@@ -109,8 +109,11 @@ unsafe fn read_system_language(ctx: *const canopus_abi::CanopusContext) -> Optio
     let get_prop = unsafe { (*sys).get_property };
     let keys = [
         c"persist.locale",
+        c"persist.selected_local",
         c"ro.system.language",
         c"persist.sys.locale",
+        c"ro.system.region",
+        c"persist.miwear_companion_region",
     ];
     let mut buf = [0u8; 32];
     for key in keys {
@@ -167,6 +170,12 @@ pub struct Strings {
     pub toggle_sleep_off: &'static str,
     pub toggle_autofree_on: &'static str,
     pub toggle_autofree_off: &'static str,
+    pub switch_export_title: &'static str,
+    pub switch_export_sub: &'static str,
+    pub switch_sleep_title: &'static str,
+    pub switch_sleep_sub: &'static str,
+    pub switch_autofree_title: &'static str,
+    pub switch_autofree_sub: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -207,6 +216,12 @@ const EN: Strings = Strings {
     toggle_sleep_off: "Sleep[Exp]: OFF",
     toggle_autofree_on: "AutoFree: ON",
     toggle_autofree_off: "AutoFree: OFF",
+    switch_export_title: "Export",
+    switch_export_sub: "Allow phone sync",
+    switch_sleep_title: "Sleep [Exp]",
+    switch_sleep_sub: "Auto-pause in sleep",
+    switch_autofree_title: "AutoFree",
+    switch_autofree_sub: "Reclaim synced",
 };
 
 const ZH_HANS: Strings = Strings {
@@ -247,6 +262,12 @@ const ZH_HANS: Strings = Strings {
     toggle_sleep_off: "睡眠[实验]: 关",
     toggle_autofree_on: "自动释放: 开",
     toggle_autofree_off: "自动释放: 关",
+    switch_export_title: "导出",
+    switch_export_sub: "允许同步到手机",
+    switch_sleep_title: "睡眠 [实验]",
+    switch_sleep_sub: "入睡自动暂停",
+    switch_autofree_title: "自动释放",
+    switch_autofree_sub: "同步后删除原件",
 };
 
 const ZH_HANT: Strings = Strings {
@@ -287,6 +308,12 @@ const ZH_HANT: Strings = Strings {
     toggle_sleep_off: "睡眠[實驗]: 關",
     toggle_autofree_on: "自動釋放: 開",
     toggle_autofree_off: "自動釋放: 關",
+    switch_export_title: "匯出",
+    switch_export_sub: "允許同步至手機",
+    switch_sleep_title: "睡眠 [實驗]",
+    switch_sleep_sub: "入睡自動暫停",
+    switch_autofree_title: "自動釋放",
+    switch_autofree_sub: "同步後刪除原件",
 };
 
 pub fn strings() -> &'static Strings {
