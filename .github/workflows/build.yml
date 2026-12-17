@@ -1,0 +1,148 @@
+name: Build .canopus and .abp
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CANOPUS_REV: 252548fe0f79a9ef119db59c890aa61d4b2aac13
+
+jobs:
+  build-abp:
+    name: Build AstroBox plugin (.abp)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32-wasip2)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: astrobox
+
+      - name: Run astrobox host tests
+        working-directory: astrobox
+        run: cargo test --target x86_64-unknown-linux-gnu
+
+      - name: Build and package daily-record.abp
+        run: python3 astrobox/scripts/build_dist.py --release --package
+
+      - name: Upload .abp artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-record-abp
+          path: build/astrobox/dist/daily-record.abp
+          if-no-files-found: error
+
+  build-canopus:
+    name: Build Watch module (.canopus)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM/Clang toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+
+      - name: Install Rust toolchain (thumbv8m.main-none-eabi)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv8m.main-none-eabi
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            daily_record
+
+      - name: Checkout Canopus SDK and CLI
+        run: |
+          git clone https://github.com/AstralSightStudios/Canopus.git "$RUNNER_TEMP/Canopus"
+          git -C "$RUNNER_TEMP/Canopus" checkout --detach "$CANOPUS_REV"
+
+      - name: Build canopus CLI
+        run: |
+          cargo build --release --manifest-path "$RUNNER_TEMP/Canopus/Cargo.toml" --bin canopus
+
+      - name: Fetch Aeris-UI and apply Band 11 (.179) patch
+        run: bash third_party/fetch-aeris-ui.sh
+
+      - name: Rewrite Canopus path for CI workspace
+        run: |
+          python3 -c '
+          import os, pathlib
+          p = pathlib.Path("daily_record/Cargo.toml")
+          s = p.read_text(encoding="utf-8")
+          p.write_text(s.replace("/Volumes/Yulimfish/Projects/Canopus", os.environ["RUNNER_TEMP"] + "/Canopus"), encoding="utf-8")
+          '
+
+      - name: Run daily-record-core host tests
+        run: cargo test
+
+      - name: Run daily_record host tests
+        working-directory: daily_record
+        run: cargo test
+
+      - name: Build and package daily_record .canopus (Q66CN 4.100.179)
+        working-directory: daily_record
+        env:
+          CANOPUS_ROOT: ${{ runner.temp }}/Canopus
+        run: |
+          mkdir -p dist
+          "$CANOPUS_ROOT/target/release/canopus" package \
+            --manifest Canopus-179.toml \
+            --build \
+            --output dist/daily_record-0.1.0.canopus
+          "$CANOPUS_ROOT/target/release/canopus" package verify dist/daily_record-0.1.0.canopus
+
+      - name: Upload .canopus artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-record-canopus
+          path: daily_record/dist/daily_record-0.1.0.canopus
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-abp, build-canopus]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download .abp artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: daily-record-abp
+          path: release-assets
+
+      - name: Download .canopus artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: daily-record-canopus
+          path: release-assets
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/daily-record.abp
+            release-assets/daily_record-0.1.0.canopus
+          generate_release_notes: true
