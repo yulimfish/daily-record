@@ -363,8 +363,8 @@ mod device_ui {
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
     const DISPLAY_NAME_EN: &[u8] = b"Daily Record\0";
-    const DISPLAY_NAME_ZH_HANS: &[u8] = "日常录音\0".as_bytes();
-    const DISPLAY_NAME_ZH_HANT: &[u8] = "日常錄音\0".as_bytes();
+    const DISPLAY_NAME_ZH_HANS: &[u8] = "全天候记\0".as_bytes();
+    const DISPLAY_NAME_ZH_HANT: &[u8] = "全天候記\0".as_bytes();
     const PAGE_NAME: &[u8] = b"daily_record_main\0";
     const REFRESH_PERIOD_MS: u32 = 250;
 
@@ -840,7 +840,7 @@ mod device_ui {
             if !track.is_null() {
                 unsafe {
                     style_box(track, 64, 32, track_color, 255, 16);
-                    lvx_object_align(track, 1, (width - 64) / 2, 12);
+                    lvx_object_align(track, 1, (width - 64) / 2, 10);
                     lvx_object_clear_flag(track, lv::CLICKABLE | lv::SCROLLABLE);
                 }
                 thumb = unsafe { lv::background(track, 24, 24, 0xFFFFFF, 12) };
@@ -857,7 +857,7 @@ mod device_ui {
                     card,
                     title,
                     12,
-                    50,
+                    48,
                     width - 24,
                     24,
                     Color::PrimaryText.resolve(),
@@ -873,7 +873,7 @@ mod device_ui {
                     card,
                     subtitle,
                     12,
-                    78,
+                    76,
                     width - 24,
                     24,
                     Color::SecondaryText.resolve_or(0xAAAAAA),
@@ -979,19 +979,28 @@ mod device_ui {
             let mut recovery_label = core::ptr::null_mut();
             if !banner.is_null() {
                 lvx_object_clear_flag(banner, lv::CLICKABLE);
-                let dot = lv::background(banner, 14, 14, banner_color, 7);
+                let title_w = match crate::i18n::current_language() {
+                    crate::i18n::Language::En => 98,
+                    _ => 72,
+                };
+                let dot_size = 12;
+                let dot_gap = 6;
+                let group_w = dot_size + dot_gap + title_w;
+                let dot_x = (card_width - group_w) / 2;
+                let title_x = dot_x + dot_size + dot_gap;
+                let dot = lv::background(banner, dot_size, dot_size, banner_color, 6);
                 if !dot.is_null() {
-                    style_box(dot, 14, 14, banner_color, 255, 7);
-                    lvx_object_align(dot, 1, 14, 18);
+                    style_box(dot, dot_size, dot_size, banner_color, 255, 6);
+                    lvx_object_align(dot, 1, dot_x, 27);
                     lvx_object_clear_flag(dot, lv::CLICKABLE | lv::SCROLLABLE);
                     banner_dot = dot;
                 }
                 banner_title_label = cards::text_font(
                     banner,
                     strings.banner_title,
-                    36,
-                    12,
-                    card_width - 50,
+                    title_x,
+                    17,
+                    card_width - title_x - 8,
                     28,
                     Color::PrimaryText.resolve(),
                     Font::Medium24,
@@ -1000,19 +1009,22 @@ mod device_ui {
                 recovery_label = cards::text_font(
                     banner,
                     recovery_text(snap.startup_recovery),
-                    14,
-                    50,
-                    card_width - 28,
+                    12,
+                    52,
+                    card_width - 24,
                     24,
                     Color::SecondaryText.resolve_or(0xAAAAAA),
                     Font::Small24,
                     20,
                 );
+                if !recovery_label.is_null() {
+                    lvx_label_set_text_align_center(recovery_label);
+                }
             }
             y += 96 + 8;
 
             // Live metrics & status card using standard AerisUI.Card container.
-            let card = aeris_card_in(scroll, Rect::new(inset, y, card_width, 124), viewport);
+            let card = aeris_card_in(scroll, Rect::new(inset, y, card_width, 122), viewport);
             let mut state_label = core::ptr::null_mut();
             let mut stats_label = core::ptr::null_mut();
             let mut space_label = core::ptr::null_mut();
@@ -1023,7 +1035,7 @@ mod device_ui {
                     card,
                     format_state_line(&snap, &mut b1),
                     12,
-                    10,
+                    13,
                     card_width - 24,
                     24,
                     Color::PrimaryText.resolve(),
@@ -1032,12 +1044,13 @@ mod device_ui {
                 );
                 if !state_label.is_null() {
                     lvx_label_set_long_mode(state_label, 1);
+                    lvx_label_set_text_align_center(state_label);
                 }
                 stats_label = cards::text_font(
                     card,
                     format_stats_line(&snap, &mut b2),
                     12,
-                    36,
+                    38,
                     card_width - 24,
                     24,
                     Color::PrimaryText.resolve(),
@@ -1046,6 +1059,7 @@ mod device_ui {
                 );
                 if !stats_label.is_null() {
                     lvx_label_set_long_mode(stats_label, 1);
+                    lvx_label_set_text_align_center(stats_label);
                 }
                 space_label = cards::text_font(
                     card,
@@ -1058,6 +1072,9 @@ mod device_ui {
                     Font::Small24,
                     20,
                 );
+                if !space_label.is_null() {
+                    lvx_label_set_text_align_center(space_label);
+                }
                 hooks_label = cards::text_font(
                     card,
                     format_hooks_pending_line(&snap, pending_wavs, &mut b4),
@@ -1071,12 +1088,13 @@ mod device_ui {
                 );
                 if !hooks_label.is_null() {
                     lvx_label_set_long_mode(hooks_label, 1);
+                    lvx_label_set_text_align_center(hooks_label);
                 }
             }
-            y += 124 + 8;
+            y += 122 + 8;
 
             // Primary recording capsule button (AerisUI pill geometry).
-            let btn_h = 64;
+            let btn_h = 65;
             let initial_btn_color = primary_btn_color(snap.recording);
             let action_btn = lv::background(scroll, card_width, btn_h, initial_btn_color, 32);
             let mut action_label = core::ptr::null_mut();
@@ -1090,7 +1108,7 @@ mod device_ui {
                     action_btn,
                     primary_button_label(snap.recording),
                     12,
-                    18,
+                    17,
                     card_width - 24,
                     28,
                     0xFFFFFF,

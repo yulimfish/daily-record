@@ -229,7 +229,7 @@ const EN: Strings = Strings {
 };
 
 const ZH_HANS: Strings = Strings {
-    app_title: "日常录音",
+    app_title: "全天候记",
     banner_title: "录音机",
     recovery_tail: "已恢复尾段",
     recovery_closed: "会话已关闭",
@@ -275,7 +275,7 @@ const ZH_HANS: Strings = Strings {
 };
 
 const ZH_HANT: Strings = Strings {
-    app_title: "日常錄音",
+    app_title: "全天候記",
     banner_title: "錄音機",
     recovery_tail: "已恢復尾段",
     recovery_closed: "會話已關閉",
