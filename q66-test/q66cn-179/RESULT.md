@@ -2,6 +2,14 @@
 
 ## 2026-12-17 录音和同步回归
 
+### 最终插件与手环组合复测
+
+`sync-v4-179.log` 使用 `bf7c13c` 的未注入插件和 `2bfde1a` 的手环源码，在已安装合成对端的 .179 关机副本上重新录制两个会话。真实 AstroBox-NG 宿主同步并重载 3 段，两个会话分别为 159,040 和 96,960 帧。`r4e/verified-time-two.log` 独立复算对象编号、WAV、清单摘要和连续 PCM。显式开启 AutoFree 后配置为 `0x06` 且 CRC 正确，未留下 WAV 或归档元数据。再单独放入 193,964 字节的孤立 WAV，LIST 返回错误 8，零下载，原件未变。
+
+同一插件在 `r4e/boundary-mirage-5vk_ogoy.log` 中拒绝第 32 段后的损坏 End，零下载，原有 66 个文件和配置未变。`r4e/time-mirage-1icgmaun.log` 的停录和重启截图均显示 `Time missing`。宿主因零时间退出 1，插件已保存原件。用持久化目录副本重载并拼接，`r4e/zero-export-asg8tm9a/proof.log` 核对 111,404 字节、55,680 帧完全相同。
+
+`auto-v4/retain-mirage-c9zawe2t.log` 使用独立测试包，仅把宿主的一次同步点击映射到开启自动同步。定时器事件入口和同步源码与 `bf7c13c` 相同。自动同步开启后由宿主定时器触发，重载成功，手环端 72 个归档文件和配置未变。`auto-v4/verified.log` 复算 35 段摘要及连续 11,200 帧。该测试覆盖首次定时触发。
+
 ### AstroBox v4 定时器和握手丢包
 
 `r4c/caps-red3-joined.log` 用手环 Sender 和插件状态机复现握手回包丢失后持续超时。修复绑定后，在 Mirage 上又复现了事件入口问题。`batch-r4-caps-2eltp4bo` 丢掉第一个 CAPS 后没有收到第二包，宿主等待 240 秒退出。AstroBox v4 发送包含 `timerId`、`kind` 和 `payload` 的 JSON，插件此前直接比较整串文字，重试和自动同步均失效。`r4e/timer-red-host.log` 两项失败，修复后 80 项插件测试、4 项握手相关回归通过，覆盖过期及重复事件、连续丢包、迟到回复和重新开启导出。自动同步的触发条件在主机测试中验证。

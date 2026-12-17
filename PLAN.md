@@ -9,6 +9,7 @@ Use only Q66CN 4.100.179, isolated Mirage storage and synthetic audio. See [curr
 - [x] Require a verified per-segment reclaim receipt before deleting the WAV. Exercise missing middle and final WAVs, restored sync, legitimate reclaim and reboot on Mirage with AstroBox-NG.
 - [x] Replay the fourth-round watch candidate on Mirage. Read back seven production sessions after nine checks. Verify 89 WAVs and 90 index records in the separate screen-off probe.
 - [x] Handle v4 JSON timer events, ignore stale callbacks and preserve HELLO bindings after loss. Verify dropped CAPS and 35 retained segments with separate instrumented and unmodified plugins.
+- [x] Repeat two-session sync, reload and explicit reclaim with the final plugin. Use a separate UI fixture to exercise Auto-Sync through the real v4 timeout. Recheck the 32-segment corrupt tail and zero-time export.
 - [x] Verify `Time missing` after failed metadata writes and restart. Compare the original, persisted and exported WAV despite the host rejecting a zero timestamp. Give low space priority.
 - [x] Check the tail of a full 32-segment snapshot before returning the first page. Reproduce silent cleanup of a damaged End on Mirage and cover unindexed active audio in a host regression.
 - [x] Repeat with `23f317b` on Mirage. Confirm LIST error 8 preserves all 66 archive files with AutoFree on. Sync 35 valid segments across batches and verify 72 unchanged archive files with AutoFree off.
