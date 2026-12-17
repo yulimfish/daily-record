@@ -2379,6 +2379,36 @@ mod tests {
     }
 
     #[test]
+    fn full_snapshot_rejects_corrupt_end_before_reclamation() {
+        use crate::sender::{Backend, FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 1, 32);
+        rotate_previous_session(&fs).unwrap();
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0)).with_auto_reclaim(true);
+        let first = first_page(&mut b);
+        let digest = b.manifest_info(&first.id).unwrap().0;
+        fs.files.borrow_mut().insert("a1_idx_33.bin".into(), alloc::vec![0; 513]);
+        assert_eq!(b.list(0, &mut [first; 4]), Err(8));
+        assert_eq!(b.commit(&first.id, &digest), Err(5));
+        assert_eq!(pending_wav_count(&fs), 32);
+        fs.remove(b"a1_idx_33.bin\0").unwrap();
+        assert_eq!(first_page(&mut b).id, first.id);
+    }
+
+    #[test]
+    fn full_snapshot_rejects_an_unindexed_active_tail() {
+        use crate::sender::{FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 1, 32);
+        fs.files.borrow_mut().insert("33.wav".into(), alloc::vec![0; 46]);
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0));
+        assert_eq!(b.refresh_snapshot(), Err(8));
+        assert_eq!(pending_wav_count(&fs), 33);
+    }
+
+    #[test]
     fn duplicate_session_beyond_page_capacity_blocks_reclamation() {
         use crate::sender::{FsBackend, SnapshotStore};
         let fs = MemFs::new();

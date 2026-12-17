@@ -1133,7 +1133,9 @@ impl<'a, F: crate::storage::FsOps> FsBackend<'a, F> {
                 committed: false,
             };
             store.len += 1;
-            store.len < MAX_SNAPSHOT_ENTRIES
+            // Validate the tail even when this segment filled the batch. The
+            // capacity guard above stops at the next present WAV, if any.
+            true
         });
 
         let session = match scan_res {
