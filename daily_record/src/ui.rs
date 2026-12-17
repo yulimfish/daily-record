@@ -1592,9 +1592,9 @@ mod device_ui {
             let mut recovery_label = core::ptr::null_mut();
             if !banner.is_null() {
                 lvx_object_clear_flag(banner, lv::CLICKABLE);
-                let title_w = match crate::i18n::current_language() {
-                    crate::i18n::Language::En => 152,
-                    _ => 120,
+                let (title_w, title_px, title_y) = match crate::i18n::current_language() {
+                    crate::i18n::Language::En => (136, 20, 20),
+                    _ => (120, 24, 17),
                 };
                 let dot_size = 12;
                 let dot_gap = 6;
@@ -1612,12 +1612,12 @@ mod device_ui {
                     banner,
                     strings.banner_title,
                     title_x,
-                    17,
+                    title_y,
                     card_width - title_x - 8,
                     28,
                     Color::PrimaryText.resolve(),
                     Font::Medium24,
-                    24,
+                    title_px,
                 );
                 recovery_label = cards::text_font(
                     banner,

@@ -244,7 +244,7 @@ const EN: Strings = Strings {
     jump_sync_title: "Sync Settings",
     jump_sync_sub: "Export & auto-free",
     jump_advanced_title: "Advanced",
-    jump_advanced_sub: "Quality, sleep & OTA",
+    jump_advanced_sub: "Quality & OTA",
     jump_about_title: "About",
     jump_about_sub: "Version 0.1.0",
     quality_title: "Audio Quality",
