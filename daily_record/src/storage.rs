@@ -883,7 +883,13 @@ fn recover_renamed_wav<F: FsOps>(fs: &F, meta: &SessionMeta, cursor: &mut Cursor
     let mut path = [0u8; 24];
     let n = format_segment_name(meta.active_segment, &mut path);
     let path = &path[..n];
-    if !fs.exists(path) { return Ok(StartupRecovery::ClosedWithoutOpenTail); }
+    if !fs.exists(path) {
+        if meta.verified_pcm_len == 0 { return Ok(StartupRecovery::ClosedWithoutOpenTail); }
+        // Neither possible location contains the checkpointed audio. Keep the
+        // expected length and session identity for diagnosis and manual recovery.
+        quarantine_corrupt_session(fs, OPEN_TMP)?;
+        return Err(StorageError::Recovery(RecoveryError::Verification));
+    }
     let fd = fs.open(path, FS_READ).map_err(|_| StorageError::Io)?;
     let mut header = [0; 44];
     let read = (|| {
@@ -2237,6 +2243,41 @@ mod tests {
             assert!(!fs.exists(b"1.wav\0") && fs.fds.borrow().is_empty());
             checkpoint_session(&fs, &SessionMeta { session_id: [9; 16], ..meta }).unwrap();
         }
+    }
+
+    #[test]
+    fn missing_checkpoint_audio_preserves_evidence_and_allows_new_recording() {
+        for prefix in [0, 1] {
+            let fs = MemFs::new();
+            sealed(&fs, 8, prefix);
+            let previous = fs.files.borrow().clone();
+            let meta = SessionMeta {
+                session_id: [8; 16], active_segment: prefix + 1, first_frame: prefix.into(),
+                verified_pcm_len: 4, sample_rate: 16_000, channels: 1,
+            };
+            checkpoint_session(&fs, &meta).unwrap();
+            assert_eq!(recover_pending_session(&fs), Err(StorageError::Recovery(RecoveryError::Verification)));
+            assert_eq!(fs.files.borrow()["1.bad"], meta.encode());
+            assert!(!fs.exists(SESSION_FILE));
+            assert_eq!(recover_pending_session(&fs), Ok(StartupRecovery::Clean));
+            rotate_previous_session(&fs).unwrap();
+            sealed(&fs, 9, 1);
+            for (name, bytes) in previous {
+                assert_eq!(fs.files.borrow()[&std::format!("a1_{name}")], bytes);
+            }
+            assert_eq!(fs.files.borrow()["1.bad"], meta.encode());
+        }
+    }
+
+    #[test]
+    fn missing_checkpoint_audio_with_zero_verified_bytes_is_empty() {
+        let fs = MemFs::new();
+        checkpoint_session(&fs, &SessionMeta {
+            session_id: [8; 16], active_segment: 1, first_frame: 0,
+            verified_pcm_len: 0, sample_rate: 16_000, channels: 1,
+        }).unwrap();
+        assert_eq!(recover_pending_session(&fs), Ok(StartupRecovery::ClosedWithoutOpenTail));
+        assert!(!fs.exists(SESSION_FILE) && !fs.exists(b"1.bad\0"));
     }
 
     #[test]
