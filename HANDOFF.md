@@ -4,7 +4,7 @@
 
 ### 磁盘与构建路径
 
-- 2026-12-17 用户已清理外置盘 `/Volumes/Yulimfish`；本次核对可用约 449 GiB。后续大体积构建、Mirage 测试库、镜像、模拟验证副本和临时工作区统一放在外置盘，不要默认写入内置盘的 `/private/tmp`、`$TMPDIR` 或旧 `/tmp/astrobox-ng-target`。
+- 2026-12-17 用户已清理外置盘 `/Volumes/Yulimfish`；迁移审查证据后当前可用约 434 GiB（清理时核对为约 449 GiB）。后续大体积构建、Mirage 测试库、镜像、模拟验证副本和临时工作区统一放在外置盘，不要默认写入内置盘的 `/private/tmp`、`$TMPDIR` 或旧 `/tmp/astrobox-ng-target`。
 - AstroBox-NG 源码位于 `/Volumes/Yulimfish/Projects/AstroBox-NG`，后续构建使用 `CARGO_TARGET_DIR="/Volumes/Yulimfish/Projects/AstroBox-NG/target"`。该仓库已忽略 `/target`；核对时该目录尚未创建。`q66-test/q66cn-179/sync_reclaim/verify_sync_reclaim.py` 默认的 `/tmp/astrobox-ng-target/debug/...` 是旧内置盘路径，迁移构建后需用 `Q66_E2E_BIN` / `--e2e-bin` 指向新二进制，或同步修改默认值。
 - 宿主联调程序源码位于 `/private/tmp/astrobox-mirage-e2e`（这是源码目录，不是编译输出，勿直接当缓存删除）。下次编译统一使用 `CARGO_TARGET_DIR="/Volumes/Yulimfish/Projects/AstroBox-NG/target" cargo build --manifest-path "/private/tmp/astrobox-mirage-e2e/Cargo.toml"`，产物为 `/Volumes/Yulimfish/Projects/AstroBox-NG/target/debug/astrobox-mirage-e2e`；联调时通过 `Q66_E2E_BIN` 或 `--e2e-bin` 指向该外置盘产物。旧 `/private/tmp/astrobox-ng-target` 仅是内置盘可删构建缓存。
 - 此前记录中“外置盘仅剩约 35 MiB”只适用于当次构建（历史条目），不再是当前约束。审查证据目录已整体迁移到外置盘 `/Volumes/Yulimfish/evidence/daily-review.V53aRi`，原内置盘目录已移除；迁移保留了文件和软链接，但少数写死旧绝对路径的软链接在归档中会失效。旧 `/private/tmp/astrobox-ng-target` 等内置盘构建/测试目录仍需按需清理，不能视为已自动迁移。
