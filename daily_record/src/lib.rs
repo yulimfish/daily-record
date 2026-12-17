@@ -18,6 +18,7 @@ pub mod config;
 pub mod consent;
 pub mod fs_space;
 pub mod heap;
+pub mod i18n;
 pub mod mic;
 mod protocol;
 mod endpoint;

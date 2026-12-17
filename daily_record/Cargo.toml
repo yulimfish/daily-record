@@ -7,7 +7,8 @@ edition = "2021"
 crate-type = ["staticlib"]
 
 [features]
-default = []
+default = ["i18n"]
+i18n = []
 # Only the isolated synthetic Q66CN fixture can supply this test peer.
 mirage-test-peer = []
 device = [
