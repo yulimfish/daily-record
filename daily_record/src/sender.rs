@@ -1443,6 +1443,7 @@ impl<'a, F: crate::storage::FsOps> Backend for FsBackend<'a, F> {
             if crate::storage::hash_file(self.fs, path).map_err(|_| 8u8)? != Some((u64::from(entry.bytes), entry.sha256)) {
                 return Err(5);
             }
+            crate::storage::mark_reclaimed(self.fs, entry.archive_slot, entry.index_seq, &entry.session, &entry.sha256).map_err(|_| 8u8)?;
             self.fs.remove(path).map_err(|_| 8u8)?;
             if entry.archive_slot != 0 {
                 crate::storage::cleanup_archive_slot_if_empty(self.fs, entry.archive_slot);

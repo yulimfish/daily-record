@@ -26,6 +26,16 @@ const DRI2_KIND_SEGMENT: u8 = 1;
 const DRI2_KIND_GAP: u8 = 2;
 const DRI2_KIND_END: u8 = 3;
 const DRI2_SEGMENT_SIZE: usize = 156;
+// The original DRI2 bytes stay intact so every later chain digest remains valid.
+// A local receipt travels with its index through rotation and reverse cleanup.
+const RECEIPT_MAGIC: &[u8; 4] = b"DRR1";
+const MARKED_SIZE: usize = DRI2_SEGMENT_SIZE + 4 + 32;
+
+fn has_reclaim_receipt(raw: &[u8]) -> bool {
+    raw.len() == MARKED_SIZE && raw[28] == DRI2_KIND_SEGMENT
+        && &raw[DRI2_SEGMENT_SIZE..MARKED_SIZE - 32] == RECEIPT_MAGIC
+        && raw[MARKED_SIZE - 32..] == Sha256::digest(&raw[..MARKED_SIZE - 32])[..]
+}
 const DRI2_GAP_SIZE: usize = 110;
 const DRI2_END_SIZE: usize = 94;
 const SEG_TIME_RECORD_SIZE: usize = 12;
@@ -812,11 +822,10 @@ impl<'a, F: FsOps> IndexIo for ReclaimedAwareIndexIo<'a, F> {
 
     fn read(&mut self, sequence: u64) -> Result<Option<Vec<u8>>, ()> {
         let mut inner = FsIndexIo::new(self.fs);
-        let res = inner.read(sequence)?;
-        self.last_segment_meta = match res.as_ref() {
-            Some(bytes)
-                if bytes.len() == DRI2_SEGMENT_SIZE && bytes[28] == DRI2_KIND_SEGMENT =>
-            {
+        let mut res = inner.read(sequence)?;
+        self.last_segment_meta = match res.as_mut() {
+            Some(bytes) if has_reclaim_receipt(bytes) => {
+                bytes.truncate(DRI2_SEGMENT_SIZE);
                 let mut len_b = [0u8; 8];
                 len_b.copy_from_slice(&bytes[51..59]);
                 let mut sha = [0u8; 32];
@@ -1225,6 +1234,7 @@ pub fn cleanup_archive_slot_if_empty<F: FsOps>(fs: &F, slot: u32) {
         if has_wav {
             return;
         }
+        if scan_session_records(fs, slot, false, |_, _, _, _| false).is_err() { return; }
         let mut times_path = [0u8; 32];
         let tn = format_archive_times_name(slot, &mut times_path);
         if fs.exists(&times_path[..tn]) && fs.remove(&times_path[..tn]).is_err() { return; }
@@ -1235,6 +1245,7 @@ pub fn cleanup_archive_slot_if_empty<F: FsOps>(fs: &F, slot: u32) {
 
     if !fs.probe_only() { return; }
     // Fallback for minimal mocks without `for_each_file`.
+    if scan_session_records(fs, slot, false, |_, _, _, _| false).is_err() { return; }
     let mut a_idx = [0u8; 48];
     let mut a_wav = [0u8; 32];
     let mut max_seq = 0u64;
@@ -1453,6 +1464,15 @@ pub fn rotate_previous_session<F: FsOps>(fs: &F) -> Result<(), StorageError> {
         .is_ok();
 
     if !dir_ok && !fs.probe_only() { return Err(StorageError::Io); }
+    // An index without a corresponding WAV is evidence until proven reclaimed.
+    // Preserve it in an archive so it cannot block starting a new recording.
+    if !has_active_wav && (dir_ok || has_idx1) {
+        match scan_session_records(fs, 0, false, |_, _, _, _| false) {
+            Err(IndexError::Storage) => return Err(StorageError::Io),
+            Err(_) => has_active_wav = true,
+            Ok(_) => {}
+        }
+    }
     if dir_ok {
         if has_active_wav {
             let slot = max_existing_archive_slot(fs)
@@ -1696,21 +1716,26 @@ pub fn load_segment_times<F: FsOps>(fs: &F, archive_slot: u32, targets: &mut [(u
     })
 }
 
+fn index_path(slot: u32, seq: u64, out: &mut [u8; 48]) -> &[u8] {
+    let len = if slot == 0 {
+        let mut active = [0; 32];
+        let n = format_index_name(seq, b".bin", &mut active);
+        out[..n].copy_from_slice(&active[..n]);
+        n
+    } else {
+        format_archive_index_name(slot, seq, b".bin", out)
+    };
+    &out[..len]
+}
+
 fn read_index_into_stack<F: FsOps>(
     fs: &F,
     archive_slot: u32,
     seq: u64,
-    out: &mut [u8; 160],
-) -> Result<Option<usize>, IndexError> {
-    let mut active_path = [0u8; 32];
-    let mut archive_path = [0u8; 48];
-    let path: &[u8] = if archive_slot == 0 {
-        let n = format_index_name(seq, b".bin", &mut active_path);
-        &active_path[..n]
-    } else {
-        let n = format_archive_index_name(archive_slot, seq, b".bin", &mut archive_path);
-        &archive_path[..n]
-    };
+    out: &mut [u8; MARKED_SIZE],
+) -> Result<Option<(usize, bool)>, IndexError> {
+    let mut name = [0; 48];
+    let path = index_path(archive_slot, seq, &mut name);
     if !fs.exists(path) {
         return Ok(None);
     }
@@ -1737,7 +1762,13 @@ fn read_index_into_stack<F: FsOps>(
         off += r;
     }
     fs.close(fd).map_err(|_| IndexError::Storage)?;
-    Ok(Some(len))
+    if has_reclaim_receipt(&out[..len]) {
+        Ok(Some((DRI2_SEGMENT_SIZE, true)))
+    } else if len > DRI2_SEGMENT_SIZE {
+        Err(IndexError::Corrupt)
+    } else {
+        Ok(Some((len, false)))
+    }
 }
 
 fn has_unindexed_tail<F: FsOps>(
@@ -1787,9 +1818,9 @@ pub(crate) fn check_session_slots<F: FsOps>(fs: &F, mut valid: impl FnMut(u32, [
             _ if name == b"idx_1.bin" => 0,
             _ => return true,
         };
-        let mut buf = [0; 160];
+        let mut buf = [0; MARKED_SIZE];
         result = match read_index_into_stack(fs, slot, 1, &mut buf) {
-            Ok(Some(len)) if len >= DRI2_END_SIZE && &buf[..4] == DRI2_MAGIC => {
+            Ok(Some((len, _))) if len >= DRI2_END_SIZE && &buf[..4] == DRI2_MAGIC => {
                 let mut session = [0; 16];
                 session.copy_from_slice(&buf[4..20]);
                 if valid(slot, session) { Ok(()) } else { Err(IndexError::Corrupt) }
@@ -1806,7 +1837,7 @@ pub(crate) fn check_session_slots<F: FsOps>(fs: &F, mut valid: impl FnMut(u32, [
 /// or an archived session (`archive_slot >= 1`).
 ///
 /// Verifies the full cryptographic SHA-256 index hash chain, skips segments whose `.wav`
-/// file has already been reclaimed/deleted on disk, hashes and verifies every still-present
+/// file is absent with a valid receipt, hashes and verifies every still-present
 /// `.wav` file before passing it to `visit`, and stops early if `visit` returns `false`.
 pub fn scan_session_segments<F: FsOps, V: FnMut(u64, &SegmentRecord) -> bool>(
     fs: &F,
@@ -1818,11 +1849,30 @@ pub fn scan_session_segments<F: FsOps, V: FnMut(u64, &SegmentRecord) -> bool>(
 
 /// Recheck the immutable record at its actual index position (gaps also use indices).
 pub(crate) fn snapshot_record_matches<F: FsOps>(fs: &F, slot: u32, seq: u64, session: &[u8; 16], sha256: &[u8; 32]) -> Result<bool, IndexError> {
-    let mut buf = [0u8; 160];
-    Ok(read_index_into_stack(fs, slot, seq, &mut buf)? == Some(DRI2_SEGMENT_SIZE)
-        && &buf[..4] == DRI2_MAGIC && buf[4..20] == *session
+    let mut buf = [0u8; MARKED_SIZE];
+    Ok(matches!(read_index_into_stack(fs, slot, seq, &mut buf)?, Some((DRI2_SEGMENT_SIZE, _)))
+        && matches_segment(&buf, seq, session, sha256))
+}
+
+fn matches_segment(buf: &[u8; MARKED_SIZE], seq: u64, session: &[u8; 16], sha256: &[u8; 32]) -> bool {
+    &buf[..4] == DRI2_MAGIC && buf[4..20] == *session
         && buf[20..28] == seq.to_le_bytes() && buf[28] == DRI2_KIND_SEGMENT
-        && buf[59..91] == *sha256 && buf[124..156] == Sha256::digest(&buf[..124])[..])
+        && buf[59..91] == *sha256 && buf[124..156] == Sha256::digest(&buf[..124])[..]
+}
+
+pub(crate) fn mark_reclaimed<F: FsOps>(fs: &F, slot: u32, seq: u64, session: &[u8; 16], sha256: &[u8; 32]) -> Result<(), ()> {
+    let mut buf = [0; MARKED_SIZE];
+    let Some((DRI2_SEGMENT_SIZE, marked)) = read_index_into_stack(fs, slot, seq, &mut buf).map_err(|_| ())? else { return Err(()); };
+    if !matches_segment(&buf, seq, session, sha256) { return Err(()); }
+    if marked { return Ok(()); }
+    buf[DRI2_SEGMENT_SIZE..MARKED_SIZE - 32].copy_from_slice(RECEIPT_MAGIC);
+    let digest = Sha256::digest(&buf[..MARKED_SIZE - 32]);
+    buf[MARKED_SIZE - 32..].copy_from_slice(&digest);
+    let mut name = [0; 48];
+    let path = index_path(slot, seq, &mut name);
+    write_atomic_replace(fs, b"reclaim.tmp\0", path, &buf)?;
+    if read_exact_file::<_, MARKED_SIZE>(fs, path)? != buf { return Err(()); }
+    Ok(())
 }
 
 /// LIST uses validated index records and lengths. The receiver verifies the stream,
@@ -1830,8 +1880,8 @@ pub(crate) fn snapshot_record_matches<F: FsOps>(fs: &F, slot: u32, seq: u64, ses
 pub(crate) fn scan_session_records<F: FsOps, V: FnMut([u8; 16], u64, u64, &SegmentRecord) -> bool>(
     fs: &F, archive_slot: u32, verify_wavs: bool, mut visit: V,
 ) -> Result<Option<[u8; 16]>, IndexError> {
-    let mut buf = [0u8; 160];
-    let Some(first_len) = read_index_into_stack(fs, archive_slot, 1, &mut buf)? else {
+    let mut buf = [0u8; MARKED_SIZE];
+    let Some((first_len, first_marked)) = read_index_into_stack(fs, archive_slot, 1, &mut buf)? else {
         if has_unindexed_tail(fs, archive_slot, 1, 0)? {
             return Err(IndexError::Corrupt);
         }
@@ -1849,9 +1899,9 @@ pub(crate) fn scan_session_records<F: FsOps, V: FnMut([u8; 16], u64, u64, &Segme
     let mut open_gap = false;
     let mut end_seen = false;
     let mut prior = [0u8; 32];
-    let mut current_len = Some(first_len);
+    let mut current_len = Some((first_len, first_marked));
 
-    while let Some(len) = current_len {
+    while let Some((len, marked)) = current_len {
         if end_seen
             || len < DRI2_END_SIZE
             || &buf[..4] != DRI2_MAGIC
@@ -1920,7 +1970,7 @@ pub(crate) fn scan_session_records<F: FsOps, V: FnMut([u8; 16], u64, u64, &Segme
                     &archive_wav[..n]
                 };
 
-                // Skip segments whose `.wav` was already deleted/reclaimed on disk.
+                // A reset after receipt publication can leave the WAV in place.
                 if fs.exists(wav_path) {
                     let valid = if verify_wavs {
                         hash_file(fs, wav_path).map_err(|_| IndexError::Storage)? == Some((bytes, sha256))
@@ -1942,6 +1992,8 @@ pub(crate) fn scan_session_records<F: FsOps, V: FnMut([u8; 16], u64, u64, &Segme
                     if !visit(session, next_seq, seg_ordinal, &rec) {
                         return Ok(Some(session));
                     }
+                } else if !marked {
+                    return Err(IndexError::Corrupt);
                 }
             }
             DRI2_KIND_GAP => {
@@ -2403,6 +2455,12 @@ mod tests {
         page[0]
     }
 
+    fn authorize_reclaim(fs: &impl FsOps, slot: u32, seq: u64, sid: u8) {
+        let mut buf = [0; MARKED_SIZE];
+        assert_eq!(read_index_into_stack(fs, slot, seq, &mut buf), Ok(Some((DRI2_SEGMENT_SIZE, false))));
+        mark_reclaimed(fs, slot, seq, &[sid; 16], buf[59..91].try_into().unwrap()).unwrap();
+    }
+
     #[test]
     fn duplicate_session_in_two_slots_cannot_alias_recordings() {
         use crate::sender::{FsBackend, SnapshotStore};
@@ -2557,8 +2615,9 @@ mod tests {
             let fs = MemFs::new();
             sealed(&fs, 1, 35);
             if archived { rotate_previous_session(&fs).unwrap(); }
-            fs.files.borrow_mut().retain(|name, _| !name.ends_with(".wav"));
             let slot = u32::from(archived);
+            for seq in 1..=35 { authorize_reclaim(&fs, slot, seq, 1); }
+            fs.files.borrow_mut().retain(|name, _| !name.ends_with(".wav"));
             if archived {
                 sealed(&fs, 2, 1);
                 fs.fail_remove.set(Some(b"a1_idx_11.bin\0"));
@@ -2595,6 +2654,90 @@ mod tests {
         assert_eq!(b.read_sealed(&id, &hash, 1, 44, &mut [0;2]), Err(5));
         assert_eq!(b.commit(&id, &hash), Err(5));
         assert_eq!(pending_wav_count(&fs), 2);
+    }
+
+    #[test]
+    fn unexplained_loss_never_produces_a_complete_snapshot() {
+        use crate::sender::{FsBackend, SnapshotStore};
+        for archived in [false, true] {
+            for missing in [2, 3] {
+                for auto in [false, true] {
+                    let fs = MemFs::new();
+                    sealed(&fs, 1, 3);
+                    if archived { rotate_previous_session(&fs).unwrap(); }
+                    let prefix = if archived { "a1_" } else { "" };
+                    fs.files.borrow_mut().remove(&std::format!("{prefix}{missing}.wav")).unwrap();
+                    let originals = fs.files.borrow().clone();
+                    let mut store = SnapshotStore::new();
+                    let mut backend = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0)).with_auto_reclaim(auto);
+                    assert_eq!(backend.refresh_snapshot(), Err(8));
+                    assert_eq!(*fs.files.borrow(), originals);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unexplained_loss_survives_rotation_and_empty_archive_cleanup() {
+        let fs = MemFs::new();
+        sealed(&fs, 1, 1);
+        let original = fs.files.borrow()["idx_1.bin"].clone();
+        fs.remove(b"1.wav\0").unwrap();
+        rotate_previous_session(&fs).unwrap();
+        sealed(&fs, 2, 1);
+        cleanup_archive_slot_if_empty(&fs, 1);
+        assert_eq!(fs.files.borrow().get("a1_idx_1.bin"), Some(&original));
+        assert_eq!(scan_session_segments(&fs, 1, |_, _| true), Err(IndexError::Corrupt));
+    }
+
+    #[test]
+    fn unexplained_loss_at_boot_preserves_the_next_unpublished_tail() {
+        let fs = MemFs::new();
+        sealed(&fs, 1, 1);
+        fs.remove(b"1.wav\0").unwrap();
+        let meta = SessionMeta { session_id: [1; 16], active_segment: 2, first_frame: 1,
+            verified_pcm_len: 4, sample_rate: 16_000, channels: 1 };
+        checkpoint_session(&fs, &meta).unwrap();
+        fs.files.borrow_mut().insert("open.tmp".into(), alloc::vec![7; 48]);
+        assert_eq!(recover_pending_session(&fs), Err(StorageError::Index(IndexError::Corrupt)));
+        assert_eq!(fs.files.borrow()["1.bad"], meta.encode());
+        assert_eq!(fs.files.borrow()["1.pcm"], [7; 48]);
+        assert_eq!(recover_pending_session(&fs), Ok(StartupRecovery::Clean));
+    }
+
+    #[test]
+    fn reclaim_proof_survives_restart_and_rejects_corruption() {
+        use crate::sender::{Backend, FsBackend, SnapshotStore};
+        let fs = MemFs::new();
+        sealed(&fs, 7, 2);
+        let original = fs.files.borrow()["idx_1.bin"].clone();
+        let mut store = SnapshotStore::new();
+        let mut b = FsBackend::new(&mut store, &fs, true, 1, 1, None, (0, 0)).with_auto_reclaim(true);
+        let id = first_page(&mut b).id;
+        let digest = b.manifest_info(&id).unwrap().0;
+        fs.fail_open.set(Some(b"reclaim.tmp\0"));
+        assert_eq!(b.commit(&id, &digest), Err(8));
+        assert!(fs.exists(b"1.wav\0"));
+        assert_eq!(fs.files.borrow()["idx_1.bin"], original);
+        fs.fail_open.set(None);
+        fs.fail_remove.set(Some(b"1.wav\0"));
+        assert_eq!(b.commit(&id, &digest), Err(8));
+        fs.fail_remove.set(None);
+        let mut second = SnapshotStore::new();
+        let mut retry = FsBackend::new(&mut second, &fs, true, 2, 2, None, (0, 0)).with_auto_reclaim(true);
+        assert_eq!(first_page(&mut retry).id, id);
+        retry.commit(&id, &digest).unwrap();
+        rotate_previous_session(&fs).unwrap();
+        let mut third = SnapshotStore::new();
+        let mut read = FsBackend::new(&mut third, &fs, true, 3, 3, None, (0, 0));
+        assert_eq!(first_page(&mut read).seq, 2);
+        let mut files = fs.files.borrow_mut();
+        let marked = files.get_mut("a1_idx_1.bin").unwrap();
+        assert!(marked.starts_with(&original) && marked.len() > original.len());
+        *marked.last_mut().unwrap() ^= 1;
+        drop(files);
+        assert_eq!(read.refresh_snapshot(), Err(8));
+        assert!(fs.exists(b"a1_2.wav\0"));
     }
 
     #[test]
@@ -2799,6 +2942,7 @@ mod tests {
         record_sealed_segment(&fs, &mut cursor, 1, 0, 100, 16_000, 1, REASON_NORMAL).unwrap();
 
         // Simulate auto_reclaim deleting 1.wav while segment 2 is still recording.
+        authorize_reclaim(&fs, 0, 1, 0x33);
         fs.remove(b"1.wav\0").unwrap();
         // Also simulate a stale 2.tmp leftover from a previous crashed recovery.
         fs.files.borrow_mut().insert(String::from("2.tmp"), alloc::vec![0x99; 16]);
@@ -2873,6 +3017,7 @@ mod tests {
         assert!(fs.exists(b"a2_idx_1.bin\0"));
 
         // Delete slot 1 wav & cleanup -> slot 1 gone, slot 2 remains
+        authorize_reclaim(&fs, 1, 1, 1);
         fs.remove(b"a1_1.wav\0").unwrap();
         cleanup_archive_slot_if_empty(&fs, 1);
         assert!(!fs.exists(b"a1_idx_1.bin\0"));
@@ -2900,6 +3045,7 @@ mod tests {
         fs.files.borrow_mut().insert(String::from("1.wav"), make_wav(4));
         record_sealed_segment(&fs, &mut c4, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
         record_segment_time(&fs, 1, 1_700_000_004_000).unwrap();
+        authorize_reclaim(&fs, 0, 1, 4);
         fs.remove(b"1.wav\0").unwrap();
         rotate_previous_session(&fs).unwrap();
         assert!(!fs.exists(b"idx_1.bin\0"));
@@ -3199,6 +3345,7 @@ mod tests {
         assert_eq!(next_archive_slot_after(&fs, 1), Some(2));
 
         // Reclaim and clean slot 1, leaving a gap before slot 2.
+        authorize_reclaim(&fs, 1, 1, 1);
         fs.remove(b"a1_1.wav\0").unwrap();
         cleanup_archive_slot_if_empty(&fs, 1);
         assert!(!fs.exists(b"a1_idx_1.bin\0"));

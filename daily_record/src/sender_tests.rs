@@ -2062,11 +2062,14 @@ mod archive_list {
             }
             fs.files.borrow_mut().insert(path.to_vec(), wav.clone());
         }
-        fs.remove(b"a1_1.wav\0").unwrap();
+        assert_eq!(b.list(0, &mut page), Ok((2, 0)));
+        let hash = b.manifest_info(&page[0].id).unwrap().0;
+        b.commit(&page[0].id, &hash).unwrap();
         assert_eq!(b.list(0, &mut page), Ok((1, 0)));
         assert_eq!(page[0].session, [2; 16]);
         assert!(!fs.exists(b"a1_idx_1.bin\0"));
-        fs.remove(b"1.wav\0").unwrap();
+        let hash = b.manifest_info(&page[0].id).unwrap().0;
+        b.commit(&page[0].id, &hash).unwrap();
         assert_eq!(b.list(0, &mut page), Ok((0, 0)));
     }
 
@@ -2077,6 +2080,8 @@ mod archive_list {
         let mut io = FsIndexIo::new(&fs);
         let mut cur = scan(&mut io, [1; 16], |_, _| {}).unwrap();
         daily_record_core::segment_index::append_end(&mut io, &mut cur, REASON_NORMAL).unwrap();
+        let sha = crate::storage::hash_file(&fs, b"1.wav\0").unwrap().unwrap().1;
+        crate::storage::mark_reclaimed(&fs, 0, 1, &[1; 16], &sha).unwrap();
         fs.remove(b"1.wav\0").unwrap();
         fs.removes_left.set(Some(1));
         assert!(rotate_previous_session(&fs).is_err());
@@ -2125,6 +2130,8 @@ mod archive_list {
             fs.seal(sid);
             rotate_previous_session(&fs).unwrap();
         }
+        let sha = crate::storage::hash_file(&fs, b"a1_1.wav\0").unwrap().unwrap().1;
+        crate::storage::mark_reclaimed(&fs, 1, 1, &[1; 16], &sha).unwrap();
         fs.remove(b"a1_1.wav\0").unwrap();
         let mut store = SnapshotStore::new();
         let mut page = [EMPTY; 4];
