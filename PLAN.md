@@ -4,7 +4,10 @@
 
 Use only Q66CN 4.100.179, isolated Mirage storage and synthetic audio. See [current evidence](q66-test/q66cn-179/RESULT.md) and [handoff](HANDOFF.md). Older sections record earlier milestones.
 
-- [x] Review the core, watch and AstroBox code and test the recording, recovery and transfer fixes. Host tests passed for core (52), watch (116) and plugin (77).
+- [x] Review the core, watch and AstroBox code and test the recording, recovery and transfer fixes. Host tests passed for core (52), watch (118) and plugin (77).
+- [x] Check the tail of a full 32-segment snapshot before returning the first page. Reproduce silent cleanup of a damaged End on Mirage and cover unindexed active audio in a host regression.
+- [x] Repeat with `23f317b` on Mirage. Confirm LIST error 8 preserves all 66 archive files with AutoFree on. Sync 35 valid segments across batches and verify 72 unchanged archive files with AutoFree off.
+- [x] Verify that a corrupt archive blocks a two-session sync, then restore the saved End and timestamps on a clone and compare both recordings after host reload.
 - [x] Preserve contiguous index records after interrupted cleanup. Reject ambiguous session IDs and failed timestamp reads before publishing a watch snapshot.
 - [x] Reject duplicate object IDs across LIST pages before starting a transfer. Retry on the same transport after the invalid list is corrected.
 - [x] Reproduce and fix conflicting recovery files, unindexed active WAVs, expired grants on a bound transport and an incomplete inventory after directory sync retry.
