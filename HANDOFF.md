@@ -2,6 +2,12 @@
 
 ## 续做摘要（2026-12-17）
 
+### 磁盘与构建路径
+
+- 2026-12-17 用户已清理外置盘 `/Volumes/Yulimfish`；本次核对可用约 449 GiB。后续大体积构建、Mirage 测试库、镜像、模拟验证副本和临时工作区统一放在外置盘，不要默认写入内置盘的 `/private/tmp`、`$TMPDIR` 或旧 `/tmp/astrobox-ng-target`。
+- AstroBox-NG 源码位于 `/Volumes/Yulimfish/Projects/AstroBox-NG`，后续构建使用 `CARGO_TARGET_DIR="/Volumes/Yulimfish/Projects/AstroBox-NG/target"`。该仓库已忽略 `/target`；核对时该目录尚未创建。`q66-test/q66cn-179/sync_reclaim/verify_sync_reclaim.py` 默认的 `/tmp/astrobox-ng-target/debug/...` 是旧内置盘路径，迁移构建后需用 `Q66_E2E_BIN` / `--e2e-bin` 指向新二进制，或同步修改默认值。
+- 此前记录中“外置盘仅剩约 35 MiB”只适用于当次构建（历史条目），不再是当前约束。已有内置盘旧构建和审查临时目录尚未迁移或清理，不能视为已经位于外置盘。
+
 - 第四轮独立复审对 `289d6a6..9f8610b` 的模拟验证范围给出 PASS，阻断 0、重大 0、轻微 2。已按复审意见修正回收注释和空列表轮的证据说明。测试对应的执行逻辑未改动。真机安全与正式对端认证仍待验证。
 
 - `bf7c13c` 与 `2bfde1a` 的组合已在 .179 合成对端和真实 AstroBox-NG 宿主复测。两会话 3 段共 256,000 帧，重载、显式回收、孤立 WAV 拒绝通过。独立测试包只把点击映射到开启自动同步，宿主定时触发后重载 35 段成功。32 段后的坏 End 被拒绝，缺时间样本的 55,680 帧可重载和导出。本轮 37 份隔离模拟设备记录均确认关机。
