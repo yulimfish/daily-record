@@ -666,6 +666,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             AUTO_FREE_AFTER_SYNC.store(cfg.auto_free_after_sync, Ordering::Release);
             let rec_code = storage::recover_pending_session(&cfs).map(recovery_code).unwrap_or(3);
             STARTUP_RECOVERY.store(rec_code, Ordering::Release);
+            capture_pipeline::restore_time_warning(&cfs);
         }
         let status = if unsafe { services_has(ctx, SVC_CONNECT, 1) } && !c.connect.is_null() {
             unsafe { ((*c.connect).listen)(ctx, Some(on_message), core::ptr::null_mut()) }

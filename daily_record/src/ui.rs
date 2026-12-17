@@ -101,6 +101,7 @@ pub struct UiSnapshot {
     pub segment_count: u32,
     pub free_kb: Option<u64>,
     pub low_space: bool,
+    pub time_missing: bool,
     pub startup_recovery: u32,
 }
 
@@ -181,6 +182,7 @@ pub fn snapshot() -> UiSnapshot {
         segment_count,
         free_kb,
         low_space,
+        time_missing: crate::capture_pipeline::time_missing(),
         startup_recovery: rec_code,
     }
 }
@@ -238,6 +240,10 @@ pub fn format_stats_line<'a>(snap: &UiSnapshot, buf: &'a mut [u8; 48]) -> &'a st
 
 pub fn format_space_line<'a>(snap: &UiSnapshot, buf: &'a mut [u8; 48]) -> &'a str {
     let mut w = BufWriter::new(buf);
+    if snap.time_missing && !snap.low_space {
+        let _ = write!(w, "Time missing");
+        return w.finish_cstr();
+    }
     match snap.free_kb {
         Some(kb) => {
             let mb_tenths = (kb * 10) / 1024;
@@ -1014,6 +1020,7 @@ mod tests {
             segment_count: 2,
             free_kb: Some(127_590),
             low_space: false,
+            time_missing: false,
             startup_recovery: 0,
         };
         let mut b1 = [0u8; 48];
@@ -1036,6 +1043,7 @@ mod tests {
             segment_count: 0,
             free_kb: None,
             low_space: false,
+            time_missing: false,
             startup_recovery: 0,
         };
         let mut buf = [0u8; 48];
@@ -1097,6 +1105,7 @@ mod tests {
             segment_count: 0,
             free_kb: None,
             low_space: false,
+            time_missing: false,
             startup_recovery: 0,
         };
         let mut buf = [0u8; 48];

@@ -3,6 +3,7 @@
 //! Keeps all audio capture and free-space queries inside `daily_record` without modifying upstream Canopus.
 
 use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use canopus_abi::*;
 use daily_record_core::recording::{
     Error as RecordingError, Recorder, Sink, DEFAULT_SEGMENT_BUDGET_BYTES,
@@ -21,6 +22,17 @@ const WAV_HEADER_BYTES: u64 = 44;
 const BYTES_PER_FRAME: usize = 2;
 // Allow transient scheduling delays, but never claim indefinite capture without PCM.
 const CAPTURE_STALL_MS: u32 = 5_000;
+
+// Sticky for the current recording, including after its recorder is finalized.
+static TIME_MISSING: AtomicBool = AtomicBool::new(false);
+
+pub fn time_missing() -> bool {
+    TIME_MISSING.load(Ordering::Acquire)
+}
+
+pub fn restore_time_warning(fs: &impl FsOps) {
+    TIME_MISSING.store(crate::storage::active_time_missing(fs), Ordering::Release);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PipelineError {
@@ -113,6 +125,7 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
         rotate_previous_session(&cfs).map_err(|_| ())?;
         let mut idx_io = FsIndexIo::new(&cfs);
         let cursor = segment_index::scan(&mut idx_io, session_id, |_, _| {}).map_err(|_| ())?;
+        TIME_MISSING.store(false, Ordering::Release);
         Ok(Self {
             ctx,
             fs,
@@ -352,6 +365,9 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
             if record_segment_time(&cfs, segment, self.active_segment_epoch_ms).is_ok() {
                 self.active_segment_time_persisted = true;
             }
+        }
+        if !self.active_segment_time_persisted {
+            TIME_MISSING.store(true, Ordering::Release);
         }
         record_sealed_segment(
             &cfs,
@@ -897,6 +913,7 @@ mod tests {
         files: std::cell::RefCell<std::collections::BTreeMap<std::string::String, Vec<u8>>>,
         fds: std::cell::RefCell<std::collections::BTreeMap<i32, (std::string::String, usize)>>,
         next_fd: std::cell::RefCell<i32>,
+        time_failures: Cell<u32>,
     }
 
     struct HostDirIter {
@@ -910,6 +927,7 @@ mod tests {
                 files: std::cell::RefCell::new(std::collections::BTreeMap::new()),
                 fds: std::cell::RefCell::new(std::collections::BTreeMap::new()),
                 next_fd: std::cell::RefCell::new(3),
+                time_failures: Cell::new(0),
             }
         }
         unsafe fn from_ctx<'a>(ctx: *const ContextV1) -> &'a Self {
@@ -926,6 +944,10 @@ mod tests {
         unsafe extern "C" fn open(ctx: *const ContextV1, path: *const core::ffi::c_char, flags: u32) -> i32 {
             let fs = Self::from_ctx(ctx);
             let k = Self::cstr(path);
+            if k == "seg_times.tmp" && fs.time_failures.get() != 0 {
+                fs.time_failures.set(fs.time_failures.get() - 1);
+                return -1;
+            }
             let mut files = fs.files.borrow_mut();
             if !files.contains_key(&k) {
                 if flags & FS_CREATE == 0 {
@@ -1342,6 +1364,42 @@ mod tests {
         pipe.stop_and_finalize(REASON_NORMAL).unwrap();
         assert!(cfs.exists(b"1.wav\0"));
         assert_eq!(pending_wav_count(&cfs), 1);
+    }
+
+    #[test]
+    fn missing_time_warns_after_seal_and_preserves_audio_for_export() {
+        use crate::sender::{Backend, Entry, FsBackend, SnapshotStore};
+        let _g = lock_mic();
+        for failures in [3, 2] {
+            let host = HostCanopusFs::new();
+            host.time_failures.set(failures);
+            let vtable = HostCanopusFs::vtable();
+            let ctx = (&host as *const HostCanopusFs).cast::<ContextV1>();
+            let fs = CanopusFs::new(ctx, &vtable);
+            let mut pipe = CapturePipeline::new(MicCapture::with_ops(FakeMicOps), DEFAULT_RESERVE_BYTES);
+            let sink = CanopusFsSink::new_with_epoch(ctx, &vtable, FixedSpace(32 * 1024 * 1024), [7; 16], 1000).unwrap();
+            pipe.start(sink).unwrap();
+            pipe.set_current_epoch_ms(1100);
+            let pcm = [0x51u8; 640];
+            unsafe { af_capture_callback(pcm.as_ptr().cast_mut(), 640); }
+            pipe.poll_drain().unwrap();
+            pipe.stop_and_finalize(REASON_NORMAL).unwrap();
+            assert_eq!(host.time_failures.get(), 0);
+            assert_eq!(&host.files.borrow()["1.wav"][44..], pcm);
+            assert!(fs.exists(b"idx_2.bin\0"));
+            let mut store = SnapshotStore::new();
+            let mut backend = FsBackend::new(&mut store, &fs, true, 1, 1000, None, (0, 0));
+            let mut page = [Entry { id: [0; 16], session: [0; 16], seq: 0, start_ms: 0, duration_ms: 0, bytes: 0, interrupted: false }; 4];
+            assert_eq!(backend.list(0, &mut page), Ok((1, 0)));
+            assert_eq!(page[0].start_ms, if failures == 3 { 0 } else { 1100 });
+            let mut buf = [0; 48];
+            let line = crate::ui::format_space_line(&crate::ui::snapshot(), &mut buf);
+            assert_eq!(line.contains("Time missing"), failures == 3, "{line}");
+            TIME_MISSING.store(false, Ordering::Release);
+            restore_time_warning(&fs);
+            assert_eq!(time_missing(), failures == 3);
+            assert!(fs.exists(b"1.wav\0"));
+        }
     }
 
     #[test]

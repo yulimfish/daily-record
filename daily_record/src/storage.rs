@@ -1646,6 +1646,27 @@ fn stream_segment_times<F: FsOps>(fs: &F, path: &[u8], mut visit: impl FnMut(&[u
     result
 }
 
+/// Check the active session once at startup. The writer appends ordinals in
+/// order and may update the current ordinal before the first PCM arrives.
+pub fn active_time_missing<F: FsOps>(fs: &F) -> bool {
+    let mut last = 0;
+    if fs.for_each_file(&mut |name| {
+        if let Some(n) = parse_segment_filename(name) { last = last.max(n); }
+        true
+    }).is_err() || last == 0 { return false; }
+    let mut through = 0u32;
+    let read = stream_segment_times(fs, SEG_TIMES_FILE, |chunk| {
+        for record in chunk.chunks_exact(SEG_TIME_RECORD_SIZE) {
+            let ordinal = u32::from_le_bytes(record[..4].try_into().map_err(|_| ())?);
+            if ordinal == through.saturating_add(1) && record[4..] != [0; 8] {
+                through = ordinal;
+            }
+        }
+        Ok(())
+    });
+    read.is_err() || through < last
+}
+
 /// Appends a 12-byte `[u32 seg_le, u64 epoch_ms_le]` wall-clock record to `seg_times.bin` and syncs.
 /// Uses atomic copy-to-tmp + rename (`seg_times.tmp` -> `seg_times.bin`) because Canopus
 /// `sup_file_open` unconditionally passes `O_TRUNC` on every `FS_WRITE` open (even without
