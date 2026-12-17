@@ -1211,8 +1211,9 @@ fn max_existing_archive_slot<F: FsOps>(fs: &F) -> u32 {
     max_slot
 }
 
-/// Checks if an archived slot has zero remaining `.wav` files; if so, deletes all
-/// `a<slot>_idx_*.bin` and `a<slot>_times.bin` files to reclaim metadata/inodes.
+/// Clean up archive metadata only when no WAV remains and the index scan
+/// confirms a reclaim receipt for every missing indexed segment.
+/// Keep the metadata if the scan fails or a rotation is pending.
 pub fn cleanup_archive_slot_if_empty<F: FsOps>(fs: &F, slot: u32) {
     if slot == 0 || fs.exists(ROTATE_TMP) {
         return;
@@ -1435,16 +1436,11 @@ pub fn finish_pending_rotation<F: FsOps>(fs: &F) -> Result<(), StorageError> {
     fs.remove(ROTATE_TMP).map_err(|_| StorageError::Io)
 }
 
-/// Rotates or cleans up any previous active session before starting a new recording session:
-/// - Resumes any interrupted prior rotation (`rot.tmp`) first so partial renames never lose data.
-/// - If `idx_1.bin` exists and 0 active `<seg>.wav` files remain, deletes old active `idx_*.bin`,
-///   `seg_times.bin`, `session.bin`, and `open.tmp`.
-/// - If `idx_1.bin` exists and >=1 active `<seg>.wav` files remain unsynced, writes `rot.tmp`,
-///   archives all active `<seg>.wav`, `idx_<k>.bin`, and `seg_times.bin` into the next monotonically
-///   increasing slot `a<slot>_...` so oldest-first order is preserved with zero data loss, and
-///   removes `rot.tmp`.
-/// - Preserve orphan WAVs in a separate archive even when their index is missing.
-/// - Always clears stale `session.bin`, `session.tmp`, `open.tmp`, and active `.tmp` scratch files.
+/// Recover pending work before preparing the next recording. Archive remaining
+/// WAVs, including orphans, using `rot.tmp` to resume interrupted moves.
+/// When no WAV remains, archive inconsistent indexes or unexplained gaps for
+/// inspection. Remove old metadata only after the index scan accounts for all
+/// missing segments with reclaim receipts. Stop on storage errors.
 pub fn rotate_previous_session<F: FsOps>(fs: &F) -> Result<(), StorageError> {
     recover_pending_session(fs)?;
 
@@ -1482,7 +1478,7 @@ pub fn rotate_previous_session<F: FsOps>(fs: &F) -> Result<(), StorageError> {
             move_active_to_archive_slot(fs, slot)?;
             fs.remove(ROTATE_TMP).map_err(|_| StorageError::Io)?;
         } else {
-            // 0 active .wav files remain: cleanly remove all old active idx_*.bin and seg_times.bin.
+            // The scan accounted for all missing segments and no WAV remains.
             remove_index_tail(fs, 0)?;
             if fs.exists(SEG_TIMES_FILE) {
                 fs.remove(SEG_TIMES_FILE).map_err(|_| StorageError::Io)?;
