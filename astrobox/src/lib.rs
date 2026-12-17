@@ -26,8 +26,7 @@ impl event::Guest for DailyRecord {
                 ui::rerender();
             }
             EventType::Timer => {
-                if event_payload == sync::SYNC_TIMER_PAYLOAD {
-                    sync::on_timer_tick().await;
+                if sync::on_timer_event(&event_payload).await {
                     ui::rerender();
                 }
             }

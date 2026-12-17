@@ -153,6 +153,7 @@ pub struct SyncState {
     active_transfer: Option<ActiveTransfer>,
     active_transfer_id: u64,
     active_request: u32,
+    hello_probe: Option<(u64, u32)>,
     queue: Vec<control::Entry>,
     timer_gen: u64,
     timer_id: Option<u64>,
@@ -182,6 +183,7 @@ impl SyncState {
             active_transfer: None,
             active_transfer_id: 0,
             active_request: 1,
+            hello_probe: None,
             queue: Vec::new(),
             timer_gen: 0,
             timer_id: None,
@@ -225,6 +227,7 @@ impl SyncState {
         if reset_session {
             self.active_transfer_id = 0;
             self.active_request = 1;
+            self.hello_probe = None;
         }
         self.queue.clear();
         self.syncing = false;
@@ -236,9 +239,7 @@ impl SyncState {
     fn next_list_params(&self) -> (u64, u32, bool) {
         // Watch Sender (`daily_record/src/sender.rs`) binds a single `transfer_id` per
         // export generation and silently drops frames with a different `transfer_id` or
-        // non-increasing `request`. Reuse the established session for multi-batch passes
-        // and Auto-Sync polls; if the watch reset/retired the transfer, `handle_timer_tick`
-        // automatically falls back to a fresh `transfer_id`.
+        // stale requests. The first HELLO can bind even if every CAPS reply is lost.
         if self.active_transfer_id != 0 && self.active_request < u32::MAX - 10_000 {
             (self.active_transfer_id, self.active_request.max(1), true)
         } else {
@@ -263,6 +264,9 @@ impl SyncState {
             payload: control::hello(),
         };
         let bytes = wire::encode(&frame).map_err(|_| "encode HELLO failed")?;
+        if !reused_session { self.hello_probe = None; }
+        self.active_transfer_id = transfer_id;
+        self.active_request = next_req;
         self.syncing = true;
         self.last_error = None;
         self.status = status;
@@ -332,6 +336,7 @@ impl SyncState {
                             ls.request = next_req;
                             ls.pending_request = req;
                             ls.awaiting = ListAwait::Page;
+                            self.hello_probe = None;
                             self.active_transfer_id = ls.transfer_id;
                             self.active_request = ls.request;
                             ls.retries = 0;
@@ -670,44 +675,63 @@ impl SyncState {
         NextAction::Send(addr, first_bytes)
     }
 
+    fn handle_timer_event(&mut self, event: &str, segments_dir: &Path) -> TimerTickAction {
+        // AstroBox v4 wraps the payload. A cancelled timeout may already be queued.
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TimerEvent<'a> {
+            timer_id: u64,
+            kind: &'a str,
+            payload: &'a str,
+        }
+        let Ok(timer) = serde_json::from_str::<TimerEvent>(event) else {
+            return TimerTickAction::None;
+        };
+        if timer.kind != "timeout"
+            || timer.payload != SYNC_TIMER_PAYLOAD
+            || self.timer_id != Some(timer.timer_id)
+        {
+            return TimerTickAction::None;
+        }
+        self.handle_timer_tick(segments_dir)
+    }
+
     fn handle_timer_tick(&mut self, segments_dir: &Path) -> TimerTickAction {
         self.timer_id = None;
         self.timer_mode = TimerMode::None;
 
         if let Some(ls) = &mut self.list_session {
             if ls.retries >= 3 {
-                let reset_session = ls.awaiting == ListAwait::Hello;
                 self.abort_sync(
                     segments_dir,
                     "Watch timed out".to_string(),
                     Some("Watch list timed out".to_string()),
-                    reset_session,
+                    false,
                 );
                 return TimerTickAction::RetryExhausted;
             }
             ls.retries += 1;
-            // If a reused-session HELLO timed out twice, the watch likely reset/reconnected
-            // and retired the old transfer_id (`sender.rs:513`). Fall back to a fresh
-            // transfer_id so Auto-Sync and subsequent syncs recover seamlessly.
+            // A restarted export rejects its retired ID. Probe a second ID without
+            // forgetting either possible binding until a correlated CAPS confirms it.
             if ls.awaiting == ListAwait::Hello && ls.reused_session && ls.retries == 2 {
-                let fresh_tid = rand_u64_ne(ls.transfer_id);
+                let (probe, request) = self.hello_probe.filter(|&(_, r)| r < u32::MAX - 10_000)
+                    .unwrap_or_else(|| (rand_u64_ne(ls.transfer_id), 1));
                 let frame = wire::Frame {
                     opcode: 1,
-                    transfer: fresh_tid,
-                    request: 1,
+                    transfer: probe,
+                    request,
                     segment: 0,
                     offset: 0,
                     flags: 0,
                     payload: control::hello(),
                 };
                 if let Ok(encoded) = wire::encode(&frame) {
-                    ls.transfer_id = fresh_tid;
-                    ls.pending_request = 1;
-                    ls.request = 2;
+                    ls.transfer_id = probe;
+                    ls.pending_request = request;
+                    ls.request = request + 1;
                     ls.reused_session = false;
                     ls.pending_frame = encoded.clone();
-                    self.active_transfer_id = 0;
-                    self.active_request = 1;
+                    self.hello_probe = Some((probe, ls.request));
                     return TimerTickAction::SendRetry(ls.addr.clone(), encoded);
                 }
             }
@@ -1049,10 +1073,10 @@ async fn execute_next_action(action: NextAction) {
     }
 }
 
-pub async fn on_timer_tick() {
-    let action = with_state(|s| s.handle_timer_tick(Path::new(SEGMENTS_DIR)));
+pub async fn on_timer_event(event: &str) -> bool {
+    let action = with_state(|s| s.handle_timer_event(event, Path::new(SEGMENTS_DIR)));
     match action {
-        TimerTickAction::None => {}
+        TimerTickAction::None => return false,
         TimerTickAction::SendRetry(addr, bytes) => {
             if let Err(e) = send_frame(&addr, bytes).await {
                 with_state(|s| {
@@ -1075,6 +1099,7 @@ pub async fn on_timer_tick() {
             start_sync().await;
         }
     }
+    true
 }
 
 pub fn single_export_filename(seg: &StoredSegment) -> String {
@@ -2195,6 +2220,88 @@ mod tests {
         assert!(state.last_error.is_none());
         assert_ne!(watch.bound_transfer, 0);
         assert_ne!(watch.bound_transfer, first_tid, "must switch to fresh transfer_id after watch restart");
+    }
+
+    #[test]
+    fn v4_timeout_retries_only_the_current_hello_once() {
+        let stage = TempDir::new("v4-timer");
+        let mut state = SyncState::new();
+        let hello = state.start_list_pass("watch".into(), String::new()).unwrap();
+        state.timer_id = Some(42);
+        state.timer_mode = TimerMode::Retry;
+        for other in [
+            r#"{"timerId":41,"kind":"timeout","payload":"daily_record_sync_tick"}"#,
+            r#"{"timerId":42,"kind":"interval","payload":"daily_record_sync_tick"}"#,
+            r#"{"timerId":42,"kind":"timeout","payload":"other"}"#,
+            SYNC_TIMER_PAYLOAD,
+            "{",
+            "{}",
+        ] {
+            assert_eq!(state.handle_timer_event(other, &stage.0), TimerTickAction::None);
+        }
+        assert_eq!(state.timer_id, Some(42));
+        let event = r#"{"kind":"timeout","payload":"daily_record_sync_tick","timerId":42}"#;
+        assert_eq!(state.handle_timer_event(event, &stage.0), TimerTickAction::SendRetry("watch".into(), hello));
+        assert_eq!(state.handle_timer_event(event, &stage.0), TimerTickAction::None);
+        assert_eq!(state.list_session.unwrap().retries, 1);
+    }
+
+    #[test]
+    fn v4_timeout_starts_auto_sync_only_when_armed() {
+        let stage = TempDir::new("v4-auto");
+        let mut state = SyncState::new();
+        state.selected_addr = "watch".into();
+        state.auto_sync = true;
+        state.timer_id = Some(7);
+        state.timer_mode = TimerMode::AutoSync;
+        let event = r#"{"timerId":7,"kind":"timeout","payload":"daily_record_sync_tick"}"#;
+        assert_eq!(state.handle_timer_event(event, &stage.0), TimerTickAction::TriggerAutoSync);
+        assert_eq!(state.handle_timer_event(event, &stage.0), TimerTickAction::None);
+    }
+
+    #[test]
+    fn lost_caps_do_not_strand_a_bound_or_restarted_export() {
+        for (established, restart) in [(false, false), (true, false), (true, true)] {
+            let stage = TempDir::new("caps-stage");
+            let dir = TempDir::new("caps-store");
+            let store = FsPersistStore::new(&dir.0);
+            let mut watch = MiniWatch::new(0, true);
+            let mut state = SyncState::new();
+            state.selected_addr = "watch".into();
+            if established {
+                drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, "watch", |_, _| {});
+            }
+            if restart { watch.simulate_export_restart(); }
+            watch.seal_more(1);
+            let mut delayed = Vec::<Vec<u8>>::new();
+            for _ in 0..2 {
+                let mut hello = state.start_list_pass("watch".into(), String::new()).unwrap();
+                let mut lost = Vec::new();
+                loop {
+                    for reply in &delayed {
+                        assert_eq!(state.handle_incoming_frame("watch", reply, &store, &stage.0), NextAction::None);
+                    }
+                    assert_eq!(wire::decode(&hello).unwrap().opcode, 1);
+                    if let Some(caps) = watch.handle(&hello) { lost.push(caps); }
+                    match state.handle_timer_tick(&stage.0) {
+                        TimerTickAction::SendRetry(_, retry) => hello = retry,
+                        TimerTickAction::RetryExhausted => break,
+                        other => panic!("unexpected timer {other:?}"),
+                    }
+                }
+                delayed.extend(lost);
+                assert!(!state.syncing && state.last_error.is_some());
+                assert_eq!(store.count(), 0);
+            }
+            let bound = watch.bound_transfer;
+            let last = watch.last_request;
+            drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, "watch", |_, _| {});
+            assert_eq!(state.last_error, None, "established={established}, restart={restart}");
+            assert_eq!(store.count(), 1);
+            assert_eq!(watch.commits_received, 1);
+            assert_eq!(watch.bound_transfer, bound);
+            assert!(watch.last_request > last);
+        }
     }
 
     #[test]
