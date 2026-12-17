@@ -12,6 +12,7 @@ i18n = []
 # Only the isolated synthetic Q66CN fixture can supply this test peer.
 mirage-test-peer = []
 device = [
+    "i18n",
     "dep:canopus-target-private",
     "aeris-ui/band-11-179",
 ]

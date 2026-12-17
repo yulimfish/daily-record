@@ -379,6 +379,34 @@ mod device_ui {
     const SWITCH_OFF_COLOR: u32 = 0x3A3A3C;
     const DISABLED_BTN_COLOR: u32 = 0x2C2C2E;
 
+    fn clock_bytes_with_fallback() -> [u8; 6] {
+        let bytes = page::clock_bytes();
+        if bytes != *b"--:--\0" {
+            return bytes;
+        }
+        let mut ts = canopus_target_private::stock_timespec_t {
+            tv_sec: -1,
+            tv_nsec: 0,
+        };
+        if unsafe { canopus_target_private::canopus_fw_clock_gettime(0, &mut ts) } != 0
+            || ts.tv_sec < 0
+        {
+            return bytes;
+        }
+        let secs = (ts.tv_sec as u64).wrapping_add(8 * 3600);
+        let day_secs = (secs % 86_400) as u32;
+        let hour = (day_secs / 3600) as u8;
+        let minute = ((day_secs % 3600) / 60) as u8;
+        [
+            b'0' + (hour / 10),
+            b'0' + (hour % 10),
+            b':',
+            b'0' + (minute / 10),
+            b'0' + (minute % 10),
+            0,
+        ]
+    }
+
     struct CompactHeader {
         title_label: Obj,
         shrinking: ShrinkingTitleLayout,
@@ -711,7 +739,7 @@ mod device_ui {
         }
         // Band 11 curved ArcClock matching AerisUI.ArcClock geometry.
         let face = lv::background(root, 90, 36, 0, 0);
-        let time = page::clock_bytes();
+        let time = clock_bytes_with_fallback();
         if !face.is_null() {
             unsafe {
                 style_box(face, 90, 36, 0, 0, 0);

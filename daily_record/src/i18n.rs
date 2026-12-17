@@ -95,13 +95,17 @@ pub fn sync_system_language(ctx: *const canopus_abi::CanopusContext) -> bool {
         return false;
     }
     let prev = current_language();
-    let detected = unsafe { read_system_language(ctx) }.unwrap_or(Language::En);
+    // Q66CN firmware defaults to Simplified Chinese when persist.locale is unset.
+    let detected = unsafe { read_system_language(ctx) }.unwrap_or(Language::ZhHans);
     set_language(detected);
     detected != prev
 }
 
 #[cfg(feature = "device")]
 unsafe fn read_system_language(ctx: *const canopus_abi::CanopusContext) -> Option<Language> {
+    if !unsafe { canopus_runtime::services_has(ctx.cast(), canopus_abi::SVC_SYSTEM, 1) } {
+        return None;
+    }
     let sys = unsafe { (*ctx).system };
     if sys.is_null() {
         return None;
