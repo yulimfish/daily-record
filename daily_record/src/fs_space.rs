@@ -8,12 +8,35 @@
 
 use daily_record_core::recording::DEFAULT_SEGMENT_BUDGET_BYTES;
 
-/// Experimental reserve `R` from `DESIGN.md` (8 MiB).
+/// Base safety reserve `R` from `DESIGN.md` (8 MiB) when OTA reserve is disabled.
 pub const DEFAULT_RESERVE_BYTES: u64 = 8 * 1024 * 1024;
+/// Q66CN 4.100.179 `vela_ap.bin` size (12,293,060 bytes).
+pub const Q66_FIRMWARE_BIN_BYTES: u64 = 12_293_060;
+/// Firmware update reserve (~2.5x `vela_ap.bin` = 30,732,650 bytes ≈ 29.3 MiB).
+pub const OTA_RESERVE_BYTES: u64 = (Q66_FIRMWARE_BIN_BYTES * 5) / 2;
 /// Low-space warning threshold `8 * B` (2 MiB).
 pub const LOW_SPACE_WARN_BYTES: u64 = 8 * DEFAULT_SEGMENT_BUDGET_BYTES;
 /// Hard stop threshold `B` (256 KiB).
 pub const STOP_THRESHOLD_BYTES: u64 = DEFAULT_SEGMENT_BUDGET_BYTES;
+
+/// Computes the effective storage reserve based on user toggle and live device `/data` state.
+///
+/// - When `ota_reserve_enabled` is `false`: returns `DEFAULT_RESERVE_BYTES` (8 MiB).
+/// - When `ota_reserve_enabled` is `true`: targets `2.5x` Q66 `vela_ap.bin` (`30,732,650` B),
+///   rounded up to the filesystem block size and clamped to `[DEFAULT_RESERVE_BYTES, total / 2]`
+///   when a live `SpaceReport` is available so it adapts automatically to device storage state.
+pub fn effective_reserve_bytes(ota_reserve_enabled: bool, report: Option<SpaceReport>) -> u64 {
+    if !ota_reserve_enabled {
+        return DEFAULT_RESERVE_BYTES;
+    }
+    let Some(r) = report else {
+        return OTA_RESERVE_BYTES;
+    };
+    let bsize = u64::from(r.block_size).max(1);
+    let aligned = OTA_RESERVE_BYTES.div_ceil(bsize).saturating_mul(bsize);
+    let max_cap = (r.total_bytes / 2).max(DEFAULT_RESERVE_BYTES);
+    aligned.clamp(DEFAULT_RESERVE_BYTES, max_cap)
+}
 
 pub mod q66cn_179 {
     pub const TARGET_ID: &str = "xiaomi-band-11-4.100.179";
@@ -201,5 +224,30 @@ mod tests {
     #[test]
     fn host_space_query_fails_closed() {
         assert!(Q66cn179SpaceQuery::new().query_data_space().is_none());
+    }
+
+    #[test]
+    fn effective_reserve_bytes_adapts_to_q66_ota_and_toggle() {
+        let q66_data = SpaceReport {
+            block_size: 131_072,
+            total_bytes: 128 * 1024 * 1024,
+            free_bytes: 100 * 1024 * 1024,
+            avail_bytes: 100 * 1024 * 1024,
+        };
+        assert_eq!(effective_reserve_bytes(false, Some(q66_data)), DEFAULT_RESERVE_BYTES);
+        assert_eq!(effective_reserve_bytes(false, None), DEFAULT_RESERVE_BYTES);
+        assert_eq!(effective_reserve_bytes(true, None), OTA_RESERVE_BYTES);
+        // 30,732,650 aligned up to 131,072 = 235 * 131,072 = 30,801,920 (~29.375 MiB)
+        let q66_reserve = effective_reserve_bytes(true, Some(q66_data));
+        assert_eq!(q66_reserve, 235 * 131_072);
+        assert!(q66_reserve >= OTA_RESERVE_BYTES);
+        // On a smaller 32 MiB partition, auto-clamps to total / 2 = 16 MiB
+        let small = SpaceReport {
+            block_size: 4096,
+            total_bytes: 32 * 1024 * 1024,
+            free_bytes: 20 * 1024 * 1024,
+            avail_bytes: 20 * 1024 * 1024,
+        };
+        assert_eq!(effective_reserve_bytes(true, Some(small)), 16 * 1024 * 1024);
     }
 }

@@ -9,7 +9,7 @@ use canopus_runtime::*;
 use core::ffi::c_char;
 use core::ffi::c_void;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use daily_record_core::segment_index::REASON_NORMAL;
 use crate::storage::FsOps;
 
@@ -35,6 +35,8 @@ static EXPORT_ENABLED: AtomicBool = AtomicBool::new(false);
 static EXPORT_GEN: AtomicU32 = AtomicU32::new(1);
 static SLEEP_PAUSE_EXPERIMENTAL: AtomicBool = AtomicBool::new(false);
 static AUTO_FREE_AFTER_SYNC: AtomicBool = AtomicBool::new(false);
+static OTA_RESERVE_ENABLED: AtomicBool = AtomicBool::new(true);
+static RECORDING_QUALITY: AtomicU8 = AtomicU8::new(config::RecordingQuality::High16k as u8);
 static SESSION_SEQ: AtomicU32 = AtomicU32::new(1);
 // 0 available, -38 unavailable; failures from listen are retained verbatim.
 static CONNECT_STATUS: AtomicI32 = AtomicI32::new(-38);
@@ -179,11 +181,19 @@ pub fn is_export_enabled() -> bool {
     EXPORT_ENABLED.load(Ordering::Acquire)
 }
 
-fn persist_watch_config(ctx: *const ContextV1, sleep: bool, reclaim: bool) -> bool {
+fn persist_watch_config(
+    ctx: *const ContextV1,
+    sleep: bool,
+    reclaim: bool,
+    ota_reserve: bool,
+    quality: config::RecordingQuality,
+) -> bool {
     let Some(c) = context(ctx) else { return false; };
     let cfg = config::WatchConfig {
         sleep_pause_experimental: sleep,
         auto_free_after_sync: reclaim,
+        ota_reserve_enabled: ota_reserve,
+        recording_quality: quality,
     };
     let saved = unsafe { services_has(ctx, SVC_FS, 1) } && !c.fs.is_null()
         && cfg.save(&storage::CanopusFs::new(ctx, c.fs)).is_ok();
@@ -196,7 +206,15 @@ pub fn is_sleep_pause_enabled() -> bool {
 }
 
 pub fn set_sleep_pause_enabled(ctx: *const ContextV1, enabled: bool) {
-    if !persist_watch_config(ctx, enabled, is_auto_free_enabled()) { return; }
+    if !persist_watch_config(
+        ctx,
+        enabled,
+        is_auto_free_enabled(),
+        is_ota_reserve_enabled(),
+        recording_quality(),
+    ) {
+        return;
+    }
     SLEEP_PAUSE_EXPERIMENTAL.store(enabled, Ordering::Release);
     if !enabled {
         unsafe {
@@ -215,12 +233,78 @@ pub fn is_auto_free_enabled() -> bool {
 }
 
 pub fn set_auto_free_enabled(ctx: *const ContextV1, enabled: bool) {
-    if !persist_watch_config(ctx, is_sleep_pause_enabled(), enabled) {
+    if !persist_watch_config(
+        ctx,
+        is_sleep_pause_enabled(),
+        enabled,
+        is_ota_reserve_enabled(),
+        recording_quality(),
+    ) {
         // A failed opt-out must also block the current export session.
         if !enabled { set_export_enabled(false); }
         return;
     }
     AUTO_FREE_AFTER_SYNC.store(enabled, Ordering::Release);
+}
+
+pub fn is_ota_reserve_enabled() -> bool {
+    OTA_RESERVE_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_ota_reserve_enabled(ctx: *const ContextV1, enabled: bool) {
+    if !persist_watch_config(
+        ctx,
+        is_sleep_pause_enabled(),
+        is_auto_free_enabled(),
+        enabled,
+        recording_quality(),
+    ) {
+        return;
+    }
+    OTA_RESERVE_ENABLED.store(enabled, Ordering::Release);
+    let report = fs_space::SpaceQuery::query_data_space(&fs_space::Q66cn179SpaceQuery::new());
+    let reserve = fs_space::effective_reserve_bytes(enabled, report);
+    unsafe {
+        (*core::ptr::addr_of_mut!(PIPELINE)).set_reserve_bytes(reserve);
+    }
+}
+
+pub fn current_reserve_bytes(report: Option<fs_space::SpaceReport>) -> u64 {
+    fs_space::effective_reserve_bytes(is_ota_reserve_enabled(), report)
+}
+
+pub fn recording_quality() -> config::RecordingQuality {
+    config::RecordingQuality::from_u8(RECORDING_QUALITY.load(Ordering::Acquire))
+}
+
+pub fn set_recording_quality(ctx: *const ContextV1, quality: config::RecordingQuality) {
+    if !persist_watch_config(
+        ctx,
+        is_sleep_pause_enabled(),
+        is_auto_free_enabled(),
+        is_ota_reserve_enabled(),
+        quality,
+    ) {
+        return;
+    }
+    RECORDING_QUALITY.store(quality as u8, Ordering::Release);
+    unsafe {
+        let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
+        if !pipe.has_active_session() {
+            pipe.set_sample_rate_hz(quality.sample_rate_hz());
+        }
+    }
+}
+
+pub fn active_sample_rate_hz() -> u16 {
+    unsafe {
+        let pipe = &*core::ptr::addr_of!(PIPELINE);
+        if pipe.has_active_session() {
+            pipe.sample_rate_hz()
+        } else {
+            recording_quality().sample_rate_hz()
+        }
+    }
 }
 
 /// Returns true when an all-day recording session is active, including while paused for sleep.
@@ -303,6 +387,8 @@ pub extern "C" fn canopus_mod_prepare(ctx: *const ContextV1) -> i32 {
     EXPORT_GEN.fetch_add(1, Ordering::AcqRel);
     SLEEP_PAUSE_EXPERIMENTAL.store(false, Ordering::Release);
     AUTO_FREE_AFTER_SYNC.store(false, Ordering::Release);
+    OTA_RESERVE_ENABLED.store(true, Ordering::Release);
+    RECORDING_QUALITY.store(config::RecordingQuality::High16k as u8, Ordering::Release);
     CONNECT_STATUS.store(-38, Ordering::Release);
     TIMER_ID.store(-1, Ordering::Release);
     CHECKPOINT_TICKS.store(0, Ordering::Release);
@@ -602,9 +688,15 @@ pub fn start_recording(ctx: *const ContextV1, session_id: [u8; 16]) -> Result<()
     ui::set_sleep_paused(false);
     let start_epoch_ms = current_epoch_ms(ctx);
     CHECKPOINT_TICKS.store(0, Ordering::Release);
-    let res = unsafe { (*core::ptr::addr_of_mut!(PIPELINE)).start_session(
-        ctx, c.fs, fs_space::Q66cn179SpaceQuery::new(), session_id, start_epoch_ms,
-    ) };
+    let space_q = fs_space::Q66cn179SpaceQuery::new();
+    let reserve = current_reserve_bytes(fs_space::SpaceQuery::query_data_space(&space_q));
+    let sample_rate = recording_quality().sample_rate_hz();
+    let res = unsafe {
+        let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
+        pipe.set_reserve_bytes(reserve);
+        pipe.set_sample_rate_hz(sample_rate);
+        pipe.start_session(ctx, c.fs, space_q, session_id, start_epoch_ms)
+    };
     if res.is_ok() {
         ui::set_ui_phase(0);
     } else {
@@ -665,6 +757,17 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             let cfg = config::WatchConfig::load(&cfs);
             SLEEP_PAUSE_EXPERIMENTAL.store(cfg.sleep_pause_experimental, Ordering::Release);
             AUTO_FREE_AFTER_SYNC.store(cfg.auto_free_after_sync, Ordering::Release);
+            OTA_RESERVE_ENABLED.store(cfg.ota_reserve_enabled, Ordering::Release);
+            RECORDING_QUALITY.store(cfg.recording_quality as u8, Ordering::Release);
+            let space_report = fs_space::SpaceQuery::query_data_space(&fs_space::Q66cn179SpaceQuery::new());
+            unsafe {
+                let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
+                pipe.set_reserve_bytes(fs_space::effective_reserve_bytes(
+                    cfg.ota_reserve_enabled,
+                    space_report,
+                ));
+                pipe.set_sample_rate_hz(cfg.recording_quality.sample_rate_hz());
+            }
             let rec_code = storage::recover_pending_session(&cfs).map(recovery_code).unwrap_or(3);
             STARTUP_RECOVERY.store(rec_code, Ordering::Release);
             capture_pipeline::restore_time_warning(&cfs);

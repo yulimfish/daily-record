@@ -102,6 +102,7 @@ pub struct CanopusFsSink<Q: SpaceQuery = Q66cn179SpaceQuery> {
     active_segment_time_persisted: bool,
     pending_epoch_ms: Cell<u64>,
     clock_fn: Cell<Option<fn() -> u64>>,
+    sample_rate_hz: u16,
 }
 
 impl<Q: SpaceQuery> CanopusFsSink<Q> {
@@ -143,7 +144,13 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
             active_segment_time_persisted: false,
             pending_epoch_ms: Cell::new(0),
             clock_fn: Cell::new(None),
+            sample_rate_hz: SAMPLE_RATE_HZ,
         })
+    }
+
+    pub fn with_sample_rate(mut self, sample_rate_hz: u16) -> Self {
+        self.sample_rate_hz = sample_rate_hz;
+        self
     }
 
     /// Attaches an optional wall-clock UTC millisecond supplier queried at each segment `begin()`.
@@ -179,7 +186,7 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
         }
         if self.epoch_anchor_ms > 0 {
             let delta_frames = first_frame.saturating_sub(self.epoch_anchor_frame);
-            let delta_ms = delta_frames.saturating_mul(1000) / u64::from(SAMPLE_RATE_HZ);
+            let delta_ms = delta_frames.saturating_mul(1000) / u64::from(self.sample_rate_hz.max(1));
             return self.epoch_anchor_ms.saturating_add(delta_ms);
         }
         0
@@ -198,7 +205,7 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
                 active_segment: self.active_segment,
                 first_frame: self.first_frame,
                 verified_pcm_len: self.pcm_written,
-                sample_rate: u32::from(SAMPLE_RATE_HZ),
+                sample_rate: u32::from(self.sample_rate_hz),
                 channels: CHANNELS,
             },
         )
@@ -336,7 +343,7 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
         {
             return Err(());
         }
-        let header = pcm16_header(u32::from(SAMPLE_RATE_HZ), CHANNELS, frames).map_err(|_| ())?;
+        let header = pcm16_header(u32::from(self.sample_rate_hz), CHANNELS, frames).map_err(|_| ())?;
         let mut name_buf = [0u8; 24];
         format_segment_name(segment, &mut name_buf);
         let expected_size = i64::try_from(WAV_HEADER_BYTES + frames * BYTES_PER_FRAME as u64)
@@ -375,7 +382,7 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
             segment,
             first_frame,
             frames,
-            u32::from(SAMPLE_RATE_HZ),
+            u32::from(self.sample_rate_hz),
             CHANNELS,
             REASON_NORMAL,
         )
@@ -395,6 +402,7 @@ pub struct CapturePipeline<S: Sink, O: FirmwareMicOps = Q66cn179FirmwareMic> {
     carry_byte: Option<u8>,
     low_space_warning: bool,
     reserve_bytes: u64,
+    sample_rate_hz: u16,
 }
 
 impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
@@ -410,7 +418,24 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
             carry_byte: None,
             low_space_warning: false,
             reserve_bytes,
+            sample_rate_hz: SAMPLE_RATE_HZ,
         }
+    }
+
+    pub fn set_reserve_bytes(&mut self, reserve_bytes: u64) {
+        self.reserve_bytes = reserve_bytes;
+    }
+
+    pub fn reserve_bytes(&self) -> u64 {
+        self.reserve_bytes
+    }
+
+    pub fn set_sample_rate_hz(&mut self, sample_rate_hz: u16) {
+        self.sample_rate_hz = sample_rate_hz;
+    }
+
+    pub fn sample_rate_hz(&self) -> u16 {
+        self.sample_rate_hz
     }
 
     pub fn is_running(&self) -> bool {
@@ -450,7 +475,7 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
             _ => PipelineError::RecorderConfig,
         })?;
 
-        self.mic.start().map_err(PipelineError::Mic)?;
+        self.mic.start_with_sample_rate(self.sample_rate_hz).map_err(PipelineError::Mic)?;
         self.recorder = Some(recorder);
         self.written_frames = 0;
         self.persisted_frames = 0;
@@ -596,7 +621,7 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         if self.recorder.is_none() {
             return Err(PipelineError::NotRunning);
         }
-        self.mic.start().map_err(PipelineError::Mic)?;
+        self.mic.start_with_sample_rate(self.sample_rate_hz).map_err(PipelineError::Mic)?;
         self.last_progress_ms = None;
         Ok(())
     }
@@ -649,7 +674,8 @@ impl<Q: SpaceQuery, O: FirmwareMicOps> CapturePipeline<CanopusFsSink<Q>, O> {
             return Err(PipelineError::OutOfSpace);
         }
         let sink = CanopusFsSink::new_with_epoch(ctx, fs, space, session, epoch_ms)
-            .map_err(|_| PipelineError::SinkIo)?;
+            .map_err(|_| PipelineError::SinkIo)?
+            .with_sample_rate(self.sample_rate_hz);
         self.start(sink)
     }
 

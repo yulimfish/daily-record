@@ -334,6 +334,10 @@ impl<O: FirmwareMicOps> MicCapture<O> {
     }
 
     pub fn start(&mut self) -> Result<(), MicError> {
+        self.start_with_sample_rate(SAMPLE_RATE_HZ)
+    }
+
+    pub fn start_with_sample_rate(&mut self, sample_rate_hz: u16) -> Result<(), MicError> {
         if release_unconfirmed() { return Err(MicError::ReleaseUnconfirmed); }
         if !self.handle.is_null() || CAPTURING.load(Ordering::Acquire) {
             return Err(MicError::AlreadyRunning);
@@ -355,7 +359,7 @@ impl<O: FirmwareMicOps> MicCapture<O> {
         CB_DROPPED.store(0, Ordering::Relaxed);
 
         let cfg = NuttxAudioCfg {
-            sample_rate: SAMPLE_RATE_HZ,
+            sample_rate: sample_rate_hz,
             frame_ms: FRAME_MS,
             vol: MIC_VOLUME,
             channel_num: CHANNELS,

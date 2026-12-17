@@ -19,8 +19,46 @@ pub const BIT_SLEEP_PAUSE_EXP: u8 = 1 << 0;
 pub const BIT_AUTO_FREE: u8 = 1 << 1;
 // Older builds wrote BIT_AUTO_FREE when saving unrelated settings by default.
 const BIT_AUTO_FREE_CONFIRMED: u8 = 1 << 2;
+/// Set when user explicitly disables firmware update space reservation (ON by default).
+pub const BIT_OTA_RESERVE_DISABLED: u8 = 1 << 3;
+/// Set when user selects 8 kHz standard/eco recording quality (16 kHz high by default).
+pub const BIT_QUALITY_8K: u8 = 1 << 4;
 const RECLAIM_FLAGS: u8 = BIT_AUTO_FREE | BIT_AUTO_FREE_CONFIRMED;
-const KNOWN_FLAGS_MASK: u8 = BIT_SLEEP_PAUSE_EXP | RECLAIM_FLAGS;
+const KNOWN_FLAGS_MASK: u8 =
+    BIT_SLEEP_PAUSE_EXP | RECLAIM_FLAGS | BIT_OTA_RESERVE_DISABLED | BIT_QUALITY_8K;
+
+/// Recording audio quality preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RecordingQuality {
+    /// 16 kHz mono PCM16 (~32 KB/s, clear voice, default).
+    High16k = 0,
+    /// 8 kHz mono PCM16 (~16 KB/s, 2x longer storage).
+    Standard8k = 1,
+}
+
+impl RecordingQuality {
+    pub const fn sample_rate_hz(self) -> u16 {
+        match self {
+            Self::High16k => 16_000,
+            Self::Standard8k => 8_000,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Standard8k,
+            _ => Self::High16k,
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::High16k => Self::Standard8k,
+            Self::Standard8k => Self::High16k,
+        }
+    }
+}
 
 /// Persistent Watch runtime configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +67,10 @@ pub struct WatchConfig {
     pub sleep_pause_experimental: bool,
     /// Reclaim a segment after verified plugin commit only with explicit opt-in.
     pub auto_free_after_sync: bool,
+    /// Reserve ~2.5x Q66 firmware package size for OTA updates. ON by default.
+    pub ota_reserve_enabled: bool,
+    /// Recording sample rate / quality preset. 16 kHz by default.
+    pub recording_quality: RecordingQuality,
 }
 
 impl Default for WatchConfig {
@@ -42,6 +84,8 @@ impl WatchConfig {
         Self {
             sleep_pause_experimental: false,
             auto_free_after_sync: false,
+            ota_reserve_enabled: true,
+            recording_quality: RecordingQuality::High16k,
         }
     }
 
@@ -55,6 +99,12 @@ impl WatchConfig {
         }
         if self.auto_free_after_sync {
             flags |= RECLAIM_FLAGS;
+        }
+        if !self.ota_reserve_enabled {
+            flags |= BIT_OTA_RESERVE_DISABLED;
+        }
+        if self.recording_quality == RecordingQuality::Standard8k {
+            flags |= BIT_QUALITY_8K;
         }
         buf[5] = flags;
         // buf[6..12] remain 0 (reserved)
@@ -85,6 +135,12 @@ impl WatchConfig {
         Ok(Self {
             sleep_pause_experimental: (flags & BIT_SLEEP_PAUSE_EXP) != 0,
             auto_free_after_sync: (flags & RECLAIM_FLAGS) == RECLAIM_FLAGS,
+            ota_reserve_enabled: (flags & BIT_OTA_RESERVE_DISABLED) == 0,
+            recording_quality: if (flags & BIT_QUALITY_8K) != 0 {
+                RecordingQuality::Standard8k
+            } else {
+                RecordingQuality::High16k
+            },
         })
     }
 
@@ -274,15 +330,21 @@ mod tests {
     fn encode_decode_roundtrip_all_combinations() {
         for sleep_pause in [false, true] {
             for auto_free in [false, true] {
-                let cfg = WatchConfig {
-                    sleep_pause_experimental: sleep_pause,
-                    auto_free_after_sync: auto_free,
-                };
-                let raw = cfg.encode();
-                assert_eq!(&raw[0..4], b"DRC1");
-                assert_eq!(raw[4], 1);
-                assert_eq!(&raw[6..12], &[0u8; 6]);
-                assert_eq!(WatchConfig::decode(&raw), Ok(cfg));
+                for ota_reserve in [false, true] {
+                    for quality in [RecordingQuality::High16k, RecordingQuality::Standard8k] {
+                        let cfg = WatchConfig {
+                            sleep_pause_experimental: sleep_pause,
+                            auto_free_after_sync: auto_free,
+                            ota_reserve_enabled: ota_reserve,
+                            recording_quality: quality,
+                        };
+                        let raw = cfg.encode();
+                        assert_eq!(&raw[0..4], b"DRC1");
+                        assert_eq!(raw[4], 1);
+                        assert_eq!(&raw[6..12], &[0u8; 6]);
+                        assert_eq!(WatchConfig::decode(&raw), Ok(cfg));
+                    }
+                }
             }
         }
     }
@@ -292,6 +354,8 @@ mod tests {
         let base = WatchConfig {
             sleep_pause_experimental: true,
             auto_free_after_sync: false,
+            ota_reserve_enabled: true,
+            recording_quality: RecordingQuality::High16k,
         }
         .encode();
 
@@ -345,6 +409,8 @@ mod tests {
         let custom = WatchConfig {
             sleep_pause_experimental: true,
             auto_free_after_sync: false,
+            ota_reserve_enabled: false,
+            recording_quality: RecordingQuality::Standard8k,
         };
         custom.save(&fs).unwrap();
         assert!(fs.exists(CONFIG_FILE));
@@ -356,6 +422,8 @@ mod tests {
         let updated = WatchConfig {
             sleep_pause_experimental: false,
             auto_free_after_sync: false,
+            ota_reserve_enabled: true,
+            recording_quality: RecordingQuality::High16k,
         };
         updated.save(&fs).unwrap();
         assert!(!fs.exists(CONFIG_TMP));
@@ -412,6 +480,8 @@ mod tests {
         let initial = WatchConfig {
             sleep_pause_experimental: true,
             auto_free_after_sync: false,
+            ota_reserve_enabled: true,
+            recording_quality: RecordingQuality::High16k,
         };
         initial.save(&fs).unwrap();
         assert_eq!(WatchConfig::load(&fs), initial);
@@ -421,6 +491,8 @@ mod tests {
         let next = WatchConfig {
             sleep_pause_experimental: false,
             auto_free_after_sync: true,
+            ota_reserve_enabled: false,
+            recording_quality: RecordingQuality::Standard8k,
         };
         assert!(next.save(&fs).is_err());
         assert_eq!(WatchConfig::load(&fs), initial);

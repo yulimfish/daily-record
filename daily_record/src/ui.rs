@@ -165,14 +165,14 @@ pub fn snapshot() -> UiSnapshot {
     };
 
     let frames = st.written_frames;
-    let duration_secs = (frames / u64::from(crate::mic::SAMPLE_RATE_HZ)) as u32;
+    let duration_secs = (frames / u64::from(crate::active_sample_rate_hz().max(1))) as u32;
     let segment_count = st.segment_count;
 
     let space = crate::fs_space::SpaceQuery::query_data_space(&crate::fs_space::Q66cn179SpaceQuery::new());
     let (free_kb, low_space) = match space {
         Some(rep) => (
             Some(rep.avail_bytes / 1024),
-            rep.is_low_space(crate::fs_space::DEFAULT_RESERVE_BYTES, 0),
+            rep.is_low_space(crate::current_reserve_bytes(Some(rep)), 0),
         ),
         None => (None, false),
     };
@@ -329,6 +329,37 @@ pub fn sleep_pause_toggle_label(enabled: bool) -> &'static str {
     }
 }
 
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_AUTHOR: &str = "Yulimfish";
+pub const WORKS_WITH_CANOPUS: &str = "Works with Canopus";
+pub const BUILD_TIME: &str = match option_env!("DAILY_RECORD_BUILD_TIME") {
+    Some(v) => v,
+    None => "2026-12-18",
+};
+
+pub fn quality_label(quality: crate::config::RecordingQuality) -> &'static str {
+    let s = crate::i18n::strings();
+    match quality {
+        crate::config::RecordingQuality::High16k => s.quality_high,
+        crate::config::RecordingQuality::Standard8k => s.quality_std,
+    }
+}
+
+pub fn format_ota_reserve_sub<'a>(reserve_bytes: u64, buf: &'a mut [u8; 48]) -> &'a str {
+    let mut w = BufWriter::new(buf);
+    let mb_tenths = (reserve_bytes * 10) / (1024 * 1024);
+    let whole = mb_tenths / 10;
+    let frac = mb_tenths % 10;
+    let _ = write!(
+        w,
+        "{}{}.{} MB",
+        crate::i18n::strings().ota_reserve_prefix,
+        whole,
+        frac
+    );
+    w.finish_cstr()
+}
+
 pub fn auto_free_toggle_label(enabled: bool) -> &'static str {
     let s = crate::i18n::strings();
     if enabled {
@@ -342,7 +373,7 @@ pub fn auto_free_toggle_label(enabled: bool) -> &'static str {
 mod device_ui {
     use super::*;
     use aeris_ui::device::{
-        cards,
+        assets, cards,
         lv::{self, Font, Obj},
         page,
         router::firmware_back,
@@ -350,14 +381,14 @@ mod device_ui {
     use aeris_ui::geometry::Rect;
     use aeris_ui::header::ShrinkingTitleLayout;
     use aeris_ui::theme::Color;
-    use canopus_abi::{AppEntryV1, ContextV1};
+    use canopus_abi::{AppEntryV1, CanopusContext, ContextV1};
     use canopus_runtime::launcher;
     use canopus_target_private::{
-        activity_finish, firmware_page_descriptor, lvx_event_add, lvx_label_set_long_mode,
-        lvx_label_set_text, lvx_label_set_text_align_center, lvx_object_add_flag,
-        lvx_object_align, lvx_object_clear_flag, lvx_object_remove_style_all,
-        lvx_object_scroll_y, lvx_object_set_size, lvx_timer_create, lvx_timer_delete,
-        LvxEventCallback,
+        firmware_page_descriptor, lvx_event_add, lvx_image_create, lvx_image_set_src,
+        lvx_label_set_long_mode, lvx_label_set_text, lvx_label_set_text_align_center,
+        lvx_object_add_flag, lvx_object_align, lvx_object_clear_flag, lvx_object_delete,
+        lvx_object_remove_style_all, lvx_object_scroll_y, lvx_object_set_size, lvx_set_hidden,
+        lvx_timer_create, lvx_timer_delete, LvxEventCallback,
     };
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -365,25 +396,34 @@ mod device_ui {
     const DISPLAY_NAME_EN: &[u8] = b"Daily Record\0";
     const DISPLAY_NAME_ZH_HANS: &[u8] = "全天候记\0".as_bytes();
     const DISPLAY_NAME_ZH_HANT: &[u8] = "全天候記\0".as_bytes();
+    const PAGE_SYNC: usize = 1;
+    const PAGE_ADVANCED: usize = 2;
+    const PAGE_ABOUT: usize = 3;
     const PAGE_NAME: &[u8] = b"daily_record_main\0";
-    const REFRESH_PERIOD_MS: u32 = 250;
+    const REFRESH_PERIOD_MS: u32 = 100;
 
     static CONTEXT: AtomicPtr<ContextV1> = AtomicPtr::new(core::ptr::null_mut());
     static APP_ID: AtomicU32 = AtomicU32::new(0);
     static APP_PUBLISHED: AtomicBool = AtomicBool::new(false);
+    static ASSETS_READY: AtomicBool = AtomicBool::new(false);
+    static PENDING_NAV_PAGE: AtomicU32 = AtomicU32::new(0);
 
     static mut PAGE_DESCRIPTOR: core::mem::MaybeUninit<firmware_page_descriptor> =
         core::mem::MaybeUninit::uninit();
 
     const HEADER_HEIGHT: i32 = 82;
+    const FOOTER_HEIGHT: i32 = 86;
+    const FOOTER_BTN_W: i32 = 150;
+    const FOOTER_BTN_H: i32 = 78;
+    const ROUND_BOTTOM_ASSET_NAME: &str = "round-bottom-tintable-v2.bin";
+    const ROUND_BOTTOM_ASSET: &[u8] = include_bytes!("round-bottom-tintable.bin.lz4");
     const SWITCH_OFF_COLOR: u32 = 0x3A3A3C;
     const DISABLED_BTN_COLOR: u32 = 0x2C2C2E;
 
     fn clock_bytes_with_fallback() -> [u8; 6] {
-        let bytes = page::clock_bytes();
-        if bytes != *b"--:--\0" {
-            return bytes;
-        }
+        // Compute HH:MM directly from clock_gettime(CLOCK_REALTIME) without calling
+        // aeris_ui::device::page::clock_bytes() (whose Band 11 localtime wrapper passes
+        // tv_sec by value instead of pointer).
         let mut ts = canopus_target_private::stock_timespec_t {
             tv_sec: -1,
             tv_nsec: 0,
@@ -391,7 +431,7 @@ mod device_ui {
         if unsafe { canopus_target_private::canopus_fw_clock_gettime(0, &mut ts) } != 0
             || ts.tv_sec < 0
         {
-            return bytes;
+            return *b"--:--\0";
         }
         let secs = (ts.tv_sec as u64).wrapping_add(8 * 3600);
         let day_secs = (secs % 86_400) as u32;
@@ -447,6 +487,11 @@ mod device_ui {
         active: bool,
         interactive: bool,
         timer: *mut c_void,
+        screen: Obj,
+        footer: Obj,
+        subpage_layer: Obj,
+        stale_subpage: Obj,
+        active_subpage: u8,
         scroll: Obj,
         header: Option<CompactHeader>,
         pending_wavs: u32,
@@ -460,16 +505,36 @@ mod device_ui {
         space_label: Obj,
         hooks_label: Obj,
         action_btn: Obj,
-        action_label: Obj,
+        action_face: Obj,
+        rec_outer: Obj,
+        rec_cut: Obj,
+        stop_sq: Obj,
+        // Sync sub-page handles
+        sync_scroll: Obj,
+        sync_header: Option<CompactHeader>,
         export_switch: Option<SwitchWidget>,
-        sleep_switch: Option<SwitchWidget>,
         autofree_switch: Option<SwitchWidget>,
+        // Advanced sub-page handles
+        adv_scroll: Obj,
+        adv_header: Option<CompactHeader>,
+        sleep_switch: Option<SwitchWidget>,
+        quality_sub_label: Obj,
+        ota_switch: Option<SwitchWidget>,
+        ota_sub_label: Obj,
+        // About sub-page handles
+        about_scroll: Obj,
+        about_header: Option<CompactHeader>,
     }
 
     static mut UI: UiHandles = UiHandles {
         active: false,
         interactive: false,
         timer: core::ptr::null_mut(),
+        screen: core::ptr::null_mut(),
+        footer: core::ptr::null_mut(),
+        subpage_layer: core::ptr::null_mut(),
+        stale_subpage: core::ptr::null_mut(),
+        active_subpage: 0,
         scroll: core::ptr::null_mut(),
         header: None,
         pending_wavs: 0,
@@ -483,10 +548,22 @@ mod device_ui {
         space_label: core::ptr::null_mut(),
         hooks_label: core::ptr::null_mut(),
         action_btn: core::ptr::null_mut(),
-        action_label: core::ptr::null_mut(),
+        action_face: core::ptr::null_mut(),
+        rec_outer: core::ptr::null_mut(),
+        rec_cut: core::ptr::null_mut(),
+        stop_sq: core::ptr::null_mut(),
+        sync_scroll: core::ptr::null_mut(),
+        sync_header: None,
         export_switch: None,
-        sleep_switch: None,
         autofree_switch: None,
+        adv_scroll: core::ptr::null_mut(),
+        adv_header: None,
+        sleep_switch: None,
+        quality_sub_label: core::ptr::null_mut(),
+        ota_switch: None,
+        ota_sub_label: core::ptr::null_mut(),
+        about_scroll: core::ptr::null_mut(),
+        about_header: None,
     };
 
     pub fn set_context(ctx: *const ContextV1) {
@@ -536,6 +613,10 @@ mod device_ui {
                 };
                 let app_id = unsafe { launcher::register_app(ctx.cast(), &entry) }?;
                 APP_ID.store(u32::from(app_id), Ordering::Release);
+                unsafe { aeris_ui::device::set_context(ctx.cast()) };
+                if assets::ensure_files(&[(ROUND_BOTTOM_ASSET_NAME, ROUND_BOTTOM_ASSET)]) {
+                    ASSETS_READY.store(true, Ordering::Release);
+                }
                 Ok(())
             }
             2 => {
@@ -601,6 +682,26 @@ mod device_ui {
         }
     }
 
+    fn update_footer_button(ui: &UiHandles, recording: RecordingUiState) {
+        let color = primary_btn_color(recording);
+        if !ui.action_face.is_null() {
+            lv::style(ui.action_face, 69, color);
+            lv::style(ui.action_face, 70, 255);
+        } else if !ui.action_btn.is_null() {
+            lv::style(ui.action_btn, 28, color);
+        }
+        if !ui.rec_cut.is_null() {
+            lv::style(ui.rec_cut, 28, color);
+        }
+        let active = is_primary_button_active(recording);
+        if !ui.rec_outer.is_null() {
+            unsafe { lvx_set_hidden(ui.rec_outer, u32::from(active)) };
+        }
+        if !ui.stop_sq.is_null() {
+            unsafe { lvx_set_hidden(ui.stop_sq, u32::from(!active)) };
+        }
+    }
+
     fn refresh_ui_inner(refresh_pending: bool) {
         let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
         if !ui.active {
@@ -630,10 +731,7 @@ mod device_ui {
             format_hooks_pending_line(&snap, ui.pending_wavs, &mut b4),
         );
 
-        if !ui.action_btn.is_null() {
-            lv::style(ui.action_btn, 28, primary_btn_color(snap.recording));
-        }
-        update_label(ui.action_label, primary_button_label(snap.recording));
+        update_footer_button(ui, snap.recording);
 
         if let Some(ref sw) = ui.export_switch {
             sw.set_selected(crate::is_export_enabled());
@@ -644,36 +742,144 @@ mod device_ui {
         if let Some(ref sw) = ui.autofree_switch {
             sw.set_selected(crate::is_auto_free_enabled());
         }
+        if let Some(ref sw) = ui.ota_switch {
+            sw.set_selected(crate::is_ota_reserve_enabled());
+        }
+        if !ui.quality_sub_label.is_null() {
+            update_label(ui.quality_sub_label, quality_label(crate::recording_quality()));
+        }
+        if !ui.ota_sub_label.is_null() {
+            let report = crate::fs_space::SpaceQuery::query_data_space(
+                &crate::fs_space::Q66cn179SpaceQuery::new(),
+            );
+            let reserve = crate::current_reserve_bytes(report);
+            let mut ota_buf = [0u8; 48];
+            update_label(ui.ota_sub_label, format_ota_reserve_sub(reserve, &mut ota_buf));
+        }
     }
 
     fn refresh_ui() {
         refresh_ui_inner(true);
     }
 
+    fn clear_subpage_handles(ui: &mut UiHandles) {
+        ui.sync_scroll = core::ptr::null_mut();
+        ui.sync_header = None;
+        ui.export_switch = None;
+        ui.autofree_switch = None;
+        ui.adv_scroll = core::ptr::null_mut();
+        ui.adv_header = None;
+        ui.sleep_switch = None;
+        ui.quality_sub_label = core::ptr::null_mut();
+        ui.ota_switch = None;
+        ui.ota_sub_label = core::ptr::null_mut();
+        ui.about_scroll = core::ptr::null_mut();
+        ui.about_header = None;
+    }
+
     extern "C" fn refresh_timer(_timer: *mut c_void) {
         let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
-        if ui.active && ui.interactive {
+        if !ui.stale_subpage.is_null() {
+            let stale = ui.stale_subpage;
+            ui.stale_subpage = core::ptr::null_mut();
+            unsafe { lvx_object_delete(stale) };
+        }
+        let nav = PENDING_NAV_PAGE.swap(0, Ordering::AcqRel);
+        if nav != 0 {
+            unsafe { open_subpage(nav as usize) };
+            return;
+        }
+        if ui.active && ui.interactive && ui.active_subpage == 0 {
             ui.pending_ticks = ui.pending_ticks.wrapping_add(1);
-            let rescan = ui.pending_ticks >= 4;
+            let rescan = ui.pending_ticks >= 10;
             refresh_ui_inner(rescan);
         }
     }
 
-    extern "C" fn on_back_click(_event: *mut c_void) {
-        let app_id = APP_ID.load(Ordering::Acquire);
-        if app_id != 0 {
-            let key = (app_id << 16) as usize as *mut firmware_page_descriptor;
-            unsafe { activity_finish(key) };
+    #[inline(never)]
+    unsafe fn open_subpage(page_id: usize) {
+        let ui = &mut *core::ptr::addr_of_mut!(UI);
+        if !ui.active || ui.screen.is_null() || ui.active_subpage != 0 {
+            return;
         }
+        if !ui.stale_subpage.is_null() {
+            let stale = ui.stale_subpage;
+            ui.stale_subpage = core::ptr::null_mut();
+            lvx_object_delete(stale);
+        }
+        let viewport = aeris_ui::device::display_profile().viewport;
+        let bounds = viewport.bounds();
+        let layer = lv::background(ui.screen, bounds.w, bounds.h, Color::Background.resolve(), 0);
+        if layer.is_null() {
+            return;
+        }
+        style_box(layer, bounds.w, bounds.h, Color::Background.resolve(), 255, 0);
+        lvx_object_align(layer, 1, 0, 0);
+        lvx_object_clear_flag(layer, lv::SCROLLABLE);
+
+        let rc = match page_id {
+            PAGE_SYNC => create_sync_page(layer),
+            PAGE_ADVANCED => create_advanced_page(layer),
+            PAGE_ABOUT => create_about_page(layer),
+            _ => -1,
+        };
+        if rc != 0 {
+            lvx_object_delete(layer);
+            clear_subpage_handles(ui);
+            return;
+        }
+        if !ui.scroll.is_null() {
+            lvx_set_hidden(ui.scroll, 1);
+        }
+        if !ui.footer.is_null() {
+            lvx_set_hidden(ui.footer, 1);
+        }
+        ui.subpage_layer = layer;
+        ui.active_subpage = page_id as u8;
+    }
+
+    extern "C" fn on_open_sync(_event: *mut c_void) {
+        PENDING_NAV_PAGE.store(PAGE_SYNC as u32, Ordering::Release);
+    }
+
+    extern "C" fn on_open_advanced(_event: *mut c_void) {
+        PENDING_NAV_PAGE.store(PAGE_ADVANCED as u32, Ordering::Release);
+    }
+
+    extern "C" fn on_open_about(_event: *mut c_void) {
+        PENDING_NAV_PAGE.store(PAGE_ABOUT as u32, Ordering::Release);
     }
 
     extern "C" fn page_on_back(
         _page: *mut firmware_page_descriptor,
         payload: *const u8,
     ) -> i32 {
-        if unsafe { firmware_back::completed(payload) } {
-            on_back_click(core::ptr::null_mut());
+        if !unsafe { firmware_back::completed(payload) } {
+            return 0;
         }
+        let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
+        if ui.active && ui.active_subpage != 0 {
+            let layer = ui.subpage_layer;
+            ui.subpage_layer = core::ptr::null_mut();
+            ui.active_subpage = 0;
+            clear_subpage_handles(ui);
+            if !layer.is_null() {
+                unsafe { lvx_set_hidden(layer, 1) };
+                ui.stale_subpage = layer;
+            }
+            if !ui.scroll.is_null() {
+                unsafe { lvx_set_hidden(ui.scroll, 0) };
+            }
+            if !ui.footer.is_null() {
+                unsafe { lvx_set_hidden(ui.footer, 0) };
+            }
+            refresh_ui_inner(false);
+            // Return 1 so Band 11 firmware consumes the back gesture locally
+            // (popping the sub-page back to Home without closing the app).
+            return 1;
+        }
+        // On Home: return 0 so Band 11 firmware plays the stock slide-out
+        // transition and exits Daily Record back to the Watch Launcher.
         0
     }
 
@@ -719,6 +925,20 @@ mod device_ui {
         let ctx = CONTEXT.load(Ordering::Acquire);
         let next = !crate::is_auto_free_enabled();
         crate::set_auto_free_enabled(ctx, next);
+        refresh_ui_inner(false);
+    }
+
+    extern "C" fn on_quality_click(_event: *mut c_void) {
+        let ctx = CONTEXT.load(Ordering::Acquire);
+        let next = crate::recording_quality().toggle();
+        crate::set_recording_quality(ctx, next);
+        refresh_ui_inner(false);
+    }
+
+    extern "C" fn on_ota_reserve_toggle_click(_event: *mut c_void) {
+        let ctx = CONTEXT.load(Ordering::Acquire);
+        let next = !crate::is_ota_reserve_enabled();
+        crate::set_ota_reserve_enabled(ctx, next);
         refresh_ui_inner(false);
     }
 
@@ -814,6 +1034,160 @@ mod device_ui {
         card
     }
 
+    unsafe fn build_asset_path(name: &str, out: &mut [u8; 96]) -> bool {
+        let ctx = CONTEXT.load(Ordering::Acquire);
+        let module_id: &[u8] = if !ctx.is_null() {
+            let raw_mid = unsafe { (*ctx.cast::<CanopusContext>()).module_id };
+            if !raw_mid.is_null() {
+                unsafe { core::ffi::CStr::from_ptr(raw_mid).to_bytes() }
+            } else {
+                b"daily_record"
+            }
+        } else {
+            b"daily_record"
+        };
+        const MODULE_DATA_PREFIX: &[u8] = b"/data/canopus/m.";
+        let mid_end = MODULE_DATA_PREFIX.len() + module_id.len();
+        let path_len = mid_end + 1 + name.len();
+        if path_len >= out.len() {
+            return false;
+        }
+        out[..MODULE_DATA_PREFIX.len()].copy_from_slice(MODULE_DATA_PREFIX);
+        out[MODULE_DATA_PREFIX.len()..mid_end].copy_from_slice(module_id);
+        out[mid_end] = b'/';
+        out[mid_end + 1..path_len].copy_from_slice(name.as_bytes());
+        out[path_len] = 0;
+        true
+    }
+
+    /// Standard AerisUI Band 11 Jump Card (surface + left-aligned title/subtitle + right chevron).
+    unsafe fn create_jump_card(
+        parent: Obj,
+        x: i32,
+        y: i32,
+        width: i32,
+        viewport: aeris_ui::geometry::Viewport,
+        title: &str,
+        subtitle: &str,
+        cb: LvxEventCallback,
+    ) -> (i32, Obj) {
+        let height = 88;
+        let card = unsafe { aeris_card_in(parent, Rect::new(x, y, width, height), viewport) };
+        let mut sub_lbl = core::ptr::null_mut();
+        if !card.is_null() {
+            unsafe {
+                lvx_object_add_flag(card, lv::CLICKABLE);
+            }
+            lv::bind(card, cb, 0);
+            let text_w = width - 18 - 14 - 20 - 4;
+            let _ = unsafe {
+                cards::text_font(
+                    card,
+                    title,
+                    18,
+                    18,
+                    text_w,
+                    24,
+                    Color::PrimaryText.resolve(),
+                    Font::Medium24,
+                    20,
+                )
+            };
+            sub_lbl = unsafe {
+                cards::text_font(
+                    card,
+                    subtitle,
+                    18,
+                    46,
+                    text_w,
+                    22,
+                    Color::SecondaryText.resolve_or(0xAAAAAA),
+                    Font::Small24,
+                    16,
+                )
+            };
+            let chevron = unsafe {
+                cards::text_font(
+                    card,
+                    ">",
+                    width - 28,
+                    (height - 24) / 2,
+                    18,
+                    24,
+                    Color::SecondaryText.resolve_or(0xAAAAAA),
+                    Font::Medium24,
+                    20,
+                )
+            };
+            if !chevron.is_null() {
+                unsafe { lvx_label_set_text_align_center(chevron) };
+            }
+        }
+        (height, sub_lbl)
+    }
+
+    unsafe fn create_info_card(
+        parent: Obj,
+        x: i32,
+        y: i32,
+        width: i32,
+        viewport: aeris_ui::geometry::Viewport,
+        title: &str,
+        subtitle: &str,
+    ) -> i32 {
+        unsafe { create_info_card_font(parent, x, y, width, viewport, title, subtitle, 20) }
+    }
+
+    unsafe fn create_info_card_font(
+        parent: Obj,
+        x: i32,
+        y: i32,
+        width: i32,
+        viewport: aeris_ui::geometry::Viewport,
+        title: &str,
+        subtitle: &str,
+        title_px: i32,
+    ) -> i32 {
+        let height = 82;
+        let card = unsafe { aeris_card_in(parent, Rect::new(x, y, width, height), viewport) };
+        if !card.is_null() {
+            unsafe { lvx_object_clear_flag(card, lv::CLICKABLE) };
+            let title_lbl = unsafe {
+                cards::text_font(
+                    card,
+                    title,
+                    8,
+                    16,
+                    width - 16,
+                    24,
+                    Color::PrimaryText.resolve(),
+                    Font::Medium24,
+                    title_px,
+                )
+            };
+            if !title_lbl.is_null() {
+                unsafe { lvx_label_set_text_align_center(title_lbl) };
+            }
+            let sub_lbl = unsafe {
+                cards::text_font(
+                    card,
+                    subtitle,
+                    8,
+                    44,
+                    width - 16,
+                    24,
+                    Color::SecondaryText.resolve_or(0xAAAAAA),
+                    Font::Small24,
+                    16,
+                )
+            };
+            if !sub_lbl.is_null() {
+                unsafe { lvx_label_set_text_align_center(sub_lbl) };
+            }
+        }
+        height
+    }
+
     unsafe fn create_switch_card(
         parent: Obj,
         x: i32,
@@ -824,9 +1198,10 @@ mod device_ui {
         subtitle: &str,
         enabled: bool,
         cb: LvxEventCallback,
-    ) -> (i32, Option<SwitchWidget>) {
+    ) -> (i32, Option<SwitchWidget>, Obj) {
         let height = 104;
         let card = unsafe { aeris_card_in(parent, Rect::new(x, y, width, height), viewport) };
+        let mut sub_lbl = core::ptr::null_mut();
         let widget = if !card.is_null() {
             unsafe { lvx_object_add_flag(card, lv::CLICKABLE) };
             lv::bind(card, cb, 0);
@@ -868,7 +1243,7 @@ mod device_ui {
             if !title_lbl.is_null() {
                 unsafe { lvx_label_set_text_align_center(title_lbl) };
             }
-            let sub_lbl = unsafe {
+            sub_lbl = unsafe {
                 cards::text_font(
                     card,
                     subtitle,
@@ -888,7 +1263,7 @@ mod device_ui {
         } else {
             None
         };
-        (height, widget)
+        (height, widget, sub_lbl)
     }
 
     extern "C" fn page_on_signal(
@@ -917,6 +1292,239 @@ mod device_ui {
         }
     }
 
+    extern "C" fn on_scroll_sync(_event: *mut c_void) {
+        let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
+        if let (Some(header), false) = (&ui.sync_header, ui.sync_scroll.is_null()) {
+            let scroll_y = unsafe { lvx_object_scroll_y(ui.sync_scroll) };
+            header.update_scroll(scroll_y);
+        }
+    }
+
+    extern "C" fn on_scroll_adv(_event: *mut c_void) {
+        let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
+        if let (Some(header), false) = (&ui.adv_header, ui.adv_scroll.is_null()) {
+            let scroll_y = unsafe { lvx_object_scroll_y(ui.adv_scroll) };
+            header.update_scroll(scroll_y);
+        }
+    }
+
+    extern "C" fn on_scroll_about(_event: *mut c_void) {
+        let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
+        if let (Some(header), false) = (&ui.about_header, ui.about_scroll.is_null()) {
+            let scroll_y = unsafe { lvx_object_scroll_y(ui.about_scroll) };
+            header.update_scroll(scroll_y);
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn create_subpage_shell(
+        layer: Obj,
+        title: &str,
+        scroll_cb: LvxEventCallback,
+    ) -> Option<(Obj, aeris_ui::geometry::Viewport, Option<CompactHeader>, i32, i32)> {
+        let viewport = aeris_ui::device::display_profile().viewport;
+        let bounds = viewport.bounds();
+        let header = create_compact_header(layer, viewport, title);
+        let scroll = page::scroll_in(
+            layer,
+            Rect::new(0, HEADER_HEIGHT, bounds.w, bounds.h - HEADER_HEIGHT),
+        );
+        if scroll.is_null() {
+            return None;
+        }
+        style_box(scroll, bounds.w, bounds.h - HEADER_HEIGHT, 0, 0, 0);
+        lvx_object_align(scroll, 1, 0, HEADER_HEIGHT);
+        if let Some(ref h) = header {
+            h.update_scroll(lvx_object_scroll_y(scroll));
+        }
+        lvx_event_add(scroll, scroll_cb, 11, core::ptr::null_mut());
+        lvx_event_add(scroll, scroll_cb, 12, core::ptr::null_mut());
+        let inset = 4i32;
+        let card_width = bounds.w - 2 * inset;
+        Some((scroll, viewport, header, inset, card_width))
+    }
+
+    unsafe fn create_bottom_spacer(scroll: Obj, inset: i32, y: i32, width: i32, height: i32) {
+        let spacer = lv::background(scroll, width, height, 0, 0);
+        if !spacer.is_null() {
+            style_box(spacer, width, height, 0, 0, 0);
+            lvx_object_align(spacer, 1, inset, y);
+            lvx_object_clear_flag(spacer, lv::CLICKABLE | lv::SCROLLABLE);
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn create_sync_page(root: Obj) -> i32 {
+        let strings = crate::i18n::strings();
+        let Some((scroll, viewport, header, inset, card_width)) =
+            create_subpage_shell(root, strings.jump_sync_title, on_scroll_sync)
+        else {
+            return -1;
+        };
+        let mut y = 4;
+        let (export_h, export_switch, _) = create_switch_card(
+            scroll,
+            inset,
+            y,
+            card_width,
+            viewport,
+            strings.switch_export_title,
+            strings.switch_export_sub,
+            crate::is_export_enabled(),
+            on_export_toggle_click,
+        );
+        y += export_h + 8;
+
+        let (autofree_h, autofree_switch, _) = create_switch_card(
+            scroll,
+            inset,
+            y,
+            card_width,
+            viewport,
+            strings.switch_autofree_title,
+            strings.switch_autofree_sub,
+            crate::is_auto_free_enabled(),
+            on_autofree_toggle_click,
+        );
+        y += autofree_h + 8;
+
+        create_bottom_spacer(scroll, inset, y, card_width, 48);
+
+        let ui = &mut *core::ptr::addr_of_mut!(UI);
+        ui.sync_scroll = scroll;
+        ui.sync_header = header;
+        ui.export_switch = export_switch;
+        ui.autofree_switch = autofree_switch;
+        0
+    }
+
+    #[inline(never)]
+    unsafe fn create_advanced_page(root: Obj) -> i32 {
+        let strings = crate::i18n::strings();
+        let Some((scroll, viewport, header, inset, card_width)) =
+            create_subpage_shell(root, strings.jump_advanced_title, on_scroll_adv)
+        else {
+            return -1;
+        };
+        let mut y = 4;
+        let (sleep_h, sleep_switch, _) = create_switch_card(
+            scroll,
+            inset,
+            y,
+            card_width,
+            viewport,
+            strings.switch_sleep_title,
+            strings.switch_sleep_sub,
+            crate::is_sleep_pause_enabled(),
+            on_sleep_toggle_click,
+        );
+        y += sleep_h + 8;
+
+        let (qual_h, quality_sub_label) = create_jump_card(
+            scroll,
+            inset,
+            y,
+            card_width,
+            viewport,
+            strings.quality_title,
+            quality_label(crate::recording_quality()),
+            on_quality_click,
+        );
+        y += qual_h + 8;
+
+        let report = crate::fs_space::SpaceQuery::query_data_space(
+            &crate::fs_space::Q66cn179SpaceQuery::new(),
+        );
+        let reserve = crate::current_reserve_bytes(report);
+        let mut ota_buf = [0u8; 48];
+        let ota_sub = format_ota_reserve_sub(reserve, &mut ota_buf);
+        let (ota_h, ota_switch, ota_sub_label) = create_switch_card(
+            scroll,
+            inset,
+            y,
+            card_width,
+            viewport,
+            strings.ota_reserve_title,
+            ota_sub,
+            crate::is_ota_reserve_enabled(),
+            on_ota_reserve_toggle_click,
+        );
+        y += ota_h + 8;
+
+        create_bottom_spacer(scroll, inset, y, card_width, 48);
+
+        let ui = &mut *core::ptr::addr_of_mut!(UI);
+        ui.adv_scroll = scroll;
+        ui.adv_header = header;
+        ui.sleep_switch = sleep_switch;
+        ui.quality_sub_label = quality_sub_label;
+        ui.ota_switch = ota_switch;
+        ui.ota_sub_label = ota_sub_label;
+        0
+    }
+
+    #[inline(never)]
+    unsafe fn create_about_page(root: Obj) -> i32 {
+        let strings = crate::i18n::strings();
+        let Some((scroll, viewport, header, inset, card_width)) =
+            create_subpage_shell(root, strings.jump_about_title, on_scroll_about)
+        else {
+            return -1;
+        };
+        let mut y = 4;
+        let h1 = create_info_card(
+            scroll,
+            inset,
+            y,
+            card_width,
+            viewport,
+            strings.about_version_title,
+            APP_VERSION,
+        );
+        y += h1 + 8;
+
+        let h2 = create_info_card(
+            scroll,
+            inset,
+            y,
+            card_width,
+            viewport,
+            strings.about_author_title,
+            APP_AUTHOR,
+        );
+        y += h2 + 8;
+
+        let h3 = create_info_card_font(
+            scroll,
+            inset,
+            y,
+            card_width,
+            viewport,
+            WORKS_WITH_CANOPUS,
+            strings.about_canopus_sub,
+            16,
+        );
+        y += h3 + 8;
+
+        let h4 = create_info_card(
+            scroll,
+            inset,
+            y,
+            card_width,
+            viewport,
+            strings.about_build_title,
+            BUILD_TIME,
+        );
+        y += h4 + 8;
+
+        create_bottom_spacer(scroll, inset, y, card_width, 48);
+
+        let ui = &mut *core::ptr::addr_of_mut!(UI);
+        ui.about_scroll = scroll;
+        ui.about_header = header;
+        0
+    }
+
     extern "C" fn page_on_create(
         _page: *mut firmware_page_descriptor,
         root: *mut c_void,
@@ -930,6 +1538,11 @@ mod device_ui {
             unsafe { aeris_ui::device::set_context(ctx.cast()) };
             crate::i18n::sync_system_language(ctx.cast());
         }
+        unsafe { create_home_page(ctx, root) }
+    }
+
+    #[inline(never)]
+    unsafe fn create_home_page(ctx: *const ContextV1, root: Obj) -> i32 {
         let strings = crate::i18n::strings();
 
         let snap = snapshot();
@@ -980,8 +1593,8 @@ mod device_ui {
             if !banner.is_null() {
                 lvx_object_clear_flag(banner, lv::CLICKABLE);
                 let title_w = match crate::i18n::current_language() {
-                    crate::i18n::Language::En => 98,
-                    _ => 72,
+                    crate::i18n::Language::En => 152,
+                    _ => 120,
                 };
                 let dot_size = 12;
                 let dot_gap = 6;
@@ -1093,85 +1706,131 @@ mod device_ui {
             }
             y += 122 + 8;
 
-            // Primary recording capsule button (AerisUI pill geometry).
-            let btn_h = 65;
-            let initial_btn_color = primary_btn_color(snap.recording);
-            let action_btn = lv::background(scroll, card_width, btn_h, initial_btn_color, 32);
-            let mut action_label = core::ptr::null_mut();
-            if !action_btn.is_null() {
-                style_box(action_btn, card_width, btn_h, initial_btn_color, 255, 32);
-                lvx_object_align(action_btn, 1, inset, y);
-                lvx_object_clear_flag(action_btn, lv::SCROLLABLE);
-                lvx_object_add_flag(action_btn, lv::CLICKABLE);
-                lv::bind(action_btn, on_toggle_click, 0);
-                action_label = cards::text_font(
-                    action_btn,
-                    primary_button_label(snap.recording),
-                    12,
-                    17,
-                    card_width - 24,
-                    28,
-                    0xFFFFFF,
-                    Font::Medium24,
-                    24,
-                );
-                if !action_label.is_null() {
-                    lvx_label_set_text_align_center(action_label);
+            // AerisUI Band 11 Jump Cards to the 3 sub-pages.
+            if !ASSETS_READY.load(Ordering::Acquire) {
+                if assets::ensure_files(&[(ROUND_BOTTOM_ASSET_NAME, ROUND_BOTTOM_ASSET)]) {
+                    ASSETS_READY.store(true, Ordering::Release);
                 }
             }
-            y += btn_h + 8;
 
-            // Standard AerisUI Switch cards.
-            let (export_h, export_switch) = create_switch_card(
+            let (sync_h, _) = create_jump_card(
                 scroll,
                 inset,
                 y,
                 card_width,
                 viewport,
-                strings.switch_export_title,
-                strings.switch_export_sub,
-                crate::is_export_enabled(),
-                on_export_toggle_click,
+                strings.jump_sync_title,
+                strings.jump_sync_sub,
+                on_open_sync,
             );
-            y += export_h + 8;
+            y += sync_h + 8;
 
-            let (sleep_h, sleep_switch) = create_switch_card(
+            let (adv_h, _) = create_jump_card(
                 scroll,
                 inset,
                 y,
                 card_width,
                 viewport,
-                strings.switch_sleep_title,
-                strings.switch_sleep_sub,
-                crate::is_sleep_pause_enabled(),
-                on_sleep_toggle_click,
+                strings.jump_advanced_title,
+                strings.jump_advanced_sub,
+                on_open_advanced,
             );
-            y += sleep_h + 8;
+            y += adv_h + 8;
 
-            let (autofree_h, autofree_switch) = create_switch_card(
+            let (about_h, _) = create_jump_card(
                 scroll,
                 inset,
                 y,
                 card_width,
                 viewport,
-                strings.switch_autofree_title,
-                strings.switch_autofree_sub,
-                crate::is_auto_free_enabled(),
-                on_autofree_toggle_click,
+                strings.jump_about_title,
+                strings.jump_about_sub,
+                on_open_about,
             );
-            y += autofree_h + 8;
+            y += about_h + 8;
 
-            // Bottom scroll breathing room for rounded Band 11 display.
-            let spacer = lv::background(scroll, card_width, 24, 0, 0);
-            if !spacer.is_null() {
-                style_box(spacer, card_width, 24, 0, 0, 0);
-                lvx_object_align(spacer, 1, inset, y);
-                lvx_object_clear_flag(spacer, lv::CLICKABLE | lv::SCROLLABLE);
+            // Bottom scroll breathing room so the last Jump Card scrolls cleanly above the floating footer button.
+            create_bottom_spacer(scroll, inset, y, card_width, FOOTER_HEIGHT + 12);
+
+            // Floating Band 11 Bottom footer button (AerisUI HeaderStyle::Bottom bitmap: 150x78 at y=438).
+            let mut face_path_buf = [0u8; 96];
+            let face_path_ready = build_asset_path(ROUND_BOTTOM_ASSET_NAME, &mut face_path_buf);
+
+            let footer = lv::background(screen, bounds.w, FOOTER_HEIGHT, Color::Background.resolve(), 0);
+            let mut action_btn = core::ptr::null_mut();
+            let mut action_face = core::ptr::null_mut();
+            let mut rec_outer = core::ptr::null_mut();
+            let mut rec_cut = core::ptr::null_mut();
+            let mut stop_sq = core::ptr::null_mut();
+            if !footer.is_null() {
+                style_box(footer, bounds.w, FOOTER_HEIGHT, 0, 0, 0);
+                lvx_object_align(footer, 1, 0, bounds.h - FOOTER_HEIGHT);
+                lvx_object_clear_flag(footer, lv::CLICKABLE | lv::SCROLLABLE);
+
+                let initial_btn_color = primary_btn_color(snap.recording);
+                action_btn = lv::background(footer, FOOTER_BTN_W, FOOTER_BTN_H, 0, 0);
+                if !action_btn.is_null() {
+                    if face_path_ready {
+                        action_face = lvx_image_create(action_btn);
+                        if !action_face.is_null() {
+                            lvx_image_set_src(action_face, face_path_buf.as_ptr().cast());
+                            lvx_object_align(action_face, 1, 0, 0);
+                            lvx_object_clear_flag(action_face, lv::CLICKABLE | lv::SCROLLABLE);
+                            lv::style(action_face, 69, initial_btn_color);
+                            lv::style(action_face, 70, 255);
+                        }
+                    }
+                    if action_face.is_null() {
+                        style_box(action_btn, FOOTER_BTN_W, FOOTER_BTN_H, initial_btn_color, 255, 39);
+                    } else {
+                        style_box(action_btn, FOOTER_BTN_W, FOOTER_BTN_H, 0, 0, 0);
+                    }
+                    lvx_object_align(action_btn, 1, (bounds.w - FOOTER_BTN_W) / 2, 4);
+                    lvx_object_clear_flag(action_btn, lv::SCROLLABLE);
+                    lvx_object_add_flag(action_btn, lv::CLICKABLE);
+                    lv::bind(action_btn, on_toggle_click, 0);
+
+                    // Record icon: outer white ring (34x34) + inner color cutout (26x26) + center white dot (14x14).
+                    rec_outer = lv::background(action_btn, 34, 34, 0xFFFFFF, 17);
+                    if !rec_outer.is_null() {
+                        style_box(rec_outer, 34, 34, 0xFFFFFF, 255, 17);
+                        lvx_object_align(rec_outer, 1, (FOOTER_BTN_W - 34) / 2, (FOOTER_BTN_H - 34) / 2 - 2);
+                        lvx_object_clear_flag(rec_outer, lv::CLICKABLE | lv::SCROLLABLE);
+
+                        rec_cut = lv::background(rec_outer, 26, 26, initial_btn_color, 13);
+                        if !rec_cut.is_null() {
+                            style_box(rec_cut, 26, 26, initial_btn_color, 255, 13);
+                            lvx_object_align(rec_cut, 1, 4, 4);
+                            lvx_object_clear_flag(rec_cut, lv::CLICKABLE | lv::SCROLLABLE);
+
+                            let rec_dot = lv::background(rec_cut, 14, 14, 0xFFFFFF, 7);
+                            if !rec_dot.is_null() {
+                                style_box(rec_dot, 14, 14, 0xFFFFFF, 255, 7);
+                                lvx_object_align(rec_dot, 1, 6, 6);
+                                lvx_object_clear_flag(rec_dot, lv::CLICKABLE | lv::SCROLLABLE);
+                            }
+                        }
+                    }
+
+                    // Stop icon: crisp 24x24 rounded white square.
+                    stop_sq = lv::background(action_btn, 24, 24, 0xFFFFFF, 6);
+                    if !stop_sq.is_null() {
+                        style_box(stop_sq, 24, 24, 0xFFFFFF, 255, 6);
+                        lvx_object_align(stop_sq, 1, (FOOTER_BTN_W - 24) / 2, (FOOTER_BTN_H - 24) / 2 - 2);
+                        lvx_object_clear_flag(stop_sq, lv::CLICKABLE | lv::SCROLLABLE);
+                    }
+                }
             }
 
             let ui = &mut *core::ptr::addr_of_mut!(UI);
             ui.active = true;
             ui.interactive = true;
+            ui.screen = screen;
+            ui.footer = footer;
+            ui.subpage_layer = core::ptr::null_mut();
+            ui.stale_subpage = core::ptr::null_mut();
+            ui.active_subpage = 0;
+            clear_subpage_handles(ui);
             ui.scroll = scroll;
             ui.header = header;
             ui.pending_wavs = pending_wavs;
@@ -1185,10 +1844,11 @@ mod device_ui {
             ui.space_label = space_label;
             ui.hooks_label = hooks_label;
             ui.action_btn = action_btn;
-            ui.action_label = action_label;
-            ui.export_switch = export_switch;
-            ui.sleep_switch = sleep_switch;
-            ui.autofree_switch = autofree_switch;
+            ui.action_face = action_face;
+            ui.rec_outer = rec_outer;
+            ui.rec_cut = rec_cut;
+            ui.stop_sq = stop_sq;
+            update_footer_button(ui, snap.recording);
             ui.timer = lvx_timer_create(refresh_timer, REFRESH_PERIOD_MS, core::ptr::null_mut());
         }
         0
@@ -1217,6 +1877,7 @@ mod device_ui {
     }
 
     extern "C" fn page_on_destroy(_page: *mut firmware_page_descriptor) -> i32 {
+        PENDING_NAV_PAGE.store(0, Ordering::Release);
         let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
         if !ui.timer.is_null() {
             unsafe { lvx_timer_delete(ui.timer) };
@@ -1224,6 +1885,12 @@ mod device_ui {
         }
         ui.active = false;
         ui.interactive = false;
+        ui.screen = core::ptr::null_mut();
+        ui.footer = core::ptr::null_mut();
+        ui.subpage_layer = core::ptr::null_mut();
+        ui.stale_subpage = core::ptr::null_mut();
+        ui.active_subpage = 0;
+        clear_subpage_handles(ui);
         ui.scroll = core::ptr::null_mut();
         ui.header = None;
         ui.pending_wavs = 0;
@@ -1236,10 +1903,10 @@ mod device_ui {
         ui.space_label = core::ptr::null_mut();
         ui.hooks_label = core::ptr::null_mut();
         ui.action_btn = core::ptr::null_mut();
-        ui.action_label = core::ptr::null_mut();
-        ui.export_switch = None;
-        ui.sleep_switch = None;
-        ui.autofree_switch = None;
+        ui.action_face = core::ptr::null_mut();
+        ui.rec_outer = core::ptr::null_mut();
+        ui.rec_cut = core::ptr::null_mut();
+        ui.stop_sq = core::ptr::null_mut();
         0
     }
 }
@@ -1410,6 +2077,7 @@ mod tests {
         let mut b4 = [0u8; 48];
 
         crate::i18n::set_language(crate::i18n::Language::ZhHans);
+        assert_eq!(crate::i18n::strings().banner_title, "全天候录音");
         assert_eq!(format_state_line(&snap, &mut b1), "状态: 录音中");
         assert_eq!(format_stats_line(&snap, &mut b2), "01:05  |  3 段");
         assert_eq!(format_space_line(&snap, &mut b3), "可用: 124.5 MB");
@@ -1418,6 +2086,7 @@ mod tests {
         assert_eq!(export_toggle_label(false), "导出: 关");
 
         crate::i18n::set_language(crate::i18n::Language::ZhHant);
+        assert_eq!(crate::i18n::strings().banner_title, "全天候錄音");
         assert_eq!(format_state_line(&snap, &mut b1), "狀態: 錄音中");
         assert_eq!(format_stats_line(&snap, &mut b2), "01:05  |  3 段");
         assert_eq!(format_space_line(&snap, &mut b3), "可用: 124.5 MB");
@@ -1426,5 +2095,14 @@ mod tests {
         assert_eq!(export_toggle_label(false), "匯出: 關");
 
         crate::i18n::set_language(crate::i18n::Language::En);
+        assert_eq!(crate::i18n::strings().banner_title, "All-Day Record");
+        assert_eq!(quality_label(crate::config::RecordingQuality::High16k), "High 16kHz");
+        assert_eq!(quality_label(crate::config::RecordingQuality::Standard8k), "Standard 8kHz");
+        let mut ota_buf = [0u8; 48];
+        assert_eq!(format_ota_reserve_sub(crate::fs_space::DEFAULT_RESERVE_BYTES, &mut ota_buf), "Keep 8.0 MB");
+        assert_eq!(APP_VERSION, "0.1.0");
+        assert_eq!(APP_AUTHOR, "Yulimfish");
+        assert_eq!(WORKS_WITH_CANOPUS, "Works with Canopus");
+        assert!(!BUILD_TIME.is_empty());
     }
 }
