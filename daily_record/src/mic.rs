@@ -28,8 +28,8 @@ pub const CHANNEL_MAP_CH0: u32 = 1;
 pub const SAMPLE_BITS: u8 = 16;
 pub const MIC_VOLUME: u16 = 16;
 
-/// Lock-free SPSC ring buffer capacity (power of 2; 16 KiB = ~512 ms of 16 kHz mono PCM16).
-pub const RING_CAPACITY: usize = 16 * 1024;
+/// Lock-free SPSC ring buffer capacity (power of 2; 32 KiB = ~1.02 s of 16 kHz / ~2.05 s of 8 kHz mono PCM16).
+pub const RING_CAPACITY: usize = 32 * 1024;
 
 /// Q66CN 4.100.179 (`user-4.100.179-cn-202609302100`) verified firmware addresses.
 pub mod q66cn_179 {
@@ -132,7 +132,10 @@ impl<const N: usize> SpscRing<N> {
         let head = self.head.load(Ordering::Acquire);
         let used = tail.wrapping_sub(head);
         let avail = N.saturating_sub(used);
-        let to_write = src.len().min(avail);
+        let raw_write = src.len().min(avail);
+        // On truncation, keep writes aligned to 2-byte PCM16 sample boundaries
+        // so subsequent samples never suffer byte-swap corruption.
+        let to_write = if raw_write < src.len() { raw_write & !1 } else { raw_write };
         if to_write > 0 {
             let start = tail & mask;
             let first = to_write.min(N - start);
@@ -183,6 +186,7 @@ static CAPTURING: AtomicBool = AtomicBool::new(false);
 static CB_COUNT: AtomicU32 = AtomicU32::new(0);
 static CB_RECEIVED: AtomicU32 = AtomicU32::new(0);
 static CB_DROPPED: AtomicU32 = AtomicU32::new(0);
+static CB_DROPPED_PENDING: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn release_unconfirmed() -> bool {
     !UNCONFIRMED_HANDLE.load(Ordering::Acquire).is_null()
@@ -192,17 +196,20 @@ pub(crate) fn release_unconfirmed() -> bool {
 pub unsafe extern "C" fn af_capture_callback(buf: *mut u8, len: u32) -> u32 {
     if len == 0 { return 0; }
     if WRITING.swap(true, Ordering::Acquire) {
-        if CAPTURING.load(Ordering::Acquire) { CB_DROPPED.fetch_max(len, Ordering::Release); }
+        if CAPTURING.load(Ordering::Acquire) {
+            CB_DROPPED.update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_add(len));
+            CB_DROPPED_PENDING.update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_add(len));
+        }
         return 0;
     }
     if !CAPTURING.load(Ordering::Acquire) {
         WRITING.store(false, Ordering::Release);
         return 0;
     }
-    // Freeze at the first discontinuity, even if the consumer frees space
-    // before it notices the gap. Never slice a malformed DMA buffer.
-    if buf.is_null() || len as usize > RING_CAPACITY || CB_DROPPED.load(Ordering::Acquire) != 0 {
+    // Never slice a malformed DMA buffer.
+    if buf.is_null() || len as usize > RING_CAPACITY {
         CB_DROPPED.update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_add(len));
+        CB_DROPPED_PENDING.update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_add(len));
         WRITING.store(false, Ordering::Release);
         return 0;
     }
@@ -211,7 +218,9 @@ pub unsafe extern "C" fn af_capture_callback(buf: *mut u8, len: u32) -> u32 {
     CB_COUNT.fetch_add(1, Ordering::Relaxed);
     CB_RECEIVED.fetch_add(len, Ordering::Relaxed);
     if dropped > 0 {
-        CB_DROPPED.fetch_add(dropped as u32, Ordering::Release);
+        let d = dropped as u32;
+        CB_DROPPED.update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_add(d));
+        CB_DROPPED_PENDING.update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_add(d));
     }
     WRITING.store(false, Ordering::Release);
     0
@@ -357,6 +366,7 @@ impl<O: FirmwareMicOps> MicCapture<O> {
         CB_COUNT.store(0, Ordering::Relaxed);
         CB_RECEIVED.store(0, Ordering::Relaxed);
         CB_DROPPED.store(0, Ordering::Relaxed);
+        CB_DROPPED_PENDING.store(0, Ordering::Relaxed);
 
         let cfg = NuttxAudioCfg {
             sample_rate: sample_rate_hz,
@@ -421,6 +431,11 @@ impl<O: FirmwareMicOps> MicCapture<O> {
         } else {
             Err(MicError::CloseFailed(close_ret))
         }
+    }
+
+    /// Returns and clears newly dropped byte count since the last check (soft overrun recovery).
+    pub fn take_dropped_bytes(&self) -> u32 {
+        CB_DROPPED_PENDING.swap(0, Ordering::AcqRel)
     }
 
     pub fn stats(&self) -> MicStats {
@@ -617,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_dma_length_freezes_audio_until_restart() {
+    fn invalid_dma_length_drops_malformed_packet_without_freezing() {
         let _g = lock_mic();
         let mut mic = MicCapture::with_ops(MockOps::ok());
         mic.start().unwrap();
@@ -628,7 +643,7 @@ mod tests {
             af_capture_callback(frame.as_mut_ptr(), 2);
         }
         assert_eq!(mic.stats().dropped_bytes, u32::MAX);
-        assert_eq!(mic.drain(&mut [0; 8]), 2);
+        assert_eq!(mic.drain(&mut [0; 8]), 4);
         drop(mic);
         let mut next = MicCapture::with_ops(MockOps::ok());
         next.start().unwrap();

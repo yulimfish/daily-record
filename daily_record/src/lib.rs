@@ -567,6 +567,9 @@ unsafe fn handle_sleep_tick(ctx: *const ContextV1) {
     }
 }
 
+// Checkpoint open segment every 10s (200 * 50ms) to minimize NOR Flash fsync/erase stalls and wear.
+const CHECKPOINT_INTERVAL_TICKS: u32 = 200;
+
 unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void) {
     if !ACTIVE.load(Ordering::Acquire) || TIMER_ID.load(Ordering::Acquire) != id {
         return;
@@ -585,7 +588,7 @@ unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void
     }
     let drained = pipe.poll_drain_at(current_monotonic_ms(ctx)).and_then(|_| {
         let ticks = CHECKPOINT_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        if ticks % 20 == 0 { pipe.checkpoint_open()?; }
+        if ticks % CHECKPOINT_INTERVAL_TICKS == 0 { pipe.checkpoint_open()?; }
         Ok(())
     });
     if let Err(err) = drained {
@@ -609,7 +612,17 @@ unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void
         *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = None;
         if let Some(c) = context(ctx) {
             if services_has(ctx, SVC_LOG, 1) && !c.log.is_null() {
-                ((*c.log).info)(ctx, b"daily_record: capture stopped on drain/space error\0".as_ptr().cast());
+                let msg: &[u8] = match err {
+                    capture_pipeline::PipelineError::OutOfSpace => {
+                        b"daily_record: capture stopped (out of space)\0"
+                    }
+                    capture_pipeline::PipelineError::CaptureDiscontinuity
+                    | capture_pipeline::PipelineError::Mic(_) => {
+                        b"daily_record: capture stopped (mic stall/error)\0"
+                    }
+                    _ => b"daily_record: capture stopped (storage io error)\0",
+                };
+                ((*c.log).info)(ctx, msg.as_ptr().cast());
             }
         }
     }

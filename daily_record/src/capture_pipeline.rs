@@ -21,8 +21,10 @@ use crate::storage::{
 
 const WAV_HEADER_BYTES: u64 = 44;
 const BYTES_PER_FRAME: usize = 2;
-// Allow transient scheduling delays, but never claim indefinite capture without PCM.
-const CAPTURE_STALL_MS: u32 = 5_000;
+// Allow transient background/Flash/app-switch delays before declaring a hard capture stall.
+const CAPTURE_STALL_MS: u32 = 30_000;
+// Bound per-tick drain work on the shared UI/owner task so concurrent apps (HR, workout, UI) stay responsive.
+const MAX_DRAIN_PER_TICK: usize = 8 * 1024;
 
 // Sticky for the current recording, including after its recorder is finalized.
 static TIME_MISSING: AtomicBool = AtomicBool::new(false);
@@ -545,16 +547,18 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
     fn drain_into_recorder(&mut self) -> Result<usize, PipelineError> {
         let mut total_bytes = 0usize;
         let mut buf = [0u8; 1024];
-        let mut capture_error = None;
 
         loop {
-            if self.mic.stats().dropped_bytes != 0 && capture_error.is_none() {
-                // Freeze the ring at the first gap before draining its intact prefix.
-                capture_error = Some(self.stop_capture().err().unwrap_or(PipelineError::CaptureDiscontinuity));
+            if self.mic.take_dropped_bytes() != 0 {
+                // Soft overrun recovery: drop any partial sample/ADPCM state across the gap
+                // and keep recording continuously instead of terminating the whole session.
+                self.carry_byte = None;
+                self.adpcm_pos = 0;
+                self.adpcm_enc.reset();
             }
-            // Bound time on the owner task even when callbacks keep refilling
-            // the ring. After stopping, consume the remaining finite prefix.
-            if self.mic.is_running() && total_bytes >= crate::mic::RING_CAPACITY { break; }
+            // Bound time on the shared owner task while running so heart-rate/workout/UI
+            // remain responsive. After stopping, consume the remaining finite prefix.
+            if self.mic.is_running() && total_bytes >= MAX_DRAIN_PER_TICK { break; }
             let start = if let Some(carry) = self.carry_byte.take() {
                 buf[0] = carry;
                 1
@@ -609,9 +613,9 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
             }
         }
         if !self.mic.is_running() && self.carry_byte.take().is_some() {
-            capture_error.get_or_insert(PipelineError::CaptureDiscontinuity);
+            return Err(PipelineError::CaptureDiscontinuity);
         }
-        capture_error.map_or(Ok(total_bytes), Err)
+        Ok(total_bytes)
     }
 
     pub fn poll_drain_at(&mut self, now_ms: u32) -> Result<usize, PipelineError> {
@@ -1349,8 +1353,8 @@ mod tests {
         unsafe { af_capture_callback(pcm.as_mut_ptr(), 4); }
         assert_eq!(pipe.poll_drain_at(u32::MAX - 2100), Ok(4));
         assert_eq!(pipe.poll_drain_at(u32::MAX - 2000), Ok(0));
-        assert_eq!(pipe.poll_drain_at(1900), Ok(0));
-        assert_eq!(pipe.poll_drain_at(3100), Err(PipelineError::CaptureDiscontinuity));
+        assert_eq!(pipe.poll_drain_at(25_000), Ok(0));
+        assert_eq!(pipe.poll_drain_at(28_000), Err(PipelineError::CaptureDiscontinuity));
         assert!(!pipe.is_running());
         assert_eq!(pipe.stop_and_finalize(REASON_NORMAL), Err(PipelineError::CaptureDiscontinuity));
         assert_eq!(&host_fs.files.borrow()["1.wav"][44..], &pcm);
@@ -1360,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_overflow_interrupts_instead_of_splicing_audio() {
+    fn capture_overflow_recovers_and_continues_recording() {
         let _g = lock_mic();
         let mut pipe = CapturePipeline::new(MicCapture::with_ops(FakeMicOps), DEFAULT_RESERVE_BYTES);
         pipe.start(MemSink::new(Some(32 * 1024 * 1024))).unwrap();
@@ -1370,12 +1374,19 @@ mod tests {
             af_capture_callback(pcm.as_mut_ptr(), 2);
         }
         let drained = pipe.poll_drain();
-        let running = pipe.is_running();
-        assert!(matches!(pipe.stop(), Err(PipelineError::CaptureDiscontinuity)));
-        assert_eq!(drained, Err(PipelineError::CaptureDiscontinuity));
-        assert!(!running);
-        assert_eq!(pipe.status().persisted_frames, (crate::mic::RING_CAPACITY / 2) as u64);
+        assert!(drained.is_ok());
+        assert!(pipe.is_running());
         assert_eq!(pipe.status().dropped_bytes, 2);
+
+        // Subsequent DMA frames continue to be accepted after soft overrun recovery.
+        let mut tail = [0x11, 0x22, 0x33, 0x44];
+        unsafe { af_capture_callback(tail.as_mut_ptr(), tail.len() as u32); }
+        let stopped = pipe.stop();
+        assert!(stopped.is_ok());
+        assert_eq!(
+            pipe.status().persisted_frames,
+            ((crate::mic::RING_CAPACITY + tail.len()) / 2) as u64
+        );
     }
 
     #[test]
