@@ -99,6 +99,9 @@ pub struct Strings {
     pub status_export_cancelled: &'static str,
     pub status_export_write_failed: &'static str,
     pub status_export_finish_failed: &'static str,
+    pub status_watch_timed_out: &'static str,
+    pub err_watch_list_timed_out: &'static str,
+    pub status_transfer_timed_out: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -132,6 +135,9 @@ const EN: Strings = Strings {
     status_export_cancelled: "Export cancelled",
     status_export_write_failed: "Export write failed",
     status_export_finish_failed: "Export finish failed",
+    status_watch_timed_out: "Watch timed out",
+    err_watch_list_timed_out: "Watch did not respond. Try toggling Export OFF/ON in Watch Sync Settings and retry.",
+    status_transfer_timed_out: "Transfer timed out",
 };
 
 const ZH_HANS: Strings = Strings {
@@ -165,6 +171,9 @@ const ZH_HANS: Strings = Strings {
     status_export_cancelled: "导出已取消",
     status_export_write_failed: "导出写入失败",
     status_export_finish_failed: "导出完成失败",
+    status_watch_timed_out: "手表响应超时",
+    err_watch_list_timed_out: "手表未响应，请在手表「同步设置」中重新开关「导出」后再试",
+    status_transfer_timed_out: "传输超时",
 };
 
 const ZH_HANT: Strings = Strings {
@@ -198,6 +207,9 @@ const ZH_HANT: Strings = Strings {
     status_export_cancelled: "匯出已取消",
     status_export_write_failed: "匯出寫入失敗",
     status_export_finish_failed: "匯出完成失敗",
+    status_watch_timed_out: "手錶回應逾時",
+    err_watch_list_timed_out: "手錶未回應，請在手錶「同步設定」中重新開關「匯出」後再試",
+    status_transfer_timed_out: "傳輸逾時",
 };
 
 pub fn strings() -> &'static Strings {

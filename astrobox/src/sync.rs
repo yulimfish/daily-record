@@ -704,8 +704,8 @@ impl SyncState {
             if ls.retries >= 3 {
                 self.abort_sync(
                     segments_dir,
-                    "Watch timed out".to_string(),
-                    Some("Watch list timed out".to_string()),
+                    crate::i18n::strings().status_watch_timed_out.to_string(),
+                    Some(crate::i18n::strings().err_watch_list_timed_out.to_string()),
                     false,
                 );
                 return TimerTickAction::RetryExhausted;
@@ -743,8 +743,8 @@ impl SyncState {
                 Err(_) => {
                     self.abort_sync(
                         segments_dir,
-                        "Transfer timed out".to_string(),
-                        Some("Transfer timed out".to_string()),
+                        crate::i18n::strings().status_transfer_timed_out.to_string(),
+                        Some(crate::i18n::strings().status_transfer_timed_out.to_string()),
                         false,
                     );
                     return TimerTickAction::RetryExhausted;
