@@ -49,10 +49,34 @@ index e1ed258..5712cb3 100644
  }
  
 diff --git a/crates/aeris-ui/src/device/assets.rs b/crates/aeris-ui/src/device/assets.rs
-index af606f3..5e29797 100644
+index af606f3..4230cec 100644
 --- a/crates/aeris-ui/src/device/assets.rs
 +++ b/crates/aeris-ui/src/device/assets.rs
-@@ -529,7 +529,12 @@ fn ensure_transformed(
+@@ -466,6 +466,23 @@ fn unpack(
+     false
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
++/// Unpacks a stock glass round-button asset and tints its pixels to `fill_rgb`
++/// while preserving the glass rim highlight and shadow gradient.
++pub fn ensure_tinted_glass_asset(target: &str, packed: &[u8], fill_rgb: u32) -> bool {
++    let ctx = context();
++    if ctx.is_null() {
++        return false;
++    }
++    let accent = crate::theme::AccentButton {
++        fill: fill_rgb,
++        foreground: 0xFFFFFF,
++    };
++    ensure_transformed(ctx, target, packed, |pixels| {
++        accent.tint_pixels(pixels, [35, 139, 250]);
++    })
++}
++
+ #[cfg(not(target_arch = "wasm32"))]
+ /// 将应用提供的压缩位图解包到当前模块的数据目录。
+ pub fn ensure_files(entries: &[(&str, &[u8])]) -> bool {
+@@ -529,7 +546,12 @@ fn ensure_transformed(
  #[cfg(not(target_arch = "wasm32"))]
  const HEX: &[u8; 16] = b"0123456789abcdef";
  
@@ -66,7 +90,7 @@ index af606f3..5e29797 100644
  pub(super) fn themed_status_path<'a>(path: &[u8], name: &'a mut [u8; 96]) -> Option<&'a [u8]> {
      let source = core::str::from_utf8(path.strip_suffix(b"\0")?).ok()?;
      let tint = status_art_tint(source)?;
-@@ -560,7 +565,12 @@ pub(super) fn horizontal_slider_path<'a>(path: &[u8], name: &'a mut [u8; 96]) ->
+@@ -560,7 +582,12 @@ pub(super) fn horizontal_slider_path<'a>(path: &[u8], name: &'a mut [u8; 96]) ->
      })
  }
  

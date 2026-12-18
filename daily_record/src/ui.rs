@@ -483,10 +483,17 @@ mod device_ui {
     const FOOTER_HEIGHT: i32 = 86;
     const FOOTER_BTN_W: i32 = 150;
     const FOOTER_BTN_H: i32 = 78;
-    const ROUND_BOTTOM_ASSET_NAME: &str = "round-bottom-tintable-v2.bin";
-    const ROUND_BOTTOM_ASSET: &[u8] = include_bytes!("round-bottom-tintable.bin.lz4");
+    const ROUND_BOTTOM_GLASS_ACCENT_NAME: &str = "round-bottom-glass-accent-v2.bin";
+    const ROUND_BOTTOM_GLASS_RED_NAME: &str = "round-bottom-glass-red-v2.bin";
+    const ROUND_BOTTOM_GLASS_NEUTRAL_NAME: &str = "round-bottom-glass-neutral-v2.bin";
+    const ROUND_BOTTOM_GLASS_ACCENT_PACKED: &[u8] =
+        include_bytes!("assets/round-bottom-glass-accent.bin.lz4");
     const REQUIRED_ASSETS: &[(&str, &[u8])] = &[
-        (ROUND_BOTTOM_ASSET_NAME, ROUND_BOTTOM_ASSET),
+        (ROUND_BOTTOM_GLASS_ACCENT_NAME, ROUND_BOTTOM_GLASS_ACCENT_PACKED),
+        (
+            ROUND_BOTTOM_GLASS_NEUTRAL_NAME,
+            include_bytes!("assets/round-bottom-glass-neutral.bin.lz4"),
+        ),
         (
             "band11-caret-right.bin",
             include_bytes!("assets/band11-caret-right.bin.lz4"),
@@ -592,6 +599,7 @@ mod device_ui {
         hooks_label: Obj,
         action_btn: Obj,
         action_face: Obj,
+        action_face_kind: u8,
         rec_outer: Obj,
         rec_cut: Obj,
         stop_sq: Obj,
@@ -639,6 +647,7 @@ mod device_ui {
         hooks_label: core::ptr::null_mut(),
         action_btn: core::ptr::null_mut(),
         action_face: core::ptr::null_mut(),
+        action_face_kind: 255,
         rec_outer: core::ptr::null_mut(),
         rec_cut: core::ptr::null_mut(),
         stop_sq: core::ptr::null_mut(),
@@ -707,7 +716,7 @@ mod device_ui {
                 let app_id = unsafe { launcher::register_app(ctx.cast(), &entry) }?;
                 APP_ID.store(u32::from(app_id), Ordering::Release);
                 unsafe { aeris_ui::device::set_context(ctx.cast()) };
-                if assets::ensure_files(REQUIRED_ASSETS) {
+                if ensure_all_assets() {
                     ASSETS_READY.store(true, Ordering::Release);
                 }
                 Ok(())
@@ -775,11 +784,37 @@ mod device_ui {
         }
     }
 
-    fn update_footer_button(ui: &UiHandles, recording: RecordingUiState) {
+    unsafe fn ensure_all_assets() -> bool {
+        let base_ok = assets::ensure_files(REQUIRED_ASSETS);
+        let red_ok = assets::ensure_tinted_glass_asset(
+            ROUND_BOTTOM_GLASS_RED_NAME,
+            ROUND_BOTTOM_GLASS_ACCENT_PACKED,
+            Color::Error.default_rgb(),
+        );
+        base_ok && red_ok
+    }
+
+    fn primary_btn_asset(recording: RecordingUiState) -> (u8, &'static str) {
+        if recording == RecordingUiState::RestartRequired || recording == RecordingUiState::Saving {
+            (2, ROUND_BOTTOM_GLASS_NEUTRAL_NAME)
+        } else if is_primary_button_active(recording) {
+            (1, ROUND_BOTTOM_GLASS_RED_NAME)
+        } else {
+            (0, ROUND_BOTTOM_GLASS_ACCENT_NAME)
+        }
+    }
+
+    fn update_footer_button(ui: &mut UiHandles, recording: RecordingUiState) {
         let color = primary_btn_color(recording);
+        let (kind, asset_name) = primary_btn_asset(recording);
         if !ui.action_face.is_null() {
-            lv::style(ui.action_face, 69, color);
-            lv::style(ui.action_face, 70, 255);
+            if ui.action_face_kind != kind {
+                let mut path_buf = [0u8; 96];
+                if unsafe { build_asset_path(asset_name, &mut path_buf) } {
+                    unsafe { lvx_image_set_src(ui.action_face, path_buf.as_ptr().cast()) };
+                    ui.action_face_kind = kind;
+                }
+            }
         } else if !ui.action_btn.is_null() {
             lv::style(ui.action_btn, 28, color);
         }
@@ -1468,7 +1503,7 @@ mod device_ui {
         cb: LvxEventCallback,
     ) -> Obj {
         let mut face_path_buf = [0u8; 96];
-        let face_path_ready = build_asset_path(ROUND_BOTTOM_ASSET_NAME, &mut face_path_buf);
+        let face_path_ready = build_asset_path(ROUND_BOTTOM_GLASS_RED_NAME, &mut face_path_buf);
         let red = Color::Error.resolve();
 
         let footer = lv::background(parent, bounds_w, FOOTER_HEIGHT, Color::Background.resolve(), 0);
@@ -1488,8 +1523,6 @@ mod device_ui {
                     lvx_image_set_src(btn_face, face_path_buf.as_ptr().cast());
                     lvx_object_align(btn_face, 1, 0, 0);
                     lvx_object_clear_flag(btn_face, lv::CLICKABLE | lv::SCROLLABLE);
-                    lv::style(btn_face, 69, red);
-                    lv::style(btn_face, 70, 255);
                 }
             }
             if btn_face.is_null() {
@@ -2135,7 +2168,7 @@ mod device_ui {
 
             // Official AerisUI Band 11 Jump Cards to the 3 sub-pages.
             if !ASSETS_READY.load(Ordering::Acquire) {
-                if assets::ensure_files(REQUIRED_ASSETS) {
+                if ensure_all_assets() {
                     ASSETS_READY.store(true, Ordering::Release);
                 }
             }
@@ -2191,9 +2224,10 @@ mod device_ui {
             // Bottom scroll breathing room so the last Jump Card scrolls cleanly above the floating footer button.
             create_bottom_spacer(scroll, inset, y, card_width, FOOTER_HEIGHT + 12);
 
-            // Floating Band 11 Bottom footer button (AerisUI HeaderStyle::Bottom bitmap: 150x78 at y=438).
+            // Floating Band 11 Bottom Glass button (AerisUI HeaderStyle::Bottom: 150x78).
+            let (initial_face_kind, initial_face_asset) = primary_btn_asset(snap.recording);
             let mut face_path_buf = [0u8; 96];
-            let face_path_ready = build_asset_path(ROUND_BOTTOM_ASSET_NAME, &mut face_path_buf);
+            let face_path_ready = build_asset_path(initial_face_asset, &mut face_path_buf);
 
             let footer = lv::background(screen, bounds.w, FOOTER_HEIGHT, Color::Background.resolve(), 0);
             let mut action_btn = core::ptr::null_mut();
@@ -2215,8 +2249,6 @@ mod device_ui {
                             lvx_image_set_src(action_face, face_path_buf.as_ptr().cast());
                             lvx_object_align(action_face, 1, 0, 0);
                             lvx_object_clear_flag(action_face, lv::CLICKABLE | lv::SCROLLABLE);
-                            lv::style(action_face, 69, initial_btn_color);
-                            lv::style(action_face, 70, 255);
                         }
                     }
                     if action_face.is_null() {
@@ -2284,6 +2316,7 @@ mod device_ui {
             ui.hooks_label = hooks_label;
             ui.action_btn = action_btn;
             ui.action_face = action_face;
+            ui.action_face_kind = if action_face.is_null() { 255 } else { initial_face_kind };
             ui.rec_outer = rec_outer;
             ui.rec_cut = rec_cut;
             ui.stop_sq = stop_sq;
@@ -2349,6 +2382,7 @@ mod device_ui {
         ui.hooks_label = core::ptr::null_mut();
         ui.action_btn = core::ptr::null_mut();
         ui.action_face = core::ptr::null_mut();
+        ui.action_face_kind = 255;
         ui.rec_outer = core::ptr::null_mut();
         ui.rec_cut = core::ptr::null_mut();
         ui.stop_sq = core::ptr::null_mut();
