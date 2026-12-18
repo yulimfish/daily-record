@@ -1416,6 +1416,23 @@ mod device_ui {
         0
     }
 
+    fn apply_app_theme() {
+        aeris_ui::theme::apply_palette(
+            aeris_ui::theme::ButtonTheme::Glass,
+            [
+                None,
+                None,
+                None,
+                None,
+                Some(aeris_ui::theme::Rgb::from_u32(Color::Accent.default_rgb())),
+                None,
+                None,
+                None,
+                None,
+            ],
+        );
+    }
+
     extern "C" fn page_on_create(
         _page: *mut firmware_page_descriptor,
         root: *mut c_void,
@@ -1424,6 +1441,7 @@ mod device_ui {
         if root.is_null() {
             return -1;
         }
+        apply_app_theme();
         let ctx = CONTEXT.load(Ordering::Acquire);
         if !ctx.is_null() {
             unsafe { aeris_ui::device::set_context(ctx.cast()) };
