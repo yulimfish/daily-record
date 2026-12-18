@@ -345,6 +345,60 @@ pub fn quality_label(quality: crate::config::RecordingQuality) -> &'static str {
     }
 }
 
+pub fn remaining_record_secs(
+    quality: crate::config::RecordingQuality,
+    net_avail_bytes: u64,
+) -> u64 {
+    if net_avail_bytes < crate::fs_space::STOP_THRESHOLD_BYTES {
+        return 0;
+    }
+    let bytes_per_sec = u64::from(quality.sample_rate_hz()) * 2;
+    if bytes_per_sec == 0 {
+        return 0;
+    }
+    net_avail_bytes / bytes_per_sec
+}
+
+pub fn format_quality_sub<'a>(
+    quality: crate::config::RecordingQuality,
+    report: Option<crate::fs_space::SpaceReport>,
+    buf: &'a mut [u8; 64],
+) -> &'a str {
+    let s = crate::i18n::strings();
+    let label = quality_label(quality);
+    let mut w = BufWriter::new(buf);
+    match report {
+        Some(rep) => {
+            let net = rep.net_available(crate::current_reserve_bytes(Some(rep)), 0);
+            let secs = remaining_record_secs(quality, net);
+            if secs == 0 {
+                let _ = write!(w, "{}\n{}0{}", label, s.quality_left_prefix, s.dur_min_unit);
+            } else if secs < 60 {
+                let _ = write!(
+                    w,
+                    "{}\n{}{}{}",
+                    label, s.quality_left_prefix, secs, s.dur_sec_unit
+                );
+            } else if secs < 3600 {
+                let mins = secs / 60;
+                let _ = write!(
+                    w,
+                    "{}\n{}{}{}",
+                    label, s.quality_left_prefix, mins, s.dur_min_unit
+                );
+            } else {
+                let hours = secs / 3600;
+                let mins = (secs % 3600) / 60;
+                let _ = write!(w, "{}\n{}{}h{}m", label, s.quality_left_prefix, hours, mins);
+            }
+        }
+        None => {
+            let _ = write!(w, "{}\n{}--", label, s.quality_left_prefix);
+        }
+    }
+    w.finish_cstr()
+}
+
 pub fn format_ota_reserve_sub<'a>(reserve_bytes: u64, buf: &'a mut [u8; 48]) -> &'a str {
     let mut w = BufWriter::new(buf);
     let mb_tenths = (reserve_bytes * 10) / (1024 * 1024);
@@ -746,7 +800,12 @@ mod device_ui {
             sw.set_selected(crate::is_ota_reserve_enabled());
         }
         if !ui.quality_sub_label.is_null() {
-            update_label(ui.quality_sub_label, quality_label(crate::recording_quality()));
+            let report = crate::fs_space::SpaceQuery::query_data_space(
+                &crate::fs_space::Q66cn179SpaceQuery::new(),
+            );
+            let mut q_buf = [0u8; 64];
+            let q_sub = format_quality_sub(crate::recording_quality(), report, &mut q_buf);
+            update_label(ui.quality_sub_label, q_sub);
         }
     }
 
@@ -1314,21 +1373,23 @@ mod device_ui {
         );
         y += sleep_h + 8;
 
+        let report = crate::fs_space::SpaceQuery::query_data_space(
+            &crate::fs_space::Q66cn179SpaceQuery::new(),
+        );
+        let mut q_buf = [0u8; 64];
+        let quality_sub = format_quality_sub(crate::recording_quality(), report, &mut q_buf);
         let (qual_h, quality_sub_label) = create_jump_card(
             scroll,
             inset,
             y,
             card_width,
             strings.quality_title,
-            quality_label(crate::recording_quality()),
+            quality_sub,
             cards::JumpIndicator::UpDown,
             on_quality_click,
         );
         y += qual_h + 8;
 
-        let report = crate::fs_space::SpaceQuery::query_data_space(
-            &crate::fs_space::Q66cn179SpaceQuery::new(),
-        );
         let reserve = crate::fs_space::effective_reserve_bytes(true, report);
         let mut ota_buf = [0u8; 48];
         let ota_sub = format_ota_reserve_sub(reserve, &mut ota_buf);
@@ -2014,5 +2075,44 @@ mod tests {
         assert_eq!(APP_AUTHOR, "Yulimfish");
         assert_eq!(WORKS_WITH_CANOPUS, "Works with Canopus");
         assert!(!BUILD_TIME.is_empty());
+
+        let report = crate::fs_space::SpaceReport {
+            block_size: 131_072,
+            total_bytes: 128 * 1024 * 1024,
+            free_bytes: 80 * 1024 * 1024,
+            avail_bytes: 80 * 1024 * 1024,
+        };
+        let mut q_buf = [0u8; 64];
+        assert_eq!(
+            format_quality_sub(crate::config::RecordingQuality::High16k, None, &mut q_buf),
+            "High 16kHz\nEst. --"
+        );
+        let high_en = format_quality_sub(
+            crate::config::RecordingQuality::High16k,
+            Some(report),
+            &mut q_buf,
+        );
+        assert!(high_en.starts_with("High 16kHz\nEst. "));
+        let std_en = format_quality_sub(
+            crate::config::RecordingQuality::Standard8k,
+            Some(report),
+            &mut q_buf,
+        );
+        assert!(std_en.starts_with("Standard 8kHz\nEst. "));
+
+        crate::i18n::set_language(crate::i18n::Language::ZhHans);
+        assert_eq!(
+            remaining_record_secs(crate::config::RecordingQuality::High16k, 32_000 * 120),
+            120
+        );
+        assert_eq!(
+            remaining_record_secs(crate::config::RecordingQuality::Standard8k, 32_000 * 120),
+            240
+        );
+        assert_eq!(
+            remaining_record_secs(crate::config::RecordingQuality::High16k, 100_000),
+            0
+        );
+        crate::i18n::set_language(crate::i18n::Language::En);
     }
 }
