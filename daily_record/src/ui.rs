@@ -1103,12 +1103,13 @@ mod device_ui {
         let card = unsafe { aeris_card_in(parent, Rect::new(x, y, width, height), viewport) };
         if !card.is_null() {
             unsafe { lvx_object_clear_flag(card, lv::CLICKABLE) };
+            let (title_y, sub_y) = if title_px <= 16 { (15, 43) } else { (16, 44) };
             let title_lbl = unsafe {
                 cards::text_font(
                     card,
                     title,
                     8,
-                    16,
+                    title_y,
                     width - 16,
                     24,
                     Color::PrimaryText.resolve(),
@@ -1124,7 +1125,7 @@ mod device_ui {
                     card,
                     subtitle,
                     8,
-                    44,
+                    sub_y,
                     width - 16,
                     24,
                     Color::SecondaryText.resolve_or(0xAAAAAA),
@@ -1502,7 +1503,7 @@ mod device_ui {
             if !banner.is_null() {
                 lvx_object_clear_flag(banner, lv::CLICKABLE);
                 let (title_w, title_px, title_y) = match crate::i18n::current_language() {
-                    crate::i18n::Language::En => (136, 20, 20),
+                    crate::i18n::Language::En => (144, 20, 18),
                     _ => (120, 24, 17),
                 };
                 let dot_size = 12;

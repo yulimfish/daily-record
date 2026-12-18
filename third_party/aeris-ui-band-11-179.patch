@@ -46,6 +46,87 @@ index af606f3..5e29797 100644
  pub(super) fn themed_round_path<'a>(path: &[u8], name: &'a mut [u8; 96]) -> Option<&'a [u8]> {
      let source = core::str::from_utf8(path.strip_suffix(b"\0")?).ok()?;
      let (accent, stock) = round_glass_tint(source)?;
+diff --git a/crates/aeris-ui/src/device/band_cards.rs b/crates/aeris-ui/src/device/band_cards.rs
+index 668f34e..4741caa 100644
+--- a/crates/aeris-ui/src/device/band_cards.rs
++++ b/crates/aeris-ui/src/device/band_cards.rs
+@@ -29,7 +29,7 @@ fn advance(ch: char) -> i32 {
+     if ch.is_ascii() && (' '..='~').contains(&ch) {
+         i32::from(BODY_FONT[4 + 7 * (ch as usize - ' ' as usize)])
+     } else {
+-        22
++        20
+     }
+ }
+ 
+@@ -102,13 +102,37 @@ impl<'a> Text<'a> {
+     }
+ 
+     pub(super) unsafe fn mount(self, parent: Obj, x: i32, y: i32, subtitle_opacity: u32) -> Obj {
++        unsafe { self.mount_with_align(parent, x, y, subtitle_opacity, false) }
++    }
++
++    pub(super) unsafe fn mount_centered(
++        self,
++        parent: Obj,
++        x: i32,
++        y: i32,
++        subtitle_opacity: u32,
++    ) -> Obj {
++        unsafe { self.mount_with_align(parent, x, y, subtitle_opacity, true) }
++    }
++
++    unsafe fn mount_with_align(
++        self,
++        parent: Obj,
++        x: i32,
++        y: i32,
++        subtitle_opacity: u32,
++        centered: bool,
++    ) -> Obj {
+         unsafe {
+-            label(
++            let heading = label(
+                 parent,
+                 self.title,
+                 Rect::new(x, y, self.width, self.title_height),
+                 Color::PrimaryText.resolve(),
+             );
++            if centered && !heading.is_null() {
++                lvx_label_set_text_align_center(heading);
++            }
+             self.subtitle.map_or(core::ptr::null_mut(), |value| {
+                 let color = if subtitle_opacity == 255 {
+                     Color::SecondaryText.resolve_or(0xAAAAAA)
+@@ -126,6 +150,9 @@ impl<'a> Text<'a> {
+                     ),
+                     color,
+                 );
++                if centered && !detail.is_null() {
++                    lvx_label_set_text_align_center(detail);
++                }
+                 lv::style(detail, lv::TEXT_OPA, subtitle_opacity);
+                 detail
+             })
+diff --git a/crates/aeris-ui/src/device/cards.rs b/crates/aeris-ui/src/device/cards.rs
+index ed8d32c..8ad9cbe 100644
+--- a/crates/aeris-ui/src/device/cards.rs
++++ b/crates/aeris-ui/src/device/cards.rs
+@@ -597,12 +597,12 @@ impl Choice {
+         }
+         let labels = stacked_text(width, title, subtitle, options);
+         let height = band::stacked_height(&labels, band::CONTROL_SIZE);
+-        let top = (height - band::CONTROL_SIZE - band::GAP - labels.height()) / 2;
++        let top = (height - band::CONTROL_SIZE - band::GAP - labels.height()) / 2 + 1;
+         unsafe {
+             band::fill(card, width, height);
+             lv::style(card, lv::TRANSFORM_PIVOT_X, (width / 2) as u32);
+             super::scroll_reveal::set_resting_pivot_y(card, (height / 2) as u32);
+-            labels.mount(
++            labels.mount_centered(
+                 card,
+                 band::TEXT_INSET,
+                 top + band::CONTROL_SIZE + band::GAP,
 diff --git a/crates/aeris-ui/src/device/lv.rs b/crates/aeris-ui/src/device/lv.rs
 index eeb2179..57cd099 100644
 --- a/crates/aeris-ui/src/device/lv.rs
