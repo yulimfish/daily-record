@@ -89,10 +89,19 @@ impl ActiveTransfer {
         let Some((manifest, digest)) = self.transfer.selected_manifest() else { return Ok(()) };
         // Daily Record v1 publishes exactly one independent WAV per object.
         let [part] = manifest.segments.as_slice() else { return Err("invalid v1 segment count".into()) };
+        let pcm16_size = part.frames.checked_mul(2).and_then(|n| n.checked_add(44));
+        let adpcm2_size = (part.rate == crate::adpcm2::ADPCM2_RATE_HZ
+            && part.frames % crate::adpcm2::BLOCK_SAMPLES as u64 == 0)
+            .then(|| {
+                (part.frames / crate::adpcm2::BLOCK_SAMPLES as u64)
+                    .checked_mul(crate::adpcm2::BLOCK_BYTES as u64)
+                    .and_then(|n| n.checked_add(44))
+            })
+            .flatten();
         if manifest.start_ms != self.entry.start_ms || u64::from(part.bytes) != self.entry.bytes
             || part.bytes as usize > persist::MAX_SEGMENT_BYTES
             || !matches!(part.rate, 8_000 | 16_000) || part.channels != 1
-            || part.frames.checked_mul(2).and_then(|n| n.checked_add(44)) != Some(self.entry.bytes)
+            || (pcm16_size != Some(self.entry.bytes) && adpcm2_size != Some(self.entry.bytes))
             || self.entry.duration_ms != part.frames.saturating_mul(1000) / u64::from(part.rate)
             || self.entry.interrupted != (manifest.reason != 0) {
             return Err("LIST and WAV manifest disagree".into());
@@ -1166,7 +1175,11 @@ pub async fn export_single_wav(id: [u8; 16]) {
         return;
     };
     let filename = single_export_filename(&seg);
-    export_wav_bytes(&filename, std::iter::once(Ok(seg.wav_bytes))).await;
+    export_wav_bytes(
+        &filename,
+        std::iter::once(crate::adpcm2::decode_if_adpcm2(&seg.wav_bytes).map(|c| c.into_owned())),
+    )
+    .await;
 }
 
 async fn export_wav_bytes(default_name: &str, parts: impl Iterator<Item = Result<Vec<u8>, String>>) {

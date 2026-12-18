@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use daily_record_core::segment_index::REASON_NORMAL;
 use crate::storage::FsOps;
 
+pub mod adpcm2;
 pub mod capture_pipeline;
 pub mod config;
 pub mod consent;
@@ -282,6 +283,7 @@ pub fn set_recording_quality(ctx: *const ContextV1, quality: config::RecordingQu
         let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
         if !pipe.has_active_session() {
             pipe.set_sample_rate_hz(quality.sample_rate_hz());
+            pipe.set_compressed_8k(quality.is_compressed());
         }
     }
 }
@@ -684,11 +686,14 @@ pub fn start_recording(ctx: *const ContextV1, session_id: [u8; 16]) -> Result<()
     CHECKPOINT_TICKS.store(0, Ordering::Release);
     let space_q = fs_space::Q66cn179SpaceQuery::new();
     let reserve = current_reserve_bytes(fs_space::SpaceQuery::query_data_space(&space_q));
-    let sample_rate = recording_quality().sample_rate_hz();
+    let quality = recording_quality();
+    let sample_rate = quality.sample_rate_hz();
+    let compressed_8k = quality.is_compressed();
     let res = unsafe {
         let pipe = &mut *core::ptr::addr_of_mut!(PIPELINE);
         pipe.set_reserve_bytes(reserve);
         pipe.set_sample_rate_hz(sample_rate);
+        pipe.set_compressed_8k(compressed_8k);
         pipe.start_session(ctx, c.fs, space_q, session_id, start_epoch_ms)
     };
     if res.is_ok() {
@@ -761,6 +766,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
                     space_report,
                 ));
                 pipe.set_sample_rate_hz(cfg.recording_quality.sample_rate_hz());
+                pipe.set_compressed_8k(cfg.recording_quality.is_compressed());
             }
             let rec_code = storage::recover_pending_session(&cfs).map(recovery_code).unwrap_or(3);
             STARTUP_RECOVERY.store(rec_code, Ordering::Release);

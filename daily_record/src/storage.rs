@@ -914,13 +914,29 @@ fn recover_renamed_wav<F: FsOps>(fs: &F, meta: &SessionMeta, cursor: &mut Cursor
     })();
     fs.close(fd).map_err(|_| StorageError::Io)?;
     let size = read.map_err(|_| StorageError::Io)?;
-    let frame_bytes = 2 * u64::from(meta.channels);
+    let fmt_tag = u16::from_le_bytes([header[20], header[21]]);
     let pcm = size.saturating_sub(44);
-    let frames = pcm / frame_bytes;
-    if frames == 0 || pcm % frame_bytes != 0 || pcm < meta.verified_pcm_len
-        || size > daily_record_core::recording::DEFAULT_SEGMENT_BUDGET_BYTES
-        || daily_record_core::recovery::pcm16_header(meta.sample_rate, meta.channels, frames) != Ok(header)
-    {
+    let (frames, valid) = if fmt_tag == crate::adpcm2::WAV_FORMAT_ADPCM2 {
+        let block = crate::adpcm2::BLOCK_BYTES as u64;
+        let blocks = pcm / block;
+        let frames = blocks.saturating_mul(crate::adpcm2::BLOCK_SAMPLES as u64);
+        let ok = blocks > 0
+            && pcm % block == 0
+            && pcm >= meta.verified_pcm_len
+            && size <= daily_record_core::recording::DEFAULT_SEGMENT_BUDGET_BYTES
+            && u32::try_from(pcm).map(crate::adpcm2::adpcm2_wav_header).ok() == Some(header);
+        (frames, ok)
+    } else {
+        let frame_bytes = 2 * u64::from(meta.channels);
+        let frames = pcm / frame_bytes;
+        let ok = frames > 0
+            && pcm % frame_bytes == 0
+            && pcm >= meta.verified_pcm_len
+            && size <= daily_record_core::recording::DEFAULT_SEGMENT_BUDGET_BYTES
+            && daily_record_core::recovery::pcm16_header(meta.sample_rate, meta.channels, frames) == Ok(header);
+        (frames, ok)
+    };
+    if !valid {
         quarantine_corrupt_session(fs, path)?;
         return Err(StorageError::Recovery(RecoveryError::Verification));
     }
@@ -1004,6 +1020,8 @@ pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, Stor
         return Err(StorageError::MetaCorrupt);
     } else if !fs.exists(OPEN_TMP) {
         recover_renamed_wav(fs, &meta, &mut cursor)?
+    } else if is_adpcm2_open_tmp(fs) && meta.verified_pcm_len >= crate::adpcm2::BLOCK_BYTES as u64 {
+        recover_adpcm2_open_tmp(fs, &meta, &mut write_io, &mut cursor)?
     } else if meta.verified_pcm_len >= frame_bytes {
         if file_size(fs, OPEN_TMP).map_err(|_| StorageError::Io)? < meta.verified_pcm_len.saturating_add(44) {
             quarantine_tail(fs)?;
@@ -1424,7 +1442,93 @@ fn move_active_to_archive_slot<F: FsOps>(fs: &F, slot: u32) -> Result<(), Storag
 }
 
 /// Resumes and completes any session rotation interrupted mid-flight by power loss or I/O error.
-pub fn finish_pending_rotation<F: FsOps>(fs: &F) -> Result<(), StorageError> {
+pub fn is_adpcm2_open_tmp<F: FsOps>(fs: &F) -> bool {
+    let Ok(Some(hdr)) = read_fixed_file::<F, 44>(fs, OPEN_TMP) else {
+        return false;
+    };
+    u16::from_le_bytes([hdr[20], hdr[21]]) == crate::adpcm2::WAV_FORMAT_ADPCM2
+}
+
+fn recover_adpcm2_open_tmp<F: FsOps>(
+    fs: &F,
+    meta: &SessionMeta,
+    write_io: &mut FsIndexIo<'_, F>,
+    cursor: &mut Cursor,
+) -> Result<StartupRecovery, StorageError> {
+    let block = crate::adpcm2::BLOCK_BYTES as u64;
+    let total_size = file_size(fs, OPEN_TMP).map_err(|_| StorageError::Io)?;
+    if total_size < meta.verified_pcm_len.saturating_add(44) {
+        quarantine_tail(fs)?;
+        return Err(StorageError::Recovery(RecoveryError::Verification));
+    }
+    let blocks = meta.verified_pcm_len / block;
+    let data_bytes = blocks * block;
+    let Ok(data_u32) = u32::try_from(data_bytes) else {
+        quarantine_tail(fs)?;
+        return Err(StorageError::Recovery(RecoveryError::Verification));
+    };
+    if blocks == 0 || 44 + data_bytes > daily_record_core::recording::DEFAULT_SEGMENT_BUDGET_BYTES {
+        quarantine_tail(fs)?;
+        return Err(StorageError::Recovery(RecoveryError::Verification));
+    }
+    let mut dest_path = [0u8; 24];
+    let n = format_segment_name(meta.active_segment, &mut dest_path);
+    let dest = &dest_path[..n];
+    if fs.exists(dest) {
+        quarantine_file(fs, dest, b".pcm\0")?;
+    }
+    let src_fd = fs.open(OPEN_TMP, FS_READ).map_err(|_| StorageError::Io)?;
+    let dst_fd = match fs.open(dest, FS_CREATE | FS_WRITE | FS_TRUNC) {
+        Ok(fd) => fd,
+        Err(_) => {
+            let _ = fs.close(src_fd);
+            return Err(StorageError::Io);
+        }
+    };
+    let copy_res = (|| -> Result<[u8; 32], ()> {
+        let mut hasher = Sha256::new();
+        let hdr = crate::adpcm2::adpcm2_wav_header(data_u32);
+        write_all_fd(fs, dst_fd, &hdr)?;
+        hasher.update(&hdr);
+        fs.seek(src_fd, 44)?;
+        let mut buf = [0u8; 512];
+        let mut rem = data_bytes;
+        while rem > 0 {
+            let want = rem.min(buf.len() as u64) as usize;
+            let got = fs.read(src_fd, &mut buf[..want])?;
+            if got == 0 || got > want {
+                return Err(());
+            }
+            write_all_fd(fs, dst_fd, &buf[..got])?;
+            hasher.update(&buf[..got]);
+            rem -= got as u64;
+        }
+        fs.sync(dst_fd)?;
+        Ok(hasher.finalize().into())
+    })();
+    let _ = fs.close(src_fd);
+    let _ = fs.close(dst_fd);
+    let sha256 = copy_res.map_err(|_| StorageError::Io)?;
+    let frames = blocks.saturating_mul(crate::adpcm2::BLOCK_SAMPLES as u64);
+    let record = SegmentRecord {
+        first_frame: meta.first_frame,
+        frames,
+        sample_rate: meta.sample_rate,
+        channels: meta.channels,
+        bytes: 44 + data_bytes,
+        sha256,
+        reason: REASON_INTERRUPTED,
+    };
+    segment_index::append_segment(write_io, cursor, &record).map_err(StorageError::Index)?;
+    let _ = fs.remove(OPEN_TMP);
+    Ok(StartupRecovery::Recovered {
+        segment: meta.active_segment,
+        frames,
+        discarded_tail_bytes: total_size.saturating_sub(44 + data_bytes),
+    })
+}
+
+fn finish_pending_rotation<F: FsOps>(fs: &F) -> Result<(), StorageError> {
     if !fs.exists(ROTATE_TMP) {
         return Ok(());
     }

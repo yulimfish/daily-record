@@ -3,6 +3,7 @@ use crate::astrobox::psys_host_v4::canopusconnect::Payload;
 use crate::exports::astrobox::psys_plugin_v4::{canopusconnect, event, event::EventType, lifecycle};
 
 pub mod adapter;
+pub mod adpcm2;
 mod control;
 pub mod i18n;
 mod manifest;

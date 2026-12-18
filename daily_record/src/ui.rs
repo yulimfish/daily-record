@@ -345,6 +345,7 @@ pub fn quality_label(quality: crate::config::RecordingQuality) -> &'static str {
     match quality {
         crate::config::RecordingQuality::High16k => s.quality_high,
         crate::config::RecordingQuality::Standard8k => s.quality_std,
+        crate::config::RecordingQuality::Long8k => s.quality_long,
     }
 }
 
@@ -355,7 +356,7 @@ pub fn remaining_record_secs(
     if net_avail_bytes < crate::fs_space::STOP_THRESHOLD_BYTES {
         return 0;
     }
-    let bytes_per_sec = u64::from(quality.sample_rate_hz()) * 2;
+    let bytes_per_sec = quality.bytes_per_sec();
     if bytes_per_sec == 0 {
         return 0;
     }
@@ -2116,6 +2117,10 @@ mod tests {
         assert_eq!(
             remaining_record_secs(crate::config::RecordingQuality::High16k, 100_000),
             0
+        );
+        assert!(
+            remaining_record_secs(crate::config::RecordingQuality::Long8k, 60 * 1024 * 1024)
+                >= 8 * 3600
         );
         assert_eq!(
             derive_recording_state(false, 0, 5),

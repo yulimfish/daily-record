@@ -157,14 +157,36 @@ pub fn is_valid_wav(wav: &[u8]) -> bool {
     if !(46..=MAX_SEGMENT_BYTES).contains(&wav.len()) || wav.len() % 2 != 0 {
         return false;
     }
+    let fmt_tag = u16::from_le_bytes([wav[20], wav[21]]);
+    let channels = u16::from_le_bytes([wav[22], wav[23]]);
     let sample_rate = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
     let byte_rate = u32::from_le_bytes([wav[28], wav[29], wav[30], wav[31]]);
-    &wav[..4] == b"RIFF" && &wav[4..8] == &((wav.len() - 8) as u32).to_le_bytes()
-        && &wav[8..16] == b"WAVEfmt " && wav[16..20] == 16u32.to_le_bytes()
-        && wav[20..22] == 1u16.to_le_bytes() && wav[22..24] == 1u16.to_le_bytes()
-        && matches!(sample_rate, 8_000 | 16_000) && byte_rate == sample_rate * 2
-        && wav[32..34] == 2u16.to_le_bytes() && wav[34..36] == 16u16.to_le_bytes()
-        && &wav[36..40] == b"data" && wav[40..44] == ((wav.len() - 44) as u32).to_le_bytes()
+    let block_align = u16::from_le_bytes([wav[32], wav[33]]);
+    let bits_per_sample = u16::from_le_bytes([wav[34], wav[35]]);
+    let common = &wav[..4] == b"RIFF"
+        && &wav[4..8] == &((wav.len() - 8) as u32).to_le_bytes()
+        && &wav[8..16] == b"WAVEfmt "
+        && wav[16..20] == 16u32.to_le_bytes()
+        && channels == 1
+        && &wav[36..40] == b"data"
+        && &wav[40..44] == &((wav.len() - 44) as u32).to_le_bytes();
+    if !common {
+        return false;
+    }
+    if fmt_tag == crate::adpcm2::WAV_FORMAT_ADPCM2 {
+        sample_rate == crate::adpcm2::ADPCM2_RATE_HZ
+            && byte_rate == crate::adpcm2::ADPCM2_BYTES_PER_SEC
+            && block_align == crate::adpcm2::BLOCK_BYTES as u16
+            && bits_per_sample == 2
+            && (wav.len() - 44) >= crate::adpcm2::BLOCK_BYTES
+            && (wav.len() - 44) % crate::adpcm2::BLOCK_BYTES == 0
+    } else {
+        fmt_tag == 1
+            && matches!(sample_rate, 8_000 | 16_000)
+            && byte_rate == sample_rate * 2
+            && block_align == 2
+            && bits_per_sample == 16
+    }
 }
 
 /// 2020-01-01T00:00:00Z in Unix epoch milliseconds.
@@ -480,12 +502,13 @@ impl PersistStore for FsPersistStore {
     }
 }
 
-/// Stitch ordered 16 kHz mono PCM16 WAV segments into a single valid WAV buffer.
+/// Stitch ordered mono PCM16 (or `0x5A32` ADPCM2, auto-decoded) WAV segments into one PCM16 WAV.
 pub fn stitch_wav_segments(segments: &[&[u8]]) -> Result<Vec<u8>, String> {
     if segments.is_empty() {
         return Err("no segments to stitch".to_string());
     }
     let first_rate = segments[0][24..28].to_vec();
+    let mut decoded_parts = Vec::with_capacity(segments.len());
     let mut total_pcm: u32 = 0;
     for (idx, wav) in segments.iter().enumerate() {
         if !is_valid_wav(wav) {
@@ -494,10 +517,12 @@ pub fn stitch_wav_segments(segments: &[&[u8]]) -> Result<Vec<u8>, String> {
         if wav[24..28] != first_rate[..] {
             return Err("cannot stitch segments with different sample rates".to_string());
         }
-        let pcm_len = u32::try_from(wav.len() - 44).map_err(|_| "segment too large".to_string())?;
+        let decoded = crate::adpcm2::decode_if_adpcm2(wav)?;
+        let pcm_len = u32::try_from(decoded.len() - 44).map_err(|_| "segment too large".to_string())?;
         total_pcm = total_pcm
             .checked_add(pcm_len)
             .ok_or_else(|| "stitched WAV exceeds 4 GiB".to_string())?;
+        decoded_parts.push(decoded);
     }
 
     let riff_size = 36u32
@@ -506,10 +531,10 @@ pub fn stitch_wav_segments(segments: &[&[u8]]) -> Result<Vec<u8>, String> {
     let capacity = (total_pcm as usize).checked_add(44).ok_or("WAV too large")?;
     let mut out = Vec::new();
     out.try_reserve_exact(capacity).map_err(|_| "WAV too large")?;
-    out.extend_from_slice(&segments[0][0..44]);
+    out.extend_from_slice(&decoded_parts[0][0..44]);
     out[4..8].copy_from_slice(&riff_size.to_le_bytes());
     out[40..44].copy_from_slice(&total_pcm.to_le_bytes());
-    for wav in segments {
+    for wav in decoded_parts {
         out.extend_from_slice(&wav[44..]);
     }
     Ok(out)

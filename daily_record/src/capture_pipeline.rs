@@ -11,6 +11,7 @@ use daily_record_core::recording::{
 use daily_record_core::recovery::pcm16_header;
 use daily_record_core::segment_index::{self, Cursor, REASON_NORMAL};
 
+use crate::adpcm2::{adpcm2_wav_header, Adpcm2Encoder, BLOCK_BYTES, BLOCK_SAMPLES};
 use crate::fs_space::{Q66cn179SpaceQuery, SpaceQuery, LOW_SPACE_WARN_BYTES};
 use crate::mic::{FirmwareMicOps, MicCapture, MicError, Q66cn179FirmwareMic, CHANNELS, SAMPLE_RATE_HZ};
 use crate::storage::{
@@ -103,6 +104,7 @@ pub struct CanopusFsSink<Q: SpaceQuery = Q66cn179SpaceQuery> {
     pending_epoch_ms: Cell<u64>,
     clock_fn: Cell<Option<fn() -> u64>>,
     sample_rate_hz: u16,
+    compressed_8k: bool,
 }
 
 impl<Q: SpaceQuery> CanopusFsSink<Q> {
@@ -145,11 +147,17 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
             pending_epoch_ms: Cell::new(0),
             clock_fn: Cell::new(None),
             sample_rate_hz: SAMPLE_RATE_HZ,
+            compressed_8k: false,
         })
     }
 
     pub fn with_sample_rate(mut self, sample_rate_hz: u16) -> Self {
         self.sample_rate_hz = sample_rate_hz;
+        self
+    }
+
+    pub fn with_compressed_8k(mut self, compressed_8k: bool) -> Self {
+        self.compressed_8k = compressed_8k;
         self
     }
 
@@ -167,6 +175,14 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
     /// (or on the first PCM write of an empty open segment), e.g. after `resume_from_sleep()`.
     pub fn set_current_epoch_ms(&self, epoch_ms: u64) {
         self.pending_epoch_ms.set(epoch_ms);
+    }
+
+    fn actual_frames(&self, rec_frames: u64) -> u64 {
+        if self.compressed_8k {
+            rec_frames.saturating_mul(BLOCK_SAMPLES as u64)
+        } else {
+            rec_frames
+        }
     }
 
     fn resolve_segment_epoch_ms(&mut self, first_frame: u64) -> u64 {
@@ -203,7 +219,7 @@ impl<Q: SpaceQuery> CanopusFsSink<Q> {
             &SessionMeta {
                 session_id: self.session_id,
                 active_segment: self.active_segment,
-                first_frame: self.first_frame,
+                first_frame: self.actual_frames(self.first_frame),
                 verified_pcm_len: self.pcm_written,
                 sample_rate: u32::from(self.sample_rate_hz),
                 channels: CHANNELS,
@@ -285,7 +301,8 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
         self.active_segment = segment;
         self.first_frame = first_frame;
         self.pcm_written = 0;
-        let seg_epoch = self.resolve_segment_epoch_ms(first_frame);
+        let actual_first = self.actual_frames(first_frame);
+        let seg_epoch = self.resolve_segment_epoch_ms(actual_first);
         self.active_segment_epoch_ms = seg_epoch;
         self.active_segment_time_persisted = false;
         if seg_epoch > 0 {
@@ -294,7 +311,12 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
                 self.active_segment_time_persisted = true;
             }
         }
-        self.write_all_fd(&[0u8; 44])?;
+        let placeholder = if self.compressed_8k {
+            adpcm2_wav_header(0)
+        } else {
+            [0u8; 44]
+        };
+        self.write_all_fd(&placeholder)?;
         self.header_written = true;
         self.checkpoint()
     }
@@ -319,7 +341,7 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
             };
             if let Some(epoch) = updated_epoch {
                 self.epoch_anchor_ms = epoch;
-                self.epoch_anchor_frame = self.first_frame;
+                self.epoch_anchor_frame = self.actual_frames(self.first_frame);
                 self.active_segment_epoch_ms = epoch;
                 let cfs = CanopusFs::new(self.ctx, self.fs);
                 self.active_segment_time_persisted =
@@ -338,16 +360,25 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
     }
 
     fn seal(&mut self, segment: u32, first_frame: u64, frames: u64) -> Result<(), ()> {
+        let frame_bytes = if self.compressed_8k {
+            BLOCK_BYTES as u64
+        } else {
+            BYTES_PER_FRAME as u64
+        };
         if self.fd < 0 || segment != self.active_segment || first_frame != self.first_frame
-            || frames.checked_mul(BYTES_PER_FRAME as u64) != Some(self.pcm_written)
+            || frames.checked_mul(frame_bytes) != Some(self.pcm_written)
         {
             return Err(());
         }
-        let header = pcm16_header(u32::from(self.sample_rate_hz), CHANNELS, frames).map_err(|_| ())?;
+        let header = if self.compressed_8k {
+            let data_bytes = u32::try_from(self.pcm_written).map_err(|_| ())?;
+            adpcm2_wav_header(data_bytes)
+        } else {
+            pcm16_header(u32::from(self.sample_rate_hz), CHANNELS, frames).map_err(|_| ())?
+        };
         let mut name_buf = [0u8; 24];
         format_segment_name(segment, &mut name_buf);
-        let expected_size = i64::try_from(WAV_HEADER_BYTES + frames * BYTES_PER_FRAME as u64)
-            .map_err(|_| ())?;
+        let expected_size = i64::try_from(WAV_HEADER_BYTES + self.pcm_written).map_err(|_| ())?;
         self.header_written = false;
         unsafe {
             let fs = &*self.fs;
@@ -376,12 +407,14 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
         if !self.active_segment_time_persisted {
             TIME_MISSING.store(true, Ordering::Release);
         }
+        let actual_first = self.actual_frames(first_frame);
+        let actual_frames = self.actual_frames(frames);
         record_sealed_segment(
             &cfs,
             &mut self.cursor,
             segment,
-            first_frame,
-            frames,
+            actual_first,
+            actual_frames,
             u32::from(self.sample_rate_hz),
             CHANNELS,
             REASON_NORMAL,
@@ -403,6 +436,10 @@ pub struct CapturePipeline<S: Sink, O: FirmwareMicOps = Q66cn179FirmwareMic> {
     low_space_warning: bool,
     reserve_bytes: u64,
     sample_rate_hz: u16,
+    compressed_8k: bool,
+    adpcm_enc: Adpcm2Encoder,
+    adpcm_buf: [i16; BLOCK_SAMPLES],
+    adpcm_pos: usize,
 }
 
 impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
@@ -419,6 +456,10 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
             low_space_warning: false,
             reserve_bytes,
             sample_rate_hz: SAMPLE_RATE_HZ,
+            compressed_8k: false,
+            adpcm_enc: Adpcm2Encoder::new(),
+            adpcm_buf: [0i16; BLOCK_SAMPLES],
+            adpcm_pos: 0,
         }
     }
 
@@ -436,6 +477,14 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
 
     pub fn sample_rate_hz(&self) -> u16 {
         self.sample_rate_hz
+    }
+
+    pub fn set_compressed_8k(&mut self, compressed_8k: bool) {
+        self.compressed_8k = compressed_8k;
+    }
+
+    pub fn compressed_8k(&self) -> bool {
+        self.compressed_8k
     }
 
     pub fn is_running(&self) -> bool {
@@ -461,10 +510,15 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         }
         self.low_space_warning = net <= LOW_SPACE_WARN_BYTES;
 
+        let frame_bytes = if self.compressed_8k {
+            BLOCK_BYTES
+        } else {
+            BYTES_PER_FRAME
+        };
         let recorder = Recorder::with_byte_budget(
             sink,
             DEFAULT_SEGMENT_BUDGET_BYTES,
-            BYTES_PER_FRAME,
+            frame_bytes,
             WAV_HEADER_BYTES,
             self.reserve_bytes,
         )
@@ -483,6 +537,8 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         self.fault = None;
         self.last_progress_ms = None;
         self.carry_byte = None;
+        self.adpcm_enc.reset();
+        self.adpcm_pos = 0;
         Ok(())
     }
 
@@ -518,16 +574,38 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
                 self.carry_byte = Some(buf[aligned]);
             }
             if aligned > 0 {
-                let rec = self.recorder.as_mut().ok_or(PipelineError::NotRunning)?;
-                rec.accept(rec.written_frames(), &buf[..aligned]).map_err(|err| match err {
-                    RecordingError::NoSpace => {
-                        self.low_space_warning = true;
-                        PipelineError::OutOfSpace
+                if self.compressed_8k {
+                    for pair in buf[..aligned].chunks_exact(2) {
+                        self.adpcm_buf[self.adpcm_pos] = i16::from_le_bytes([pair[0], pair[1]]);
+                        self.adpcm_pos += 1;
+                        if self.adpcm_pos == BLOCK_SAMPLES {
+                            let mut block = [0u8; BLOCK_BYTES];
+                            self.adpcm_enc.encode_block(&self.adpcm_buf, &mut block);
+                            self.adpcm_pos = 0;
+                            let rec = self.recorder.as_mut().ok_or(PipelineError::NotRunning)?;
+                            rec.accept(rec.written_frames(), &block).map_err(|err| match err {
+                                RecordingError::NoSpace => {
+                                    self.low_space_warning = true;
+                                    PipelineError::OutOfSpace
+                                }
+                                RecordingError::CapacityUnknown => PipelineError::SpaceUnavailable,
+                                _ => PipelineError::SinkIo,
+                            })?;
+                        }
                     }
-                    RecordingError::CapacityUnknown => PipelineError::SpaceUnavailable,
-                    _ => PipelineError::SinkIo,
-                })?;
-                total_bytes += aligned;
+                    total_bytes += aligned;
+                } else {
+                    let rec = self.recorder.as_mut().ok_or(PipelineError::NotRunning)?;
+                    rec.accept(rec.written_frames(), &buf[..aligned]).map_err(|err| match err {
+                        RecordingError::NoSpace => {
+                            self.low_space_warning = true;
+                            PipelineError::OutOfSpace
+                        }
+                        RecordingError::CapacityUnknown => PipelineError::SpaceUnavailable,
+                        _ => PipelineError::SinkIo,
+                    })?;
+                    total_bytes += aligned;
+                }
             }
         }
         if !self.mic.is_running() && self.carry_byte.take().is_some() {
@@ -575,15 +653,38 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
         closed.and(drained.map(|_| ()))
     }
 
+    fn flush_adpcm_tail(&mut self) -> Result<(), PipelineError> {
+        if self.compressed_8k && self.adpcm_pos > 0 {
+            self.adpcm_buf[self.adpcm_pos..].fill(0);
+            let mut block = [0u8; BLOCK_BYTES];
+            self.adpcm_enc.encode_block(&self.adpcm_buf, &mut block);
+            self.adpcm_pos = 0;
+            let rec = self.recorder.as_mut().ok_or(PipelineError::NotRunning)?;
+            rec.accept(rec.written_frames(), &block).map_err(|err| match err {
+                RecordingError::NoSpace => {
+                    self.low_space_warning = true;
+                    PipelineError::OutOfSpace
+                }
+                RecordingError::CapacityUnknown => PipelineError::SpaceUnavailable,
+                _ => PipelineError::SinkIo,
+            })?;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(Recorder<S>, Option<PipelineError>), PipelineError> {
         if self.recorder.is_none() { return Err(PipelineError::NotRunning); }
         // A failed poll already consumed its batch. Do not replay remaining ring data.
-        let error = self.fault.or_else(|| self.stop_and_drain().err());
+        let error = self.fault.or_else(|| {
+            self.stop_and_drain().and_then(|_| self.flush_adpcm_tail()).err()
+        });
         let mut rec = self.recorder.take().ok_or(PipelineError::NotRunning)?;
         self.carry_byte = None;
+        self.adpcm_pos = 0;
         let sealed = rec.stop();
-        self.written_frames = rec.written_frames();
-        self.persisted_frames = rec.persisted_frames();
+        let scale = if self.compressed_8k { BLOCK_SAMPLES as u64 } else { 1 };
+        self.written_frames = rec.written_frames().saturating_mul(scale);
+        self.persisted_frames = rec.persisted_frames().saturating_mul(scale);
         self.segment_count = rec.segment_count();
         if sealed.is_err() {
             self.recorder = Some(rec);
@@ -599,7 +700,7 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
             return Err(PipelineError::NotRunning);
         };
         if let Some(err) = self.fault { return Err(err); }
-        if let Err(err) = self.stop_and_drain() {
+        if let Err(err) = self.stop_and_drain().and_then(|_| self.flush_adpcm_tail()) {
             self.fault = Some(err);
             return Err(err);
         }
@@ -646,8 +747,13 @@ impl<S: Sink, O: FirmwareMicOps> CapturePipeline<S, O> {
 
     pub fn status(&self) -> PipelineStatus {
         let mst = self.mic.stats();
+        let scale = if self.compressed_8k { BLOCK_SAMPLES as u64 } else { 1 };
         let (persisted, written, segment_count) = match self.recorder.as_ref() {
-            Some(r) => (r.persisted_frames(), r.written_frames(), r.segment_count()),
+            Some(r) => (
+                r.persisted_frames().saturating_mul(scale),
+                r.written_frames().saturating_mul(scale),
+                r.segment_count(),
+            ),
             None => (self.persisted_frames, self.written_frames, self.segment_count),
         };
         PipelineStatus {
@@ -675,7 +781,8 @@ impl<Q: SpaceQuery, O: FirmwareMicOps> CapturePipeline<CanopusFsSink<Q>, O> {
         }
         let sink = CanopusFsSink::new_with_epoch(ctx, fs, space, session, epoch_ms)
             .map_err(|_| PipelineError::SinkIo)?
-            .with_sample_rate(self.sample_rate_hz);
+            .with_sample_rate(self.sample_rate_hz)
+            .with_compressed_8k(self.compressed_8k);
         self.start(sink)
     }
 

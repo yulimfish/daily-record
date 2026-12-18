@@ -23,9 +23,11 @@ const BIT_AUTO_FREE_CONFIRMED: u8 = 1 << 2;
 pub const BIT_OTA_RESERVE_DISABLED: u8 = 1 << 3;
 /// Set when user selects 8 kHz standard/eco recording quality (16 kHz high by default).
 pub const BIT_QUALITY_8K: u8 = 1 << 4;
+/// Set when user selects 8 kHz long-duration 2-bit ADPCM (~8.2h per 60 MiB).
+pub const BIT_QUALITY_LONG: u8 = 1 << 5;
 const RECLAIM_FLAGS: u8 = BIT_AUTO_FREE | BIT_AUTO_FREE_CONFIRMED;
 const KNOWN_FLAGS_MASK: u8 =
-    BIT_SLEEP_PAUSE_EXP | RECLAIM_FLAGS | BIT_OTA_RESERVE_DISABLED | BIT_QUALITY_8K;
+    BIT_SLEEP_PAUSE_EXP | RECLAIM_FLAGS | BIT_OTA_RESERVE_DISABLED | BIT_QUALITY_8K | BIT_QUALITY_LONG;
 
 /// Recording audio quality preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,19 +37,34 @@ pub enum RecordingQuality {
     High16k = 0,
     /// 8 kHz mono PCM16 (~16 KB/s, 2x longer storage).
     Standard8k = 1,
+    /// 8 kHz mono 2-bit ADPCM (~2.125 KB/s, ~8.2h per 60 MiB).
+    Long8k = 2,
 }
 
 impl RecordingQuality {
     pub const fn sample_rate_hz(self) -> u16 {
         match self {
             Self::High16k => 16_000,
-            Self::Standard8k => 8_000,
+            Self::Standard8k | Self::Long8k => 8_000,
         }
+    }
+
+    pub const fn bytes_per_sec(self) -> u64 {
+        match self {
+            Self::High16k => 32_000,
+            Self::Standard8k => 16_000,
+            Self::Long8k => crate::adpcm2::ADPCM2_BYTES_PER_SEC as u64,
+        }
+    }
+
+    pub const fn is_compressed(self) -> bool {
+        matches!(self, Self::Long8k)
     }
 
     pub const fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Standard8k,
+            2 => Self::Long8k,
             _ => Self::High16k,
         }
     }
@@ -55,7 +72,8 @@ impl RecordingQuality {
     pub const fn toggle(self) -> Self {
         match self {
             Self::High16k => Self::Standard8k,
-            Self::Standard8k => Self::High16k,
+            Self::Standard8k => Self::Long8k,
+            Self::Long8k => Self::High16k,
         }
     }
 }
@@ -103,8 +121,10 @@ impl WatchConfig {
         if !self.ota_reserve_enabled {
             flags |= BIT_OTA_RESERVE_DISABLED;
         }
-        if self.recording_quality == RecordingQuality::Standard8k {
-            flags |= BIT_QUALITY_8K;
+        match self.recording_quality {
+            RecordingQuality::High16k => {}
+            RecordingQuality::Standard8k => flags |= BIT_QUALITY_8K,
+            RecordingQuality::Long8k => flags |= BIT_QUALITY_LONG,
         }
         buf[5] = flags;
         // buf[6..12] remain 0 (reserved)
@@ -136,7 +156,9 @@ impl WatchConfig {
             sleep_pause_experimental: (flags & BIT_SLEEP_PAUSE_EXP) != 0,
             auto_free_after_sync: (flags & RECLAIM_FLAGS) == RECLAIM_FLAGS,
             ota_reserve_enabled: (flags & BIT_OTA_RESERVE_DISABLED) == 0,
-            recording_quality: if (flags & BIT_QUALITY_8K) != 0 {
+            recording_quality: if (flags & BIT_QUALITY_LONG) != 0 {
+                RecordingQuality::Long8k
+            } else if (flags & BIT_QUALITY_8K) != 0 {
                 RecordingQuality::Standard8k
             } else {
                 RecordingQuality::High16k
@@ -332,7 +354,11 @@ mod tests {
         for sleep_pause in [false, true] {
             for auto_free in [false, true] {
                 for ota_reserve in [false, true] {
-                    for quality in [RecordingQuality::High16k, RecordingQuality::Standard8k] {
+                    for quality in [
+                        RecordingQuality::High16k,
+                        RecordingQuality::Standard8k,
+                        RecordingQuality::Long8k,
+                    ] {
                         let cfg = WatchConfig {
                             sleep_pause_experimental: sleep_pause,
                             auto_free_after_sync: auto_free,
