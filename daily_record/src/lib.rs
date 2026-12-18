@@ -305,8 +305,23 @@ pub fn has_active_recording() -> bool {
         || unsafe { (*core::ptr::addr_of!(PIPELINE)).has_active_session() }
 }
 
-/// Reads wall-clock epoch milliseconds from Canopus `SVC_TIME` v1+ if available.
+/// Reads wall-clock epoch milliseconds from firmware `clock_gettime(CLOCK_REALTIME)`
+/// when available on device, falling back to Canopus `SVC_TIME::realtime_ms`.
 pub fn current_epoch_ms(ctx: *const ContextV1) -> u64 {
+    #[cfg(feature = "device")]
+    {
+        let mut ts = canopus_target_private::stock_timespec_t {
+            tv_sec: -1,
+            tv_nsec: 0,
+        };
+        if unsafe { canopus_target_private::canopus_fw_clock_gettime(0, &mut ts) } == 0
+            && ts.tv_sec >= 1_577_836_800
+        {
+            let ms = (ts.tv_sec as u64).saturating_mul(1000);
+            let sub = (ts.tv_nsec.max(0) as u64) / 1_000_000;
+            return ms.saturating_add(sub);
+        }
+    }
     if ctx.is_null() {
         return 0;
     }

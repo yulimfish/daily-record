@@ -1475,7 +1475,12 @@ mod device_ui {
             let h = day_secs / 3600;
             let m = (day_secs % 3600) / 60;
             let s = day_secs % 60;
-            let _ = write!(tw, "{:02}:{:02}:{:02}", h, m, s);
+            let _ = write!(tw, "#{} {:02}:{:02}:{:02}", item.seg_ordinal, h, m, s);
+        } else if item.start_ms > 0 {
+            let total_s = (item.start_ms / 1000) as u32;
+            let m = total_s / 60;
+            let s = total_s % 60;
+            let _ = write!(tw, "#{} +{:02}:{:02}", item.seg_ordinal, m, s);
         } else if item.archive_slot > 0 {
             let _ = write!(tw, "A{}-#{}", item.archive_slot, item.seg_ordinal);
         } else {
