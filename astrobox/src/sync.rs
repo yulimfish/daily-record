@@ -171,7 +171,7 @@ impl SyncState {
             devices: Vec::new(),
             selected_addr: String::new(),
             watch_entries: Vec::new(),
-            status: "Ready".to_string(),
+            status: crate::i18n::strings().status_ready.to_string(),
             last_error: None,
             syncing: false,
             auto_sync: false,
@@ -351,7 +351,7 @@ impl SyncState {
                             };
                             if let Ok(encoded) = wire::encode(&next_frame) {
                                 ls.pending_frame = encoded.clone();
-                                self.status = "Listing recordings...".to_string();
+                                self.status = crate::i18n::strings().status_listing.to_string();
                                 return NextAction::Send(addr.to_string(), encoded);
                             }
                             self.abort_sync(
@@ -466,14 +466,12 @@ impl SyncState {
                             self.reset_run_progress();
                             let saved = store.count();
                             if had_synced {
-                                self.status = format!("Synced {saved} segments");
+                                self.status = crate::i18n::fmt_synced(saved);
                             } else if self.watch_entries.is_empty() && saved > 0 {
-                                self.status = format!("Up to date ({saved} saved)");
+                                self.status = crate::i18n::fmt_up_to_date(saved);
                             } else {
-                                self.status = format!(
-                                    "Up to date ({} segments)",
-                                    self.watch_entries.len()
-                                );
+                                self.status =
+                                    crate::i18n::fmt_up_to_date_segments(self.watch_entries.len());
                             }
                             return NextAction::SyncFinished;
                         }
@@ -551,7 +549,7 @@ impl SyncState {
                 }
                 Err(ReceiveError::Watch { code: 7, .. }) => {
                     // Backpressure/busy: wait for timer tick to retry.
-                    self.status = format!("Watch busy (segment {})...", at.entry.seq);
+                    self.status = crate::i18n::fmt_watch_busy(at.entry.seq);
                 }
                 Err(ReceiveError::Stale) => {}
                 Err(ReceiveError::Watch { opcode, code }) => {
@@ -594,7 +592,7 @@ impl SyncState {
                 self.batch_synced = 0;
                 self.batch_rounds = self.batch_rounds.saturating_add(1);
                 let addr = self.selected_addr.clone();
-                let status = format!("Checking next batch ({} synced)...", self.total_synced_in_run);
+                let status = crate::i18n::fmt_checking_next_batch(self.total_synced_in_run);
                 if let Ok(bytes) = self.start_list_pass(addr.clone(), status) {
                     return NextAction::Send(addr, bytes);
                 }
@@ -606,9 +604,9 @@ impl SyncState {
             if self.last_error.is_none() {
                 let total = store.count();
                 if hit_cap {
-                    self.status = format!("Synced {total} segments (batch limit reached)");
+                    self.status = crate::i18n::fmt_synced_limit(total);
                 } else {
-                    self.status = format!("Synced {total} segments");
+                    self.status = crate::i18n::fmt_synced(total);
                 }
             }
             return NextAction::SyncFinished;
@@ -662,7 +660,7 @@ impl SyncState {
         self.current_seq = Some(entry.seq);
         self.current_bytes_done = 0;
         self.current_bytes_total = u32::try_from(entry.bytes).unwrap_or(0);
-        self.status = format!("Downloading segment #{}...", entry.seq);
+        self.status = crate::i18n::fmt_downloading(entry.seq);
         self.timer_gen = self.timer_gen.wrapping_add(1);
         let tgen = self.timer_gen;
         self.active_transfer = Some(ActiveTransfer {
@@ -813,9 +811,9 @@ pub async fn refresh_devices() {
             s.selected_addr = s.devices.first().map(|d| d.addr.clone()).unwrap_or_default();
             s.watch_entries.clear();
             let status = if s.selected_addr.is_empty() {
-                "No device connected".to_string()
+                crate::i18n::strings().status_no_device.to_string()
             } else {
-                "Ready".to_string()
+                crate::i18n::strings().status_ready.to_string()
             };
             s.abort_sync(Path::new(SEGMENTS_DIR), status, None, true);
         }
@@ -835,7 +833,12 @@ pub fn select_device(addr: String) {
         }
         s.selected_addr = addr;
         s.watch_entries.clear();
-        s.abort_sync(Path::new(SEGMENTS_DIR), "Ready".to_string(), None, true);
+        s.abort_sync(
+            Path::new(SEGMENTS_DIR),
+            crate::i18n::strings().status_ready.to_string(),
+            None,
+            true,
+        );
         true
     });
     if changed {
@@ -850,12 +853,12 @@ pub fn toggle_auto_sync() {
         if !s.syncing {
             if s.auto_sync {
                 s.status = if s.selected_addr.is_empty() {
-                    "Auto-Sync ON (waiting for watch)".to_string()
+                    crate::i18n::strings().status_auto_sync_waiting.to_string()
                 } else {
-                    "Auto-Sync ON (10s)".to_string()
+                    crate::i18n::strings().status_auto_sync_10s.to_string()
                 };
             } else {
-                s.status = "Auto-Sync OFF".to_string();
+                s.status = crate::i18n::strings().status_auto_sync_off.to_string();
             }
         }
     });
@@ -944,13 +947,13 @@ pub async fn start_sync() {
             return Err(true);
         }
         if s.selected_addr.is_empty() {
-            s.last_error = Some("No connected device selected".to_string());
-            s.status = "No device connected".to_string();
+            s.last_error = Some(crate::i18n::strings().err_no_device_selected.to_string());
+            s.status = crate::i18n::strings().status_no_device.to_string();
             return Err(false);
         }
         s.syncing = true;
         s.last_error = None;
-        s.status = "Connecting to watch...".to_string();
+        s.status = crate::i18n::strings().status_connecting.to_string();
         s.reset_run_progress();
         Ok(s.selected_addr.clone())
     });
@@ -1146,7 +1149,7 @@ pub async fn export_stitched_wav() {
         Err(e) => {
             with_state(|s| {
                 s.last_error = Some(e.clone());
-                s.status = format!("Stitch failed: {e}");
+                s.status = crate::i18n::fmt_stitch_failed(&e);
             });
         }
     }
@@ -1155,8 +1158,8 @@ pub async fn export_stitched_wav() {
 pub async fn export_single_wav(id: [u8; 16]) {
     let Some(seg) = PERSIST.get_segment(&id) else {
         with_state(|s| {
-            s.last_error = Some("Segment not downloaded yet".to_string());
-            s.status = "Segment not downloaded".to_string();
+            s.last_error = Some(crate::i18n::strings().err_seg_not_downloaded.to_string());
+            s.status = crate::i18n::strings().status_seg_not_downloaded.to_string();
         });
         return;
     };
@@ -1169,7 +1172,7 @@ async fn export_wav_bytes(default_name: &str, parts: impl Iterator<Item = Result
         if s.exporting { return false; }
         s.exporting = true;
         s.last_error = None;
-        s.status = format!("Saving {default_name}...");
+        s.status = crate::i18n::fmt_saving(&default_name);
         true
     }) { return; }
     let session = match dialog::save_file_start(FilterConfig {
@@ -1185,7 +1188,7 @@ async fn export_wav_bytes(default_name: &str, parts: impl Iterator<Item = Result
             with_state(|s| {
                 s.exporting = false;
                 s.last_error = Some(format!("Save dialog cancelled/failed: {e}"));
-                s.status = "Export cancelled".to_string();
+                s.status = crate::i18n::strings().status_export_cancelled.to_string();
             });
             return;
         }
@@ -1206,7 +1209,7 @@ async fn export_wav_bytes(default_name: &str, parts: impl Iterator<Item = Result
             with_state(|s| {
                 s.exporting = false;
                 s.last_error = Some(format!("Write chunk failed: {e}"));
-                s.status = "Export write failed".to_string();
+                s.status = crate::i18n::strings().status_export_write_failed.to_string();
             });
             return;
         }
@@ -1216,7 +1219,7 @@ async fn export_wav_bytes(default_name: &str, parts: impl Iterator<Item = Result
         Ok(()) => {
             with_state(|s| {
                 s.exporting = false;
-                s.status = format!("Exported {} ({written} B)", session.name);
+                s.status = crate::i18n::fmt_exported(&session.name, written);
             });
         }
         Err(e) => {
@@ -1224,7 +1227,7 @@ async fn export_wav_bytes(default_name: &str, parts: impl Iterator<Item = Result
             with_state(|s| {
                 s.exporting = false;
                 s.last_error = Some(format!("Save finish failed: {e}"));
-                s.status = "Export finish failed".to_string();
+                s.status = crate::i18n::strings().status_export_finish_failed.to_string();
             });
         }
     }

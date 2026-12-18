@@ -77,6 +77,7 @@ fn format_segment_line(seq: u64, start_ms: u64, duration_ms: u64, bytes: u64) ->
 }
 
 fn build_page() -> View {
+    let tr = crate::i18n::strings();
     let downloaded = sync::downloaded_segments();
     let (
         devices,
@@ -108,7 +109,8 @@ fn build_page() -> View {
         .prop("value", selected_addr.clone())
         .on(On::Change, EV_DEVICE);
     if devices.is_empty() {
-        device_select = device_select.child(View::new(Kind::Option, Some("No connected watch")).prop("value", ""));
+        device_select = device_select
+            .child(View::new(Kind::Option, Some(tr.no_connected_watch)).prop("value", ""));
     } else {
         for d in &devices {
             device_select = device_select.child(
@@ -119,25 +121,31 @@ fn build_page() -> View {
     }
 
     let sync_btn = if syncing {
-        View::button("Syncing...", EV_SYNC).disabled()
+        View::button(tr.syncing, EV_SYNC).disabled()
     } else if selected_addr.is_empty() {
-        View::button("Sync from Watch", EV_SYNC).disabled()
+        View::button(tr.sync_from_watch, EV_SYNC).disabled()
     } else {
-        View::button("Sync from Watch", EV_SYNC)
+        View::button(tr.sync_from_watch, EV_SYNC)
     };
 
     let auto_sync_btn = View::button(
-        if auto_sync { "Auto-Sync: ON" } else { "Auto-Sync: OFF" },
+        if auto_sync { tr.auto_sync_on } else { tr.auto_sync_off },
         EV_AUTO_SYNC,
     );
 
     let export_all_btn = if downloaded.is_empty() {
-        View::button("Export Stitched WAV", EV_EXPORT_ALL).disabled()
+        View::button(tr.export_stitched_wav, EV_EXPORT_ALL).disabled()
     } else {
         View::button(
-            format!("Export Stitched WAV ({} segs)", downloaded.len()),
+            format!("{} ({} {})", tr.export_stitched_wav, downloaded.len(), tr.segs_unit),
             EV_EXPORT_ALL,
         )
+    };
+
+    let display_status = if status == "Ready" {
+        tr.status_ready.to_string()
+    } else {
+        status
     };
 
     let mut root = View::col()
@@ -148,20 +156,20 @@ fn build_page() -> View {
             View::row()
                 .align_center()
                 .gap(8)
-                .child(View::p("Daily Record").font_size(20))
-                .child(View::badge(status)),
+                .child(View::p(tr.app_title).font_size(20))
+                .child(View::badge(display_status)),
         )
         .child(
             View::card().padding(12).child(
                 View::col()
                     .gap(8)
-                    .child(View::p("Connected Watch").font_size(14))
+                    .child(View::p(tr.connected_watch).font_size(14))
                     .child(
                         View::row()
                             .gap(8)
                             .align_center()
                             .child(device_select)
-                            .child(View::button("Refresh", EV_REFRESH)),
+                            .child(View::button(tr.refresh, EV_REFRESH)),
                     )
                     .child(
                         View::row()
@@ -174,14 +182,18 @@ fn build_page() -> View {
         );
 
     if let Some(err) = last_error {
-        root = root.child(View::p(format!("Error: {err}")).color("#ef4444").font_size(13));
+        root = root.child(
+            View::p(format!("{}{err}", tr.error_prefix))
+                .color("#ef4444")
+                .font_size(13),
+        );
     }
 
     if syncing && total_bytes > 0 {
         let pct = ((u64::from(done_bytes) * 100) / u64::from(total_bytes.max(1))).min(100);
         let label = current_seq.map_or_else(
             || format!("{done_bytes} / {total_bytes} B"),
-            |seq| format!("Segment #{seq}: {done_bytes} / {total_bytes} B ({pct}%)"),
+            |seq| format!("{}{seq}: {done_bytes} / {total_bytes} B ({pct}%)", tr.segment_prefix),
         );
         root = root.child(
             View::col()
@@ -199,10 +211,12 @@ fn build_page() -> View {
         .collect();
 
     if unsynced_watch.is_empty() && downloaded.is_empty() {
-        root = root.child(View::p("No recordings loaded yet. Click Sync from Watch.").font_size(13));
+        root = root.child(View::p(tr.no_recordings).font_size(13));
     } else {
         if !unsynced_watch.is_empty() {
-            root = root.child(View::p(format!("On Watch ({})", unsynced_watch.len())).font_size(15));
+            root = root.child(
+                View::p(format!("{} ({})", tr.on_watch, unsynced_watch.len())).font_size(15),
+            );
             for e in &unsynced_watch {
                 root = root.child(
                     View::row()
@@ -215,12 +229,14 @@ fn build_page() -> View {
                             e.duration_ms,
                             e.bytes,
                         )))
-                        .child(View::badge("On Watch")),
+                        .child(View::badge(tr.on_watch)),
                 );
             }
         }
         if !downloaded.is_empty() {
-            root = root.child(View::p(format!("Downloaded Segments ({})", downloaded.len())).font_size(15));
+            root = root.child(
+                View::p(format!("{} ({})", tr.downloaded_segments, downloaded.len())).font_size(15),
+            );
             for s in &downloaded {
                 root = root.child(
                     View::row()
@@ -233,9 +249,9 @@ fn build_page() -> View {
                             s.duration_ms,
                             s.wav_len as u64,
                         )))
-                        .child(View::badge("Downloaded"))
+                        .child(View::badge(tr.downloaded_badge))
                         .child(View::button(
-                            "Export WAV",
+                            tr.export_wav,
                             format!("{EV_EXPORT_SEG_PREFIX}{}", hex_16(&s.id)),
                         )),
                 );

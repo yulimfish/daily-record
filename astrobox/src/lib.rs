@@ -4,6 +4,7 @@ use crate::exports::astrobox::psys_plugin_v4::{canopusconnect, event, event::Eve
 
 pub mod adapter;
 mod control;
+pub mod i18n;
 mod manifest;
 pub mod persist;
 mod receiver;
@@ -45,6 +46,7 @@ impl event::Guest for DailyRecord {
     }
 
     async fn on_ui_render(element_id: String) {
+        i18n::refresh_language().await;
         ui::render_main_ui(&element_id);
     }
 
@@ -61,6 +63,7 @@ impl canopusconnect::Guest for DailyRecord {
 
 impl lifecycle::Guest for DailyRecord {
     async fn on_load() {
+        i18n::refresh_language().await;
         sync::refresh_devices().await;
     }
 }
