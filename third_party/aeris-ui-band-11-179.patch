@@ -14,6 +14,40 @@ index ec7ac46..863df41 100644
  redmi-watch-6 = [
      "dep:canopus-abi",
      "dep:canopus-runtime",
+diff --git a/crates/aeris-ui/src/device/anim.rs b/crates/aeris-ui/src/device/anim.rs
+index e1ed258..5712cb3 100644
+--- a/crates/aeris-ui/src/device/anim.rs
++++ b/crates/aeris-ui/src/device/anim.rs
+@@ -76,6 +76,29 @@ pub unsafe fn attach(object: Obj, pivot_x: i32, pivot_y: i32, feedback: Feedback
+         lvx_event_add(object, press_callback, EVENT_PRESSED, object);
+         lvx_event_add(object, release, EVENT_RELEASED, object);
+         lvx_event_add(object, release, EVENT_PRESS_LOST, object);
++        lvx_event_add(object, on_delete, lv::EVENT_DELETE, object);
++    }
++}
++
++extern "C" fn on_delete(event: Obj) {
++    if event.is_null() {
++        return;
++    }
++    let object = unsafe { lvx_event_get_user_data(event) } as Obj;
++    if object.is_null() {
++        return;
++    }
++    let entries = unsafe { &mut *core::ptr::addr_of_mut!(ENTRIES) };
++    let mut moving = false;
++    for entry in entries.iter_mut() {
++        if entry.object == object {
++            *entry = EMPTY;
++        } else if entry.moving {
++            moving = true;
++        }
++    }
++    if !moving {
++        unsafe { cancel_timer() };
+     }
+ }
+ 
 diff --git a/crates/aeris-ui/src/device/assets.rs b/crates/aeris-ui/src/device/assets.rs
 index af606f3..5e29797 100644
 --- a/crates/aeris-ui/src/device/assets.rs

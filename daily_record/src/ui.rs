@@ -836,7 +836,10 @@ mod device_ui {
         if !ui.stale_subpage.is_null() {
             let stale = ui.stale_subpage;
             ui.stale_subpage = core::ptr::null_mut();
-            unsafe { lvx_object_delete(stale) };
+            unsafe {
+                aeris_ui::device::anim::stop();
+                lvx_object_delete(stale);
+            }
         }
         let nav = PENDING_NAV_PAGE.swap(0, Ordering::AcqRel);
         if nav != 0 {
@@ -852,10 +855,12 @@ mod device_ui {
 
     #[inline(never)]
     unsafe fn open_subpage(page_id: usize) {
+        PENDING_NAV_PAGE.store(0, Ordering::Release);
         let ui = &mut *core::ptr::addr_of_mut!(UI);
         if !ui.active || ui.screen.is_null() || ui.active_subpage != 0 {
             return;
         }
+        aeris_ui::device::anim::settle();
         if !ui.stale_subpage.is_null() {
             let stale = ui.stale_subpage;
             ui.stale_subpage = core::ptr::null_mut();
@@ -913,6 +918,8 @@ mod device_ui {
         }
         let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
         if ui.active && ui.active_subpage != 0 {
+            PENDING_NAV_PAGE.store(0, Ordering::Release);
+            unsafe { aeris_ui::device::anim::settle() };
             let layer = ui.subpage_layer;
             ui.subpage_layer = core::ptr::null_mut();
             ui.active_subpage = 0;
@@ -1847,6 +1854,8 @@ mod device_ui {
     }
 
     extern "C" fn page_on_pause(_page: *mut firmware_page_descriptor) -> i32 {
+        PENDING_NAV_PAGE.store(0, Ordering::Release);
+        unsafe { aeris_ui::device::anim::stop() };
         let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
         ui.interactive = false;
         0
@@ -1854,6 +1863,7 @@ mod device_ui {
 
     extern "C" fn page_on_destroy(_page: *mut firmware_page_descriptor) -> i32 {
         PENDING_NAV_PAGE.store(0, Ordering::Release);
+        unsafe { aeris_ui::device::anim::stop() };
         let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
         if !ui.timer.is_null() {
             unsafe { lvx_timer_delete(ui.timer) };
