@@ -17,17 +17,23 @@ An all-day voice recorder **Canopus** native module and **AstroBox NG** companio
 | ![Home Idle](docs/images/en-home-idle.png) | ![Recording](docs/images/en-home-recording.png) | ![Menu Jump Cards](docs/images/en-home-scrolled.png) |
 
 ### Sub-Pages (Native Edge Swipe-Back)
-| Sync Settings | Advanced | About |
-| :---: | :---: | :---: |
-| ![Sync Settings](docs/images/en-sync.png) | ![Advanced](docs/images/en-advanced.png) | ![About](docs/images/en-about.png) |
+| Sync Settings | Segments (Checkbox) | Delete Dialog | Advanced | About |
+| :---: | :---: | :---: | :---: | :---: |
+| ![Sync Settings](docs/images/en-sync.png) | ![Segments](docs/images/en-segments.png) | ![Delete Dialog](docs/images/en-segments-dialog.png) | ![Advanced](docs/images/en-advanced.png) | ![About](docs/images/en-about.png) |
 
 ---
 
 ## Key Features
 
 - **All-Day Segmented Capture & Crash-Safe Storage**
-  - Supports **High 16 kHz** (mono 16-bit PCM, `32,000 B/s`, default) and **Standard 8 kHz** (`16,000 B/s`, 2x longer recording capacity) presets.
+  - Supports three quality presets with live remaining recording duration estimation (accounting for OTA reserve space):
+    - **High 16 kHz** (mono 16-bit PCM, `32,000 B/s`, default)
+    - **Standard 8 kHz** (mono 16-bit PCM, `16,000 B/s`, 2x storage duration)
+    - **Long 8 kHz** (2-bit block-adaptive ADPCM `0x5A32`, `2,125 B/s`, ~8.2 hours per 60 MB; transparently decoded to standard 8 kHz PCM16 WAV on AstroBox export)
   - Seals segments frequently at `256 KiB` (including 44 B WAV header) to minimize data loss on sudden power-off; supports multi-session archive rotation (`a<slot>_*`) and persistent wall-clock timestamps (`seg_times.bin`).
+  - Background stability hardening: `32 KiB` SPSC ring buffer with soft overrun recovery and `10 s` checkpoint intervals to minimize NOR Flash wear and stalls.
+- **Segment Management & Deletion**
+  - Located in the **Segments** sub-page using Aeris-UI `Checkbox` cards; selecting items reveals a fixed red `Bottom` delete button and an Aeris-UI `Dialog` confirmation (dismissing keeps selections; exiting the sub-page clears them). Writes `DRR1` reclaim proofs before unlinking WAVs.
 - **Firmware Update Space Reservation (Enabled by Default)**
   - Queries live `/data` free space and reserves space for OTA firmware updates by default: calculated from Q66 `vela_ap.bin × 2.5` aligned to the device's `/data` block size and total capacity (`29.3 MB` on Q66's 128 MiB `/data`, falling back to `8.0 MB` when toggled off), with low-space warnings and graceful stop/seal before exhaustion.
 - **Crash Recovery & Anti-Brick Self-Healing**
@@ -35,9 +41,9 @@ An all-day voice recorder **Canopus** native module and **AstroBox NG** companio
   - Quarantines corrupt `config.bin`, `session.bin`, `open.tmp`, or malformed indices on boot without blocking new recordings.
 - **Sleep Auto-Pause (Experimental)**
   - Located in the **Advanced** sub-page; pauses capture automatically while the firmware reports sleeping and resumes in the same session on wake (off by default).
-- **Two-Phase Verified Sync & Optional Auto-Free**
-  - Located in **Sync Settings**; the AstroBox NG v4 plugin verifies hashes and commits atomically to `/data/persist` before sending `COMMIT` to the band, supporting >32-segment batched sync, oldest-first resume, and full WAV export.
-  - Retains watch recordings by default; when **AutoFree** is enabled, each reclamation writes and verifies a `DRR1` proof before deleting the source segment.
+- **Two-Phase Verified Sync & Auto-Free (Enabled by Default)**
+  - Located in **Sync Settings** with both **Export** and **AutoFree** enabled by default; the AstroBox NG v4 plugin (synced with AstroBox's zh-Hans / zh-Hant / en language) verifies hashes and commits atomically to `/data/persist` before sending `COMMIT` to the band, supporting >32-segment batched sync, oldest-first resume, and full WAV export.
+  - When **AutoFree** is enabled, each reclamation writes and verifies a `DRR1` proof before deleting the source segment.
   - Production builds stay **fail-closed** until an upstream verifiable peer identity & encryption contract is available.
 - **Aeris-UI Band 11 Design & System-Synced `i18n`**
   - Built with Aeris-UI Band 11 conventions: curved ArcClock header with scroll-shrinking title, Jump Card sub-page navigation, curved bottom-edge Record/Stop button, and native edge swipe-back.
