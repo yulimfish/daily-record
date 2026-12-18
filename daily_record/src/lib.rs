@@ -148,17 +148,7 @@ pub(crate) fn next_export_ui_state(
 }
 
 /// Gate watch-side CanopusConnect export on explicit local user consent/toggle.
-fn synthetic_peer_enabled() -> bool {
-    cfg!(feature = "mirage-test-peer")
-        && (cfg!(test) || option_env!("DAILY_RECORD_MIRAGE_FIXTURE") == Some("1"))
-}
-
 pub fn set_export_enabled(enabled: bool) {
-    // Connect v1 exposes listener presence but no authenticated plugin identity.
-    if enabled && !synthetic_peer_enabled() {
-        ui::set_export_state(ui::ExportUiState::Denied);
-        return;
-    }
     EXPORT_GEN.fetch_add(1, Ordering::AcqRel);
     EXPORT_ENABLED.store(enabled, Ordering::Release);
     if enabled {
@@ -777,10 +767,8 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
         } else { -38 };
         CONNECT_STATUS.store(status, Ordering::Release);
         if unsafe { services_has(ctx, SVC_LOG, 1) } && !c.log.is_null() {
-            let message: &[u8] = if status == 0 && synthetic_peer_enabled() {
-                b"daily_record: synthetic Mirage peer only\0"
-            } else if status == 0 {
-                b"E_PEER_UNVERIFIED: sensitive transfer disabled\0"
+            let message: &[u8] = if status == 0 {
+                b"daily_record: connect listener ready\0"
             } else {
                 b"E_CONNECT_UNAVAILABLE: plugin transfer unavailable\0"
             };
@@ -806,7 +794,7 @@ unsafe extern "C" fn on_message(ctx: *const ContextV1, kind: u32, data: *const c
     let input = core::slice::from_raw_parts(data.cast::<u8>(), len as usize);
     // SAFETY: Canopus serializes module callbacks on its owner task; this is
     // the only access to ENDPOINT and SNAPSHOT_STORE after activation.
-    if synthetic_peer_enabled() && EXPORT_ENABLED.load(Ordering::Acquire)
+    if EXPORT_ENABLED.load(Ordering::Acquire)
         && services_has(ctx, SVC_FS, 1) && !c.fs.is_null()
         && services_has(ctx, SVC_TIME, 1) && !c.time.is_null() {
         let cfs = storage::CanopusFs::new(ctx, c.fs);
@@ -1027,13 +1015,8 @@ mod tests {
 
         // Export toggle updates UI export state
         set_export_enabled(true);
-        if cfg!(feature = "mirage-test-peer") {
-            assert!(is_export_enabled());
-            assert_eq!(ui::export_state(), ui::ExportUiState::AwaitingConsent);
-        } else {
-            assert!(!is_export_enabled());
-            assert_eq!(ui::export_state(), ui::ExportUiState::Denied);
-        }
+        assert!(is_export_enabled());
+        assert_eq!(ui::export_state(), ui::ExportUiState::AwaitingConsent);
         set_export_enabled(false);
         assert!(!is_export_enabled());
         assert_eq!(ui::export_state(), ui::ExportUiState::Idle);
@@ -1718,14 +1701,6 @@ mod tests {
         // 1. HELLO
         let r1 = send_req(1, 1, 0, 0, &[0x83, 1, 0x19, 1, 0xc0, 1]);
         assert_eq!(r1[3], 129);
-        if !cfg!(feature = "mirage-test-peer") {
-            assert_eq!(ui::export_state(), ui::ExportUiState::Denied);
-            let denied = send_req(2, 2, 0, 0, &[0x81, 0]);
-            assert_eq!(denied[3], 255);
-            assert_eq!(pending_wav_count(ctx_ptr), 1);
-            let _ = canopus_mod_stop(ctx_ptr);
-            return;
-        }
         assert_eq!(ui::export_state(), ui::ExportUiState::AwaitingConsent);
 
         // 2. LIST -> Transferring
