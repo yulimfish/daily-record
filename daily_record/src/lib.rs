@@ -352,6 +352,49 @@ pub fn pending_wav_count(ctx: *const ContextV1) -> u32 {
     0
 }
 
+/// Lists sealed `.wav` segments pending on disk into `out` (up to `out.len()`).
+pub fn list_sealed_segments(ctx: *const ContextV1, out: &mut [storage::SegmentItem]) -> usize {
+    if ctx.is_null() || out.is_empty() {
+        return 0;
+    }
+    if let Some(c) = context(ctx) {
+        if unsafe { services_has(ctx, SVC_FS, 1) } && !c.fs.is_null() {
+            let cfs = storage::CanopusFs::new(ctx, c.fs);
+            return storage::list_sealed_segments(&cfs, out);
+        }
+    }
+    0
+}
+
+/// Deletes the specified sealed `.wav` segments safely (writes DRI2 reclaim receipt,
+/// removes WAV, cleans empty archive slots, and invalidates cached transfer snapshots).
+/// Returns the number of segments successfully deleted.
+pub fn delete_sealed_segments(ctx: *const ContextV1, items: &[storage::SegmentItem]) -> usize {
+    if ctx.is_null() || items.is_empty() {
+        return 0;
+    }
+    let Some(c) = context(ctx) else {
+        return 0;
+    };
+    if !unsafe { services_has(ctx, SVC_FS, 1) } || c.fs.is_null() {
+        return 0;
+    }
+    let cfs = storage::CanopusFs::new(ctx, c.fs);
+    let mut deleted = 0usize;
+    for item in items {
+        if storage::delete_sealed_segment(&cfs, item).is_ok() {
+            deleted += 1;
+        }
+    }
+    if deleted > 0 && CALLBACK_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        unsafe {
+            (*core::ptr::addr_of_mut!(SNAPSHOT_STORE)).clear();
+        }
+        CALLBACK_BUSY.store(false, Ordering::Release);
+    }
+    deleted
+}
+
 /// Generates a unique 16-byte session ID from `realtime_ms` (8B) + `monotonic_ms` (4B) + `SESSION_SEQ` (4B).
 pub fn next_session_id(ctx: *const ContextV1) -> [u8; 16] {
     let epoch_ms = current_epoch_ms(ctx);

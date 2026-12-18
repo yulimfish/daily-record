@@ -161,6 +161,19 @@ index ed8d32c..8ad9cbe 100644
                  card,
                  band::TEXT_INSET,
                  top + band::CONTROL_SIZE + band::GAP,
+diff --git a/crates/aeris-ui/src/device/checkbox.rs b/crates/aeris-ui/src/device/checkbox.rs
+index 990732b..9d00682 100644
+--- a/crates/aeris-ui/src/device/checkbox.rs
++++ b/crates/aeris-ui/src/device/checkbox.rs
+@@ -295,7 +295,7 @@ impl Checkbox {
+             }
+             lv::inspect_name(root, c"AerisUI.Checkbox");
+             cards::apply_dimming(root, options.dimmed);
+-            labels.mount(root, band::TEXT_INSET, y + size + band::GAP, 140);
++            labels.mount_centered(root, band::TEXT_INSET, y + size + band::GAP, 140);
+ 
+             let background = lv::background(root, size, size, 0xFFFFFF, INDICATOR_RADIUS);
+             if background.is_null() {
 diff --git a/crates/aeris-ui/src/device/lv.rs b/crates/aeris-ui/src/device/lv.rs
 index eeb2179..57cd099 100644
 --- a/crates/aeris-ui/src/device/lv.rs

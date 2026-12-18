@@ -431,9 +431,9 @@ pub fn auto_free_toggle_label(enabled: bool) -> &'static str {
 mod device_ui {
     use super::*;
     use aeris_ui::device::{
-        assets, cards,
+        assets, cards, checkbox, dialog,
         lv::{self, Font, Obj},
-        page,
+        page, round_button,
         router::firmware_back,
     };
     use aeris_ui::geometry::Rect;
@@ -457,6 +457,8 @@ mod device_ui {
     const PAGE_SYNC: usize = 1;
     const PAGE_ADVANCED: usize = 2;
     const PAGE_ABOUT: usize = 3;
+    const PAGE_SEGMENTS: usize = 4;
+    const MAX_SEG_ITEMS: usize = 16;
     const PAGE_NAME: &[u8] = b"daily_record_main\0";
     const REFRESH_PERIOD_MS: u32 = 100;
 
@@ -465,6 +467,14 @@ mod device_ui {
     static APP_PUBLISHED: AtomicBool = AtomicBool::new(false);
     static ASSETS_READY: AtomicBool = AtomicBool::new(false);
     static PENDING_NAV_PAGE: AtomicU32 = AtomicU32::new(0);
+    // 0 = none, 1 = open dialog, 2 = cancel dialog (keep selection), 3 = confirm delete
+    static PENDING_DIALOG_ACTION: AtomicU32 = AtomicU32::new(0);
+    static mut SEG_ITEMS: [crate::storage::SegmentItem; MAX_SEG_ITEMS] =
+        [crate::storage::SegmentItem::empty(); MAX_SEG_ITEMS];
+    static mut SEG_COUNT: usize = 0;
+    static mut SEG_SELECTED: [bool; MAX_SEG_ITEMS] = [false; MAX_SEG_ITEMS];
+    static mut SEG_CHECKS: [Option<checkbox::Checkbox>; MAX_SEG_ITEMS] =
+        [const { None }; MAX_SEG_ITEMS];
 
     static mut PAGE_DESCRIPTOR: core::mem::MaybeUninit<firmware_page_descriptor> =
         core::mem::MaybeUninit::uninit();
@@ -496,6 +506,22 @@ mod device_ui {
         (
             "band11-switch-thumb.bin",
             include_bytes!("assets/band11-switch-thumb.bin.lz4"),
+        ),
+        (
+            "checkbox-minus.bin",
+            include_bytes!("assets/checkbox-minus.bin.lz4"),
+        ),
+        (
+            "checkbox-check.bin",
+            include_bytes!("assets/checkbox-check.bin.lz4"),
+        ),
+        (
+            "round-back-edge.bin",
+            include_bytes!("assets/round-back-edge.bin.lz4"),
+        ),
+        (
+            "round-top-glass-neutral-v2.bin",
+            include_bytes!("assets/round-top-glass-neutral.bin.lz4"),
         ),
     ];
     const DISABLED_BTN_COLOR: u32 = 0x2C2C2E;
@@ -583,6 +609,11 @@ mod device_ui {
         // About sub-page handles
         about_scroll: Obj,
         about_header: Option<CompactHeader>,
+        // Segments sub-page handles
+        seg_scroll: Obj,
+        seg_header: Option<CompactHeader>,
+        seg_footer: Obj,
+        seg_dialog: Obj,
     }
 
     static mut UI: UiHandles = UiHandles {
@@ -622,6 +653,10 @@ mod device_ui {
         ota_switch: None,
         about_scroll: core::ptr::null_mut(),
         about_header: None,
+        seg_scroll: core::ptr::null_mut(),
+        seg_header: None,
+        seg_footer: core::ptr::null_mut(),
+        seg_dialog: core::ptr::null_mut(),
     };
 
     pub fn set_context(ctx: *const ContextV1) {
@@ -829,6 +864,39 @@ mod device_ui {
         ui.ota_switch = None;
         ui.about_scroll = core::ptr::null_mut();
         ui.about_header = None;
+        ui.seg_scroll = core::ptr::null_mut();
+        ui.seg_header = None;
+        ui.seg_footer = core::ptr::null_mut();
+        ui.seg_dialog = core::ptr::null_mut();
+        unsafe {
+            for slot in (*core::ptr::addr_of_mut!(SEG_CHECKS)).iter_mut() {
+                *slot = None;
+            }
+        }
+    }
+
+    fn clear_segment_selection() {
+        unsafe {
+            SEG_COUNT = 0;
+            *core::ptr::addr_of_mut!(SEG_SELECTED) = [false; MAX_SEG_ITEMS];
+            for slot in (*core::ptr::addr_of_mut!(SEG_CHECKS)).iter_mut() {
+                *slot = None;
+            }
+        }
+    }
+
+    fn selected_segment_count() -> usize {
+        unsafe {
+            let count = SEG_COUNT.min(MAX_SEG_ITEMS);
+            SEG_SELECTED[..count].iter().filter(|&&v| v).count()
+        }
+    }
+
+    unsafe fn update_seg_footer(ui: &UiHandles) {
+        if !ui.seg_footer.is_null() {
+            let has_sel = selected_segment_count() > 0;
+            lvx_set_hidden(ui.seg_footer, u32::from(!has_sel));
+        }
     }
 
     extern "C" fn refresh_timer(_timer: *mut c_void) {
@@ -840,6 +908,18 @@ mod device_ui {
                 aeris_ui::device::anim::stop();
                 lvx_object_delete(stale);
             }
+        }
+        let dlg_action = PENDING_DIALOG_ACTION.swap(0, Ordering::AcqRel);
+        if dlg_action != 0 && ui.active && ui.active_subpage == PAGE_SEGMENTS as u8 {
+            unsafe {
+                match dlg_action {
+                    1 => open_seg_delete_dialog(),
+                    2 => close_seg_delete_dialog(), // Keep selection intact!
+                    3 => confirm_seg_delete_and_refresh(),
+                    _ => {}
+                }
+            }
+            return;
         }
         let nav = PENDING_NAV_PAGE.swap(0, Ordering::AcqRel);
         if nav != 0 {
@@ -880,6 +960,7 @@ mod device_ui {
             PAGE_SYNC => create_sync_page(layer),
             PAGE_ADVANCED => create_advanced_page(layer),
             PAGE_ABOUT => create_about_page(layer),
+            PAGE_SEGMENTS => create_segments_page(layer),
             _ => -1,
         };
         if rc != 0 {
@@ -909,6 +990,10 @@ mod device_ui {
         PENDING_NAV_PAGE.store(PAGE_ABOUT as u32, Ordering::Release);
     }
 
+    extern "C" fn on_open_segments(_event: *mut c_void) {
+        PENDING_NAV_PAGE.store(PAGE_SEGMENTS as u32, Ordering::Release);
+    }
+
     extern "C" fn page_on_back(
         _page: *mut firmware_page_descriptor,
         payload: *const u8,
@@ -917,13 +1002,24 @@ mod device_ui {
             return 0;
         }
         let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
+        if ui.active && ui.active_subpage == PAGE_SEGMENTS as u8 && !ui.seg_dialog.is_null() {
+            // Back inside delete confirmation dialog: close dialog ONLY, keep selections!
+            PENDING_DIALOG_ACTION.store(0, Ordering::Release);
+            unsafe { close_seg_delete_dialog() };
+            return 1;
+        }
         if ui.active && ui.active_subpage != 0 {
             PENDING_NAV_PAGE.store(0, Ordering::Release);
+            PENDING_DIALOG_ACTION.store(0, Ordering::Release);
             unsafe { aeris_ui::device::anim::settle() };
+            let was_segments = ui.active_subpage == PAGE_SEGMENTS as u8;
             let layer = ui.subpage_layer;
             ui.subpage_layer = core::ptr::null_mut();
             ui.active_subpage = 0;
             clear_subpage_handles(ui);
+            if was_segments {
+                clear_segment_selection();
+            }
             if !layer.is_null() {
                 unsafe { lvx_set_hidden(layer, 1) };
                 ui.stale_subpage = layer;
@@ -1282,6 +1378,354 @@ mod device_ui {
             let scroll_y = unsafe { lvx_object_scroll_y(ui.about_scroll) };
             header.update_scroll(scroll_y);
         }
+    }
+
+    extern "C" fn on_scroll_segments(_event: *mut c_void) {
+        let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
+        if let (Some(header), false) = (&ui.seg_header, ui.seg_scroll.is_null()) {
+            let scroll_y = unsafe { lvx_object_scroll_y(ui.seg_scroll) };
+            header.update_scroll(scroll_y);
+        }
+    }
+
+    extern "C" fn on_seg_checkbox_click(event: *mut c_void) {
+        if event.is_null() {
+            return;
+        }
+        let idx = unsafe { canopus_target_private::lvx_event_get_user_data(event) as usize };
+        let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
+        if !ui.active || ui.active_subpage != PAGE_SEGMENTS as u8 || !ui.seg_dialog.is_null() {
+            return;
+        }
+        unsafe {
+            if idx >= SEG_COUNT.min(MAX_SEG_ITEMS) {
+                return;
+            }
+            let next = !SEG_SELECTED[idx];
+            SEG_SELECTED[idx] = next;
+            if let Some(ref mut cb) = SEG_CHECKS[idx] {
+                cb.set_state(if next {
+                    checkbox::State::Checked
+                } else {
+                    checkbox::State::Unchecked
+                });
+            }
+            update_seg_footer(ui);
+        }
+    }
+
+    extern "C" fn on_seg_delete_btn_click(_event: *mut c_void) {
+        if selected_segment_count() > 0 {
+            PENDING_DIALOG_ACTION.store(1, Ordering::Release);
+        }
+    }
+
+    extern "C" fn on_seg_dialog_cancel(_event: *mut c_void) {
+        PENDING_DIALOG_ACTION.store(2, Ordering::Release);
+    }
+
+    extern "C" fn on_seg_dialog_confirm(_event: *mut c_void) {
+        PENDING_DIALOG_ACTION.store(3, Ordering::Release);
+    }
+
+    unsafe fn format_segment_card_text<'a>(
+        item: &crate::storage::SegmentItem,
+        title_buf: &'a mut [u8; 40],
+        sub_buf: &'a mut [u8; 40],
+    ) -> (&'a str, &'a str) {
+        let mut tw = BufWriter::new(title_buf);
+        if item.start_ms >= 1_577_836_800_000 {
+            let secs = (item.start_ms / 1000).wrapping_add(8 * 3600);
+            let day_secs = (secs % 86_400) as u32;
+            let h = day_secs / 3600;
+            let m = (day_secs % 3600) / 60;
+            let s = day_secs % 60;
+            let _ = write!(tw, "{:02}:{:02}:{:02}", h, m, s);
+        } else if item.archive_slot > 0 {
+            let _ = write!(tw, "A{}-#{}", item.archive_slot, item.seg_ordinal);
+        } else {
+            let _ = write!(tw, "#{}", item.seg_ordinal);
+        }
+        let title = tw.finish_cstr();
+
+        let mut sw = BufWriter::new(sub_buf);
+        let dur_s = (item.duration_ms + 500) / 1000;
+        let kb = (item.bytes + 512) / 1024;
+        if dur_s >= 60 {
+            let _ = write!(sw, "{}m{:02}s | {}KB", dur_s / 60, dur_s % 60, kb);
+        } else {
+            let _ = write!(sw, "{}s | {}KB", dur_s, kb);
+        }
+        let sub = sw.finish_cstr();
+        (title, sub)
+    }
+
+    /// Creates a floating Band 11 Bottom red Delete button matching Home's Start/Stop style.
+    unsafe fn create_bottom_trash_button(
+        parent: Obj,
+        bounds_w: i32,
+        bounds_h: i32,
+        cb: LvxEventCallback,
+    ) -> Obj {
+        let mut face_path_buf = [0u8; 96];
+        let face_path_ready = build_asset_path(ROUND_BOTTOM_ASSET_NAME, &mut face_path_buf);
+        let red = Color::Error.resolve();
+
+        let footer = lv::background(parent, bounds_w, FOOTER_HEIGHT, Color::Background.resolve(), 0);
+        if footer.is_null() {
+            return core::ptr::null_mut();
+        }
+        style_box(footer, bounds_w, FOOTER_HEIGHT, 0, 0, 0);
+        lvx_object_align(footer, 1, 0, bounds_h - FOOTER_HEIGHT);
+        lvx_object_clear_flag(footer, lv::CLICKABLE | lv::SCROLLABLE);
+
+        let btn = lv::background(footer, FOOTER_BTN_W, FOOTER_BTN_H, 0, 0);
+        if !btn.is_null() {
+            let mut btn_face = core::ptr::null_mut();
+            if face_path_ready {
+                btn_face = lvx_image_create(btn);
+                if !btn_face.is_null() {
+                    lvx_image_set_src(btn_face, face_path_buf.as_ptr().cast());
+                    lvx_object_align(btn_face, 1, 0, 0);
+                    lvx_object_clear_flag(btn_face, lv::CLICKABLE | lv::SCROLLABLE);
+                    lv::style(btn_face, 69, red);
+                    lv::style(btn_face, 70, 255);
+                }
+            }
+            if btn_face.is_null() {
+                style_box(btn, FOOTER_BTN_W, FOOTER_BTN_H, red, 255, 39);
+            } else {
+                style_box(btn, FOOTER_BTN_W, FOOTER_BTN_H, 0, 0, 0);
+            }
+            lvx_object_align(btn, 1, (bounds_w - FOOTER_BTN_W) / 2, 4);
+            lvx_object_clear_flag(btn, lv::SCROLLABLE);
+            lvx_object_add_flag(btn, lv::CLICKABLE);
+            lv::bind(btn, cb, 0);
+
+            // Crisp white trash-can icon centered on the red bottom pill.
+            let cx = FOOTER_BTN_W / 2;
+            let cy = FOOTER_BTN_H / 2 - 2;
+            let handle = lv::background(btn, 10, 4, 0xFFFFFF, 2);
+            if !handle.is_null() {
+                style_box(handle, 10, 4, 0xFFFFFF, 255, 2);
+                lvx_object_align(handle, 1, cx - 5, cy - 14);
+                lvx_object_clear_flag(handle, lv::CLICKABLE | lv::SCROLLABLE);
+            }
+            let lid = lv::background(btn, 26, 4, 0xFFFFFF, 2);
+            if !lid.is_null() {
+                style_box(lid, 26, 4, 0xFFFFFF, 255, 2);
+                lvx_object_align(lid, 1, cx - 13, cy - 10);
+                lvx_object_clear_flag(lid, lv::CLICKABLE | lv::SCROLLABLE);
+            }
+            let body = lv::background(btn, 22, 19, 0xFFFFFF, 4);
+            if !body.is_null() {
+                style_box(body, 22, 19, 0xFFFFFF, 255, 4);
+                lvx_object_align(body, 1, cx - 11, cy - 4);
+                lvx_object_clear_flag(body, lv::CLICKABLE | lv::SCROLLABLE);
+                for sx in [5, 14] {
+                    let slot = lv::background(body, 3, 11, red, 1);
+                    if !slot.is_null() {
+                        style_box(slot, 3, 11, red, 255, 1);
+                        lvx_object_align(slot, 1, sx, 4);
+                        lvx_object_clear_flag(slot, lv::CLICKABLE | lv::SCROLLABLE);
+                    }
+                }
+            }
+        }
+        footer
+    }
+
+    unsafe fn close_seg_delete_dialog() {
+        let ui = &mut *core::ptr::addr_of_mut!(UI);
+        if !ui.seg_dialog.is_null() {
+            let dlg = ui.seg_dialog;
+            ui.seg_dialog = core::ptr::null_mut();
+            aeris_ui::device::anim::settle();
+            lvx_set_hidden(dlg, 1);
+            lvx_object_delete(dlg);
+        }
+    }
+
+    unsafe fn open_seg_delete_dialog() {
+        let ui = &mut *core::ptr::addr_of_mut!(UI);
+        if ui.subpage_layer.is_null() || !ui.seg_dialog.is_null() {
+            return;
+        }
+        let count = selected_segment_count();
+        if count == 0 {
+            return;
+        }
+        let viewport = aeris_ui::device::display_profile().viewport;
+        let bounds = viewport.bounds();
+        let Some(layers) = dialog::layers(ui.subpage_layer, bounds.w, bounds.h) else {
+            return;
+        };
+        style_box(layers.surface, bounds.w, bounds.h, 0x000000, 250, (bounds.w / 2) as u32);
+        lvx_object_align(layers.surface, 1, 0, 0);
+
+        let content = layers.content;
+        // Official AerisUI top Back round button matching dialog::confirmation.
+        let _back = round_button::create(
+            content,
+            Rect::new(0, 4, bounds.w, 78),
+            round_button::Icon::Back,
+            round_button::Options {
+                position: round_button::Position::Top,
+                status: round_button::Status::Neutral,
+                ..Default::default()
+            },
+            Some(on_seg_dialog_cancel),
+            0,
+        );
+
+        let strings = crate::i18n::strings();
+        let title_lbl = cards::text_font(
+            content,
+            strings.del_dialog_title,
+            24,
+            174,
+            bounds.w - 48,
+            30,
+            Color::Error.resolve(),
+            Font::Medium24,
+            24,
+        );
+        if !title_lbl.is_null() {
+            lvx_label_set_text_align_center(title_lbl);
+        }
+
+        let mut msg_buf = [0u8; 80];
+        let mut mw = BufWriter::new(&mut msg_buf);
+        let _ = write!(
+            mw,
+            "{}{}{}",
+            strings.del_dialog_msg_prefix, count, strings.del_dialog_msg_suffix
+        );
+        let msg = mw.finish_cstr();
+        let msg_lbl = cards::text_font(
+            content,
+            msg,
+            22,
+            218,
+            bounds.w - 44,
+            84,
+            Color::PrimaryText.resolve(),
+            Font::Small24,
+            20,
+        );
+        if !msg_lbl.is_null() {
+            lvx_label_set_long_mode(msg_lbl, 0);
+            lvx_label_set_text_align_center(msg_lbl);
+        }
+
+        // Red Delete Bottom button matching Home's Start/Stop button style.
+        let _del_footer = create_bottom_trash_button(
+            content,
+            bounds.w,
+            bounds.h,
+            on_seg_dialog_confirm,
+        );
+
+        lvx_set_hidden(layers.surface, 0);
+        ui.seg_dialog = layers.surface;
+    }
+
+    unsafe fn confirm_seg_delete_and_refresh() {
+        close_seg_delete_dialog();
+        let ctx = CONTEXT.load(Ordering::Acquire);
+        let mut to_delete = [crate::storage::SegmentItem::empty(); MAX_SEG_ITEMS];
+        let mut n = 0usize;
+        let count = SEG_COUNT.min(MAX_SEG_ITEMS);
+        for i in 0..count {
+            if SEG_SELECTED[i] {
+                to_delete[n] = SEG_ITEMS[i];
+                n += 1;
+            }
+        }
+        if n > 0 {
+            crate::delete_sealed_segments(ctx, &to_delete[..n]);
+        }
+        clear_segment_selection();
+        let ui = &mut *core::ptr::addr_of_mut!(UI);
+        if ui.active && ui.active_subpage == PAGE_SEGMENTS as u8 && !ui.subpage_layer.is_null() {
+            let layer = ui.subpage_layer;
+            ui.subpage_layer = core::ptr::null_mut();
+            ui.active_subpage = 0;
+            clear_subpage_handles(ui);
+            lvx_set_hidden(layer, 1);
+            ui.stale_subpage = layer;
+            // Re-open refreshed Segments list right away.
+            open_subpage(PAGE_SEGMENTS);
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn create_segments_page(root: Obj) -> i32 {
+        let strings = crate::i18n::strings();
+        let Some((scroll, viewport, header, inset, card_width)) =
+            create_subpage_shell(root, strings.jump_segments_title, on_scroll_segments)
+        else {
+            return -1;
+        };
+        let bounds = viewport.bounds();
+        let ctx = CONTEXT.load(Ordering::Acquire);
+        clear_segment_selection();
+        let count = crate::list_sealed_segments(ctx, &mut *core::ptr::addr_of_mut!(SEG_ITEMS));
+        SEG_COUNT = count;
+
+        let mut y = 4;
+        if count == 0 {
+            let h = create_info_card_font(
+                scroll,
+                inset,
+                y,
+                card_width,
+                viewport,
+                strings.segments_empty,
+                "",
+                20,
+            );
+            y += h + 8;
+        } else {
+            let options = cards::CardOptions {
+                show_subtitle: true,
+                dimmed: false,
+            };
+            for i in 0..count {
+                let mut tb = [0u8; 40];
+                let mut sb = [0u8; 40];
+                let (title, sub) = format_segment_card_text(&SEG_ITEMS[i], &mut tb, &mut sb);
+                let cb_h = cards::toggle_height(card_width, title, sub, options);
+                let cb = checkbox::Checkbox::create_with_options(
+                    scroll,
+                    Rect::new(inset, y, card_width, cb_h),
+                    title,
+                    sub,
+                    checkbox::State::Unchecked,
+                    options,
+                );
+                if let Some(c) = cb {
+                    let cb_root = c.root();
+                    lvx_object_add_flag(cb_root, lv::CLICKABLE);
+                    lv::bind(cb_root, on_seg_checkbox_click, i);
+                    SEG_CHECKS[i] = Some(c);
+                    y += cb_h + 8;
+                }
+            }
+        }
+        create_bottom_spacer(scroll, inset, y, card_width, FOOTER_HEIGHT + 12);
+
+        let seg_footer = create_bottom_trash_button(root, bounds.w, bounds.h, on_seg_delete_btn_click);
+        if !seg_footer.is_null() {
+            lvx_set_hidden(seg_footer, 1); // Hidden until at least 1 segment is selected.
+        }
+
+        let ui = &mut *core::ptr::addr_of_mut!(UI);
+        ui.seg_scroll = scroll;
+        ui.seg_header = header;
+        ui.seg_footer = seg_footer;
+        ui.seg_dialog = core::ptr::null_mut();
+        0
     }
 
     #[inline(never)]
@@ -1708,6 +2152,18 @@ mod device_ui {
             );
             y += sync_h + 8;
 
+            let (seg_h, _) = create_jump_card(
+                scroll,
+                inset,
+                y,
+                card_width,
+                strings.jump_segments_title,
+                strings.jump_segments_sub,
+                cards::JumpIndicator::Chevron,
+                on_open_segments,
+            );
+            y += seg_h + 8;
+
             let (adv_h, _) = create_jump_card(
                 scroll,
                 inset,
@@ -1855,6 +2311,7 @@ mod device_ui {
 
     extern "C" fn page_on_pause(_page: *mut firmware_page_descriptor) -> i32 {
         PENDING_NAV_PAGE.store(0, Ordering::Release);
+        PENDING_DIALOG_ACTION.store(0, Ordering::Release);
         unsafe { aeris_ui::device::anim::stop() };
         let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
         ui.interactive = false;
@@ -1863,7 +2320,9 @@ mod device_ui {
 
     extern "C" fn page_on_destroy(_page: *mut firmware_page_descriptor) -> i32 {
         PENDING_NAV_PAGE.store(0, Ordering::Release);
+        PENDING_DIALOG_ACTION.store(0, Ordering::Release);
         unsafe { aeris_ui::device::anim::stop() };
+        clear_segment_selection();
         let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) };
         if !ui.timer.is_null() {
             unsafe { lvx_timer_delete(ui.timer) };

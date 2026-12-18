@@ -1079,6 +1079,144 @@ pub fn recover_pending_session<F: FsOps>(fs: &F) -> Result<StartupRecovery, Stor
     Ok(outcome)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentItem {
+    pub archive_slot: u32,
+    pub index_seq: u64,
+    pub seg_ordinal: u32,
+    pub session: [u8; 16],
+    pub sha256: [u8; 32],
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub bytes: u64,
+}
+
+impl SegmentItem {
+    pub const fn empty() -> Self {
+        Self {
+            archive_slot: 0,
+            index_seq: 0,
+            seg_ordinal: 0,
+            session: [0; 16],
+            sha256: [0; 32],
+            start_ms: 0,
+            duration_ms: 0,
+            bytes: 0,
+        }
+    }
+}
+
+/// Lists sealed `.wav` segments (oldest archive slot first, then active session)
+/// up to `out.len()`. Uses bounded stack buffers with zero dynamic growth.
+pub fn list_sealed_segments<F: FsOps>(fs: &F, out: &mut [SegmentItem]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut slot = 0u32;
+    while let Ok(Some(next)) = try_next_archive_slot_after(fs, slot) {
+        slot = next;
+        let cur_slot = next;
+        let slot_start = count;
+        let _ = scan_session_records(fs, cur_slot, false, |session, index_seq, ordinal, rec| {
+            if count >= out.len() {
+                return false;
+            }
+            let Ok(seg_ordinal) = u32::try_from(ordinal) else {
+                return true;
+            };
+            let rate = u64::from(rec.sample_rate.max(1));
+            out[count] = SegmentItem {
+                archive_slot: cur_slot,
+                index_seq,
+                seg_ordinal,
+                session,
+                sha256: rec.sha256,
+                start_ms: 0,
+                duration_ms: rec.frames.saturating_mul(1000) / rate,
+                bytes: rec.bytes,
+            };
+            count += 1;
+            count < out.len()
+        });
+        if count > slot_start {
+            let mut targets = [(0u64, 0u64); 16];
+            let batch = (count - slot_start).min(targets.len());
+            for i in 0..batch {
+                targets[i].0 = u64::from(out[slot_start + i].seg_ordinal);
+            }
+            if load_segment_times(fs, cur_slot, &mut targets[..batch]).is_ok() {
+                for i in 0..batch {
+                    out[slot_start + i].start_ms = targets[i].1;
+                }
+            }
+        }
+        if count >= out.len() {
+            return count;
+        }
+    }
+    let slot_start = count;
+    let _ = scan_session_records(fs, 0, false, |session, index_seq, ordinal, rec| {
+        if count >= out.len() {
+            return false;
+        }
+        let Ok(seg_ordinal) = u32::try_from(ordinal) else {
+            return true;
+        };
+        let rate = u64::from(rec.sample_rate.max(1));
+        out[count] = SegmentItem {
+            archive_slot: 0,
+            index_seq,
+            seg_ordinal,
+            session,
+            sha256: rec.sha256,
+            start_ms: 0,
+            duration_ms: rec.frames.saturating_mul(1000) / rate,
+            bytes: rec.bytes,
+        };
+        count += 1;
+        count < out.len()
+    });
+    if count > slot_start {
+        let mut targets = [(0u64, 0u64); 16];
+        let batch = (count - slot_start).min(targets.len());
+        for i in 0..batch {
+            targets[i].0 = u64::from(out[slot_start + i].seg_ordinal);
+        }
+        if load_segment_times(fs, 0, &mut targets[..batch]).is_ok() {
+            for i in 0..batch {
+                out[slot_start + i].start_ms = targets[i].1;
+            }
+        }
+    }
+    count
+}
+
+/// Safely deletes a sealed `.wav` segment by recording a reclaim receipt in `DRI2`
+/// before unlinking the WAV file, and cleaning up empty archive slots.
+pub fn delete_sealed_segment<F: FsOps>(fs: &F, item: &SegmentItem) -> Result<(), ()> {
+    if item.seg_ordinal == 0 || item.index_seq == 0 {
+        return Err(());
+    }
+    mark_reclaimed(fs, item.archive_slot, item.index_seq, &item.session, &item.sha256)?;
+    let mut active_wav = [0u8; 24];
+    let mut archive_wav = [0u8; 32];
+    let wav_path: &[u8] = if item.archive_slot == 0 {
+        let n = format_segment_name(item.seg_ordinal, &mut active_wav);
+        &active_wav[..n]
+    } else {
+        let n = format_archive_segment_name(item.archive_slot, item.seg_ordinal, &mut archive_wav);
+        &archive_wav[..n]
+    };
+    if fs.exists(wav_path) {
+        fs.remove(wav_path)?;
+    }
+    if item.archive_slot > 0 {
+        cleanup_archive_slot_if_empty(fs, item.archive_slot);
+    }
+    Ok(())
+}
+
 /// Counts all sealed `.wav` files pending sync across both the active session and all archived slots.
 pub fn pending_wav_count<F: FsOps>(fs: &F) -> u32 {
     let mut count = 0u32;
@@ -3532,5 +3670,58 @@ mod tests {
         });
         assert!(scanned.is_ok());
         assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn list_and_delete_sealed_segments_preserves_index_and_cleans_archive() {
+        let fs = MemFs::new();
+        let make_wav = |byte: u8| {
+            let hdr = pcm16_header(16_000, 1, 16).unwrap();
+            let mut w = Vec::from(&hdr[..]);
+            w.extend(core::iter::repeat(byte).take(32));
+            w
+        };
+        // Archived slot 1 with 1 segment
+        let mut io1 = FsIndexIo::new(&fs);
+        let mut c1 = segment_index::scan(&mut io1, [1; 16], |_, _| {}).unwrap();
+        fs.files.borrow_mut().insert(String::from("1.wav"), make_wav(0x11));
+        record_sealed_segment(&fs, &mut c1, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        record_segment_time(&fs, 1, 1_700_000_001_000).unwrap();
+        rotate_previous_session(&fs).unwrap();
+
+        // Active session with 2 segments
+        let mut io2 = FsIndexIo::new(&fs);
+        let mut c2 = segment_index::scan(&mut io2, [2; 16], |_, _| {}).unwrap();
+        fs.files.borrow_mut().insert(String::from("1.wav"), make_wav(0x22));
+        record_sealed_segment(&fs, &mut c2, 1, 0, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        record_segment_time(&fs, 1, 1_700_000_002_000).unwrap();
+        fs.files.borrow_mut().insert(String::from("2.wav"), make_wav(0x33));
+        record_sealed_segment(&fs, &mut c2, 2, 16, 16, 16_000, 1, REASON_NORMAL).unwrap();
+        record_segment_time(&fs, 2, 1_700_000_003_000).unwrap();
+
+        let mut items = [SegmentItem::empty(); 8];
+        let n = list_sealed_segments(&fs, &mut items);
+        assert_eq!(n, 3);
+        assert_eq!(items[0].archive_slot, 1);
+        assert_eq!(items[0].start_ms, 1_700_000_001_000);
+        assert_eq!(items[1].archive_slot, 0);
+        assert_eq!(items[1].seg_ordinal, 1);
+        assert_eq!(items[2].archive_slot, 0);
+        assert_eq!(items[2].seg_ordinal, 2);
+
+        // Delete archived segment and first active segment
+        delete_sealed_segment(&fs, &items[0]).unwrap();
+        delete_sealed_segment(&fs, &items[1]).unwrap();
+        assert!(!fs.exists(b"a1_1.wav\0"));
+        assert!(!fs.exists(b"a1_idx_1.bin\0")); // Empty archive slot cleaned up
+        assert!(!fs.exists(b"1.wav\0"));
+        assert!(fs.exists(b"2.wav\0"));
+        assert_eq!(pending_wav_count(&fs), 1);
+
+        // Remaining active segment still passes full DRI2 scan cleanly
+        let n2 = list_sealed_segments(&fs, &mut items);
+        assert_eq!(n2, 1);
+        assert_eq!(items[0].seg_ordinal, 2);
+        assert_eq!(items[0].archive_slot, 0);
     }
 }
