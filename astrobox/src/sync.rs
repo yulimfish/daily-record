@@ -2490,4 +2490,68 @@ mod tests {
         assert!(!state2.syncing);
         assert!(state2.last_error.as_deref().unwrap().contains("Invalid PAGE cursor"));
     }
+
+    #[test]
+    fn sync_8khz_segment_end_to_end_persists_and_stitches() {
+        let stage = TempDir::new("sync-8k-stage");
+        let persist_dir = TempDir::new("sync-8k-persist");
+        let store = FsPersistStore::new(&persist_dir.0);
+
+        let mut wav = make_wav(64, 1);
+        wav[24..28].copy_from_slice(&8_000u32.to_le_bytes());
+        wav[28..32].copy_from_slice(&16_000u32.to_le_bytes());
+        let session = [0x55; 16];
+        let mut id = [0u8; 16];
+        id[0..8].copy_from_slice(&session[0..8]);
+        id[8..16].copy_from_slice(&1u64.to_be_bytes());
+        let start_ms = persist::EPOCH_2020_MS + 10_000;
+        let manifest = crate::manifest::Manifest {
+            id,
+            session,
+            seq: 1,
+            start_ms,
+            reason: 0,
+            frames: 64,
+            gaps: vec![],
+            segments: vec![crate::manifest::SegmentInfo {
+                number: 1,
+                first: 0,
+                frames: 64,
+                rate: 8_000,
+                channels: 1,
+                bytes: wav.len() as u32,
+                hash: crate::storage::sha256(&wav),
+            }],
+        };
+        let manifest_bytes = crate::manifest::encode(&manifest);
+        let manifest_hash = crate::storage::sha256(&manifest_bytes);
+        let seg = WatchSeg {
+            entry: control::Entry {
+                id,
+                session,
+                seq: 1,
+                start_ms,
+                duration_ms: 8,
+                bytes: wav.len() as u64,
+                interrupted: false,
+            },
+            manifest_bytes,
+            manifest_hash,
+            wav,
+        };
+        let mut watch = MiniWatch::new(0, false);
+        watch.segments = vec![seg];
+        watch.next_seq = 2;
+        let mut state = SyncState::new();
+        state.selected_addr = "AA:BB:CC:DD:EE:88".to_string();
+
+        drive_sync_to_completion(&mut state, &mut watch, &store, &stage.0, "AA:BB:CC:DD:EE:88", |_, _| {});
+
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.status, "Synced 1 segments");
+        let saved = store.list_segments();
+        assert_eq!(saved.len(), 1);
+        let stitched = persist::stitch_wav_segments(&[&saved[0].wav_bytes]).unwrap();
+        assert_eq!(&stitched[24..28], &8_000u32.to_le_bytes());
+    }
 }
