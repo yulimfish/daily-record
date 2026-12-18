@@ -434,7 +434,8 @@ impl SessionMeta {
         let verified_pcm_len = u64::from_le_bytes(buf[32..40].try_into().unwrap());
         let sample_rate = u32::from_le_bytes(buf[40..44].try_into().unwrap());
         let channels = u16::from_le_bytes(buf[44..46].try_into().unwrap());
-        if active_segment == 0 || sample_rate != u32::from(crate::mic::SAMPLE_RATE_HZ)
+        if active_segment == 0
+            || !matches!(sample_rate, 8_000 | 16_000)
             || channels != crate::mic::CHANNELS
             || verified_pcm_len > daily_record_core::recording::DEFAULT_SEGMENT_BUDGET_BYTES - 44 {
             return Err(());
@@ -2061,17 +2062,26 @@ pub(crate) fn scan_session_records<F: FsOps, V: FnMut([u8; 16], u64, u64, &Segme
                 sha256.copy_from_slice(&buf[59..91]);
                 let reason = buf[91];
 
-                let expected_wav_bytes = frames
+                let pcm16_wav_bytes = frames
                     .checked_mul(u64::from(channels))
                     .and_then(|v| v.checked_mul(2))
                     .and_then(|v| v.checked_add(44));
+                let adpcm2_wav_bytes = (sample_rate == crate::adpcm2::ADPCM2_RATE_HZ
+                    && channels == 1
+                    && frames % crate::adpcm2::BLOCK_SAMPLES as u64 == 0)
+                    .then(|| {
+                        (frames / crate::adpcm2::BLOCK_SAMPLES as u64)
+                            .checked_mul(crate::adpcm2::BLOCK_BYTES as u64)
+                            .and_then(|v| v.checked_add(44))
+                    })
+                    .flatten();
                 if open_gap
                     || first_frame != frame_pos
                     || frames == 0
                     || sample_rate == 0
                     || channels == 0
                     || reason > daily_record_core::segment_index::REASON_WRITE_ERROR
-                    || expected_wav_bytes != Some(bytes)
+                    || (pcm16_wav_bytes != Some(bytes) && adpcm2_wav_bytes != Some(bytes))
                     || bytes > u64::from(u32::MAX)
                 {
                     return Err(IndexError::Corrupt);
@@ -2355,7 +2365,7 @@ mod tests {
 
     #[test]
     fn recovery_rejects_impossible_checkpoints_before_creating_wav() {
-        for (sample_rate, channels, verified_pcm_len) in [(8000, 1, 4), (16000, 2, 4), (16000, 1, 262102)] {
+        for (sample_rate, channels, verified_pcm_len) in [(12000, 1, 4), (16000, 2, 4), (16000, 1, 262102)] {
             let fs = MemFs::new();
             checkpoint_session(&fs, &SessionMeta {
                 session_id: [8; 16], active_segment: 1, first_frame: 0,
@@ -3486,5 +3496,41 @@ mod tests {
         assert_eq!(pending_wav_count(&fs), 2);
         assert_eq!(next_archive_slot_after(&fs, 0), Some(2));
         assert_eq!(next_archive_slot_after(&fs, 2), Some(3));
+    }
+
+    #[test]
+    fn adpcm2_and_8k_session_meta_and_dri2_index_roundtrip() {
+        let fs = MemFs::new();
+        for sr in [8_000u32, 16_000u32] {
+            let meta = SessionMeta {
+                session_id: [0xAB; 16],
+                active_segment: 1,
+                first_frame: 0,
+                verified_pcm_len: 136,
+                sample_rate: sr,
+                channels: 1,
+            };
+            assert_eq!(SessionMeta::decode(&meta.encode()).unwrap(), meta);
+        }
+
+        // Write a 2-block 0x5A32 ADPCM2 WAV (512 samples @ 8kHz = 64ms, 44 + 136 = 180 bytes).
+        let mut wav = crate::adpcm2::adpcm2_wav_header(136).to_vec();
+        wav.extend(core::iter::repeat(0u8).take(136));
+        fs.files.borrow_mut().insert(String::from("1.wav"), wav.clone());
+
+        let mut io = FsIndexIo::new(&fs);
+        let mut cursor = segment_index::scan(&mut io, [0x42; 16], |_, _| {}).unwrap();
+        record_sealed_segment(&fs, &mut cursor, 1, 0, 512, 8_000, 1, REASON_NORMAL).unwrap();
+
+        let mut seen = 0usize;
+        let scanned = scan_session_records(&fs, 0, true, |_, _, _, rec| {
+            assert_eq!(rec.sample_rate, 8_000);
+            assert_eq!(rec.frames, 512);
+            assert_eq!(rec.bytes, wav.len() as u64);
+            seen += 1;
+            true
+        });
+        assert!(scanned.is_ok());
+        assert_eq!(seen, 1);
     }
 }

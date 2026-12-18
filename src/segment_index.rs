@@ -85,8 +85,20 @@ fn valid_segment(s: &SegmentRecord, cursor: &Cursor) -> bool {
         || crate::recovery::pcm16_header(s.sample_rate, s.channels, s.frames).is_err() {
         return false;
     }
-    s.frames.checked_mul(s.channels as u64).and_then(|v| v.checked_mul(2)).and_then(|v| v.checked_add(44)) == Some(s.bytes)
-        && s.bytes <= u32::MAX as u64
+    let pcm16_bytes = s
+        .frames
+        .checked_mul(s.channels as u64)
+        .and_then(|v| v.checked_mul(2))
+        .and_then(|v| v.checked_add(44));
+    // 2-bit block-adaptive ADPCM (`0x5A32`, 8 kHz mono): 256 samples -> 68 bytes.
+    let adpcm2_bytes = (s.sample_rate == 8_000 && s.channels == 1 && s.frames % 256 == 0)
+        .then(|| {
+            (s.frames / 256)
+                .checked_mul(68)
+                .and_then(|v| v.checked_add(44))
+        })
+        .flatten();
+    (pcm16_bytes == Some(s.bytes) || adpcm2_bytes == Some(s.bytes)) && s.bytes <= u32::MAX as u64
 }
 
 fn valid_entry(entry: &IndexEntry, cursor: &Cursor) -> bool {
