@@ -1145,7 +1145,7 @@ mod device_ui {
         title: &str,
         subtitle: &str,
     ) -> i32 {
-        unsafe { create_info_card_font(parent, x, y, width, viewport, title, subtitle, 20) }
+        unsafe { create_info_card_font(parent, x, y, width, viewport, title, subtitle, 22) }
     }
 
     unsafe fn create_info_card_font(
@@ -1158,11 +1158,11 @@ mod device_ui {
         subtitle: &str,
         title_px: i32,
     ) -> i32 {
-        let height = 82;
+        let height = 88;
         let card = unsafe { aeris_card_in(parent, Rect::new(x, y, width, height), viewport) };
         if !card.is_null() {
             unsafe { lvx_object_clear_flag(card, lv::CLICKABLE) };
-            let (title_y, sub_y) = if title_px <= 16 { (15, 43) } else { (16, 44) };
+            let (title_y, sub_y) = if title_px <= 18 { (17, 46) } else { (16, 46) };
             let title_lbl = unsafe {
                 cards::text_font(
                     card,
@@ -1170,7 +1170,7 @@ mod device_ui {
                     8,
                     title_y,
                     width - 16,
-                    24,
+                    26,
                     Color::PrimaryText.resolve(),
                     Font::Medium24,
                     title_px,
@@ -1189,7 +1189,7 @@ mod device_ui {
                     24,
                     Color::SecondaryText.resolve_or(0xAAAAAA),
                     Font::Small24,
-                    16,
+                    18,
                 )
             };
             if !sub_lbl.is_null() {
@@ -1455,7 +1455,7 @@ mod device_ui {
             viewport,
             WORKS_WITH_CANOPUS,
             strings.about_canopus_sub,
-            16,
+            17,
         );
         y += h3 + 8;
 
