@@ -31,10 +31,10 @@ pub mod ui;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RESIDENT: AtomicBool = AtomicBool::new(false);
-static EXPORT_ENABLED: AtomicBool = AtomicBool::new(false);
+static EXPORT_ENABLED: AtomicBool = AtomicBool::new(true);
 static EXPORT_GEN: AtomicU32 = AtomicU32::new(1);
 static SLEEP_PAUSE_EXPERIMENTAL: AtomicBool = AtomicBool::new(false);
-static AUTO_FREE_AFTER_SYNC: AtomicBool = AtomicBool::new(false);
+static AUTO_FREE_AFTER_SYNC: AtomicBool = AtomicBool::new(true);
 static OTA_RESERVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static RECORDING_QUALITY: AtomicU8 = AtomicU8::new(config::RecordingQuality::High16k as u8);
 static SESSION_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -373,10 +373,10 @@ pub extern "C" fn canopus_mod_prepare(ctx: *const ContextV1) -> i32 {
     let _ = ctx;
     ACTIVE.store(false, Ordering::Release);
     RESIDENT.store(false, Ordering::Release);
-    EXPORT_ENABLED.store(false, Ordering::Release);
+    EXPORT_ENABLED.store(true, Ordering::Release);
     EXPORT_GEN.fetch_add(1, Ordering::AcqRel);
     SLEEP_PAUSE_EXPERIMENTAL.store(false, Ordering::Release);
-    AUTO_FREE_AFTER_SYNC.store(false, Ordering::Release);
+    AUTO_FREE_AFTER_SYNC.store(true, Ordering::Release);
     OTA_RESERVE_ENABLED.store(true, Ordering::Release);
     RECORDING_QUALITY.store(config::RecordingQuality::High16k as u8, Ordering::Release);
     CONNECT_STATUS.store(-38, Ordering::Release);
@@ -385,7 +385,7 @@ pub extern "C" fn canopus_mod_prepare(ctx: *const ContextV1) -> i32 {
     STARTUP_RECOVERY.store(0, Ordering::Release);
     PAUSED_FOR_SLEEP.store(false, Ordering::Release);
     ui::set_sleep_paused(false);
-    ui::set_export_state(ui::ExportUiState::Idle);
+    ui::set_export_state(ui::ExportUiState::AwaitingConsent);
     ui::set_ui_phase(0);
     unsafe {
         (*core::ptr::addr_of_mut!(SLEEP_CTRL)).reset();
@@ -770,6 +770,9 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             unsafe { ((*c.connect).listen)(ctx, Some(on_message), core::ptr::null_mut()) }
         } else { -38 };
         CONNECT_STATUS.store(status, Ordering::Release);
+        EXPORT_ENABLED.store(true, Ordering::Release);
+        EXPORT_GEN.fetch_add(1, Ordering::AcqRel);
+        ui::set_export_state(ui::ExportUiState::AwaitingConsent);
         if unsafe { services_has(ctx, SVC_LOG, 1) } && !c.log.is_null() {
             let message: &[u8] = if status == 0 {
                 b"daily_record: connect listener ready\0"
@@ -1011,25 +1014,25 @@ mod tests {
 
         // Defaults after prepare
         assert!(!is_sleep_pause_enabled());
-        assert!(!is_auto_free_enabled());
-        assert!(!is_export_enabled());
+        assert!(is_auto_free_enabled());
+        assert!(is_export_enabled());
         assert!(!has_active_recording());
         assert!(!ui::sleep_paused());
-        assert_eq!(ui::export_state(), ui::ExportUiState::Idle);
+        assert_eq!(ui::export_state(), ui::ExportUiState::AwaitingConsent);
 
         // Export toggle updates UI export state
-        set_export_enabled(true);
-        assert!(is_export_enabled());
-        assert_eq!(ui::export_state(), ui::ExportUiState::AwaitingConsent);
         set_export_enabled(false);
         assert!(!is_export_enabled());
         assert_eq!(ui::export_state(), ui::ExportUiState::Idle);
+        set_export_enabled(true);
+        assert!(is_export_enabled());
+        assert_eq!(ui::export_state(), ui::ExportUiState::AwaitingConsent);
 
-        // A missing filesystem must never enable reclamation.
+        // A missing filesystem must never change persisted auto-free state.
         set_auto_free_enabled(core::ptr::null(), false);
-        assert!(!is_auto_free_enabled());
+        assert!(is_auto_free_enabled());
         set_auto_free_enabled(core::ptr::null(), true);
-        assert!(!is_auto_free_enabled());
+        assert!(is_auto_free_enabled());
 
         // Turning OFF sleep pause while PAUSED_FOR_SLEEP clears pause & UI hook immediately
         let (services, mut ctx) = make_mock_context();
@@ -1600,11 +1603,12 @@ mod tests {
         assert_eq!(activate(ctx_ptr), 0);
         // Missing config.bin -> defaults
         assert!(!is_sleep_pause_enabled());
-        assert!(!is_auto_free_enabled());
+        assert!(is_auto_free_enabled());
+        assert!(is_export_enabled());
 
         // Toggle both settings -> persists config.bin through CanopusFsObj
         set_sleep_pause_enabled(ctx_ptr, true);
-        set_auto_free_enabled(ctx_ptr, true);
+        set_auto_free_enabled(ctx_ptr, false);
         assert!(MOCK_VFS.with(|c| c.borrow().files.contains_key("config.bin")));
         assert!(!MOCK_VFS.with(|c| c.borrow().files.contains_key("config.tmp")));
 
@@ -1612,10 +1616,10 @@ mod tests {
         let _ = canopus_mod_stop(ctx_ptr);
         assert_eq!(canopus_mod_prepare(ctx_ptr), 0);
         assert!(!is_sleep_pause_enabled());
-        assert!(!is_auto_free_enabled());
+        assert!(is_auto_free_enabled());
         assert_eq!(activate(ctx_ptr), 0);
         assert!(is_sleep_pause_enabled());
-        assert!(is_auto_free_enabled());
+        assert!(!is_auto_free_enabled());
 
         // Corrupt config.bin -> activate safely falls back to defaults without panicking
         MOCK_VFS.with(|c| {
@@ -1625,7 +1629,7 @@ mod tests {
         assert_eq!(canopus_mod_prepare(ctx_ptr), 0);
         assert_eq!(activate(ctx_ptr), 0);
         assert!(!is_sleep_pause_enabled());
-        assert!(!is_auto_free_enabled());
+        assert!(is_auto_free_enabled());
 
         let _ = canopus_mod_stop(ctx_ptr);
     }

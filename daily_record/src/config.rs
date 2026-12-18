@@ -83,7 +83,7 @@ impl WatchConfig {
     pub const fn default_config() -> Self {
         Self {
             sleep_pause_experimental: false,
-            auto_free_after_sync: false,
+            auto_free_after_sync: true,
             ota_reserve_enabled: true,
             recording_quality: RecordingQuality::High16k,
         }
@@ -312,7 +312,8 @@ mod tests {
     fn default_config_values_match_requirements() {
         let def = WatchConfig::default();
         assert!(!def.sleep_pause_experimental);
-        assert!(!def.auto_free_after_sync);
+        assert!(def.auto_free_after_sync);
+        assert!(def.ota_reserve_enabled);
     }
 
     #[test]
