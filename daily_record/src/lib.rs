@@ -599,7 +599,11 @@ unsafe extern "C" fn on_timer(ctx: *const ContextV1, id: i32, _user: *mut c_void
         let _ = pipe.stop_and_finalize(reason);
         PAUSED_FOR_SLEEP.store(false, Ordering::Release);
         ui::set_sleep_paused(false);
-        ui::set_ui_phase(4);
+        ui::set_ui_phase(if matches!(err, capture_pipeline::PipelineError::OutOfSpace) {
+            5
+        } else {
+            4
+        });
         *core::ptr::addr_of_mut!(ACTIVE_SESSION_ID) = None;
         if let Some(c) = context(ctx) {
             if services_has(ctx, SVC_LOG, 1) && !c.log.is_null() {

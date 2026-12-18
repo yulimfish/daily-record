@@ -18,6 +18,7 @@ pub enum RecordingUiState {
     Error = 4,
     InterruptedRecovery = 5,
     RestartRequired = 6,
+    SpaceFull = 7,
 }
 
 impl RecordingUiState {
@@ -31,6 +32,7 @@ impl RecordingUiState {
             Self::Error => s.state_error,
             Self::InterruptedRecovery => s.state_recovered,
             Self::RestartRequired => s.state_mic_error,
+            Self::SpaceFull => s.state_space_full,
         }
     }
 }
@@ -108,7 +110,7 @@ pub struct UiSnapshot {
     pub startup_recovery: u32,
 }
 
-// UI-visible transition phase: 0 = none, 1 = Starting, 3 = Saving, 4 = Error.
+// UI-visible transition phase: 0 = none, 1 = Starting, 3 = Saving, 4 = Error, 5 = SpaceFull.
 static UI_PHASE: AtomicU8 = AtomicU8::new(0);
 static SLEEP_PAUSED: AtomicU8 = AtomicU8::new(0);
 static EXPORT_STATE: AtomicU8 = AtomicU8::new(0);
@@ -145,6 +147,7 @@ pub const fn derive_recording_state(
         1 => RecordingUiState::Starting,
         3 => RecordingUiState::Saving,
         4 => RecordingUiState::Error,
+        5 => RecordingUiState::SpaceFull,
         _ if running => RecordingUiState::Recording,
         _ if startup_recovery == 3 => RecordingUiState::Error,
         _ if startup_recovery != 0 => RecordingUiState::InterruptedRecovery,
@@ -952,6 +955,7 @@ mod device_ui {
             let session_id = crate::next_session_id(ctx);
             match crate::start_recording(ctx, session_id) {
                 Ok(()) => set_ui_phase(0),
+                Err(crate::capture_pipeline::PipelineError::OutOfSpace) => set_ui_phase(5),
                 Err(_) => set_ui_phase(4),
             }
         }
@@ -2113,6 +2117,12 @@ mod tests {
             remaining_record_secs(crate::config::RecordingQuality::High16k, 100_000),
             0
         );
+        assert_eq!(
+            derive_recording_state(false, 0, 5),
+            RecordingUiState::SpaceFull
+        );
+        assert_eq!(RecordingUiState::SpaceFull.as_str(), "存储已满");
         crate::i18n::set_language(crate::i18n::Language::En);
+        assert_eq!(RecordingUiState::SpaceFull.as_str(), "Storage full");
     }
 }
