@@ -90,9 +90,11 @@ impl ActiveTransfer {
         // Daily Record v1 publishes exactly one independent WAV per object.
         let [part] = manifest.segments.as_slice() else { return Err("invalid v1 segment count".into()) };
         if manifest.start_ms != self.entry.start_ms || u64::from(part.bytes) != self.entry.bytes
-            || part.bytes as usize > persist::MAX_SEGMENT_BYTES || part.rate != 16_000 || part.channels != 1
+            || part.bytes as usize > persist::MAX_SEGMENT_BYTES
+            || !matches!(part.rate, 8_000 | 16_000) || part.channels != 1
             || part.frames.checked_mul(2).and_then(|n| n.checked_add(44)) != Some(self.entry.bytes)
-            || self.entry.duration_ms != part.frames / 16 || self.entry.interrupted != (manifest.reason != 0) {
+            || self.entry.duration_ms != part.frames.saturating_mul(1000) / u64::from(part.rate)
+            || self.entry.interrupted != (manifest.reason != 0) {
             return Err("LIST and WAV manifest disagree".into());
         }
         if let Some(seg) = store.get_segment(&self.entry.id) {

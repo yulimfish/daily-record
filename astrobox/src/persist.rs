@@ -154,11 +154,15 @@ pub(crate) fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
 pub(crate) const MAX_SEGMENT_BYTES: usize = 256 * 1024;
 
 pub fn is_valid_wav(wav: &[u8]) -> bool {
-    (46..=MAX_SEGMENT_BYTES).contains(&wav.len()) && wav.len() % 2 == 0
-        && &wav[..4] == b"RIFF" && &wav[4..8] == &((wav.len() - 8) as u32).to_le_bytes()
+    if !(46..=MAX_SEGMENT_BYTES).contains(&wav.len()) || wav.len() % 2 != 0 {
+        return false;
+    }
+    let sample_rate = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
+    let byte_rate = u32::from_le_bytes([wav[28], wav[29], wav[30], wav[31]]);
+    &wav[..4] == b"RIFF" && &wav[4..8] == &((wav.len() - 8) as u32).to_le_bytes()
         && &wav[8..16] == b"WAVEfmt " && wav[16..20] == 16u32.to_le_bytes()
         && wav[20..22] == 1u16.to_le_bytes() && wav[22..24] == 1u16.to_le_bytes()
-        && wav[24..28] == 16_000u32.to_le_bytes() && wav[28..32] == 32_000u32.to_le_bytes()
+        && matches!(sample_rate, 8_000 | 16_000) && byte_rate == sample_rate * 2
         && wav[32..34] == 2u16.to_le_bytes() && wav[34..36] == 16u16.to_le_bytes()
         && &wav[36..40] == b"data" && wav[40..44] == ((wav.len() - 44) as u32).to_le_bytes()
 }
@@ -481,10 +485,14 @@ pub fn stitch_wav_segments(segments: &[&[u8]]) -> Result<Vec<u8>, String> {
     if segments.is_empty() {
         return Err("no segments to stitch".to_string());
     }
+    let first_rate = segments[0][24..28].to_vec();
     let mut total_pcm: u32 = 0;
     for (idx, wav) in segments.iter().enumerate() {
         if !is_valid_wav(wav) {
             return Err(format!("segment {} is not a valid WAV", idx + 1));
+        }
+        if wav[24..28] != first_rate[..] {
+            return Err("cannot stitch segments with different sample rates".to_string());
         }
         let pcm_len = u32::try_from(wav.len() - 44).map_err(|_| "segment too large".to_string())?;
         total_pcm = total_pcm
@@ -784,5 +792,21 @@ mod tests {
 
         let reloaded = FsPersistStore::new(&dir.0);
         assert_eq!(reloaded.list_segments(), expected);
+    }
+
+    #[test]
+    fn valid_wav_supports_both_8khz_and_16khz_and_blocks_mixed_stitch() {
+        let wav_16k = fake_wav(&[1, 2, 3, 4]);
+        let mut wav_8k = wav_16k.clone();
+        wav_8k[24..28].copy_from_slice(&8_000u32.to_le_bytes());
+        wav_8k[28..32].copy_from_slice(&16_000u32.to_le_bytes());
+        assert!(is_valid_wav(&wav_16k));
+        assert!(is_valid_wav(&wav_8k));
+        assert!(stitch_wav_segments(&[&wav_8k, &wav_8k]).is_ok());
+        assert!(stitch_wav_segments(&[&wav_16k, &wav_8k]).is_err());
+
+        let mut bad_rate = wav_8k.clone();
+        bad_rate[28..32].copy_from_slice(&32_000u32.to_le_bytes());
+        assert!(!is_valid_wav(&bad_rate));
     }
 }
