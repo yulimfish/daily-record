@@ -417,7 +417,29 @@ mod device_ui {
     const FOOTER_BTN_H: i32 = 78;
     const ROUND_BOTTOM_ASSET_NAME: &str = "round-bottom-tintable-v2.bin";
     const ROUND_BOTTOM_ASSET: &[u8] = include_bytes!("round-bottom-tintable.bin.lz4");
-    const SWITCH_OFF_COLOR: u32 = 0x3A3A3C;
+    const REQUIRED_ASSETS: &[(&str, &[u8])] = &[
+        (ROUND_BOTTOM_ASSET_NAME, ROUND_BOTTOM_ASSET),
+        (
+            "band11-caret-right.bin",
+            include_bytes!("assets/band11-caret-right.bin.lz4"),
+        ),
+        (
+            "band11-caret-up-down.bin",
+            include_bytes!("assets/band11-caret-up-down.bin.lz4"),
+        ),
+        (
+            "band11-switch-off.bin",
+            include_bytes!("assets/band11-switch-off.bin.lz4"),
+        ),
+        (
+            "band11-switch-on.bin",
+            include_bytes!("assets/band11-switch-on.bin.lz4"),
+        ),
+        (
+            "band11-switch-thumb.bin",
+            include_bytes!("assets/band11-switch-thumb.bin.lz4"),
+        ),
+    ];
     const DISABLED_BTN_COLOR: u32 = 0x2C2C2E;
 
     fn clock_bytes_with_fallback() -> [u8; 6] {
@@ -463,26 +485,6 @@ mod device_ui {
         }
     }
 
-    struct SwitchWidget {
-        track: Obj,
-        thumb: Obj,
-    }
-
-    impl SwitchWidget {
-        fn set_selected(&self, selected: bool) {
-            if self.track.is_null() || self.thumb.is_null() {
-                return;
-            }
-            let color = if selected {
-                Color::Switch.resolve()
-            } else {
-                SWITCH_OFF_COLOR
-            };
-            lv::style(self.track, 28, color);
-            unsafe { lvx_object_align(self.thumb, 1, if selected { 36 } else { 4 }, 4) };
-        }
-    }
-
     struct UiHandles {
         active: bool,
         interactive: bool,
@@ -512,15 +514,14 @@ mod device_ui {
         // Sync sub-page handles
         sync_scroll: Obj,
         sync_header: Option<CompactHeader>,
-        export_switch: Option<SwitchWidget>,
-        autofree_switch: Option<SwitchWidget>,
+        export_switch: Option<cards::Choice>,
+        autofree_switch: Option<cards::Choice>,
         // Advanced sub-page handles
         adv_scroll: Obj,
         adv_header: Option<CompactHeader>,
-        sleep_switch: Option<SwitchWidget>,
+        sleep_switch: Option<cards::Choice>,
         quality_sub_label: Obj,
-        ota_switch: Option<SwitchWidget>,
-        ota_sub_label: Obj,
+        ota_switch: Option<cards::Choice>,
         // About sub-page handles
         about_scroll: Obj,
         about_header: Option<CompactHeader>,
@@ -561,7 +562,6 @@ mod device_ui {
         sleep_switch: None,
         quality_sub_label: core::ptr::null_mut(),
         ota_switch: None,
-        ota_sub_label: core::ptr::null_mut(),
         about_scroll: core::ptr::null_mut(),
         about_header: None,
     };
@@ -614,7 +614,7 @@ mod device_ui {
                 let app_id = unsafe { launcher::register_app(ctx.cast(), &entry) }?;
                 APP_ID.store(u32::from(app_id), Ordering::Release);
                 unsafe { aeris_ui::device::set_context(ctx.cast()) };
-                if assets::ensure_files(&[(ROUND_BOTTOM_ASSET_NAME, ROUND_BOTTOM_ASSET)]) {
+                if assets::ensure_files(REQUIRED_ASSETS) {
                     ASSETS_READY.store(true, Ordering::Release);
                 }
                 Ok(())
@@ -733,28 +733,20 @@ mod device_ui {
 
         update_footer_button(ui, snap.recording);
 
-        if let Some(ref sw) = ui.export_switch {
+        if let Some(ref mut sw) = ui.export_switch {
             sw.set_selected(crate::is_export_enabled());
         }
-        if let Some(ref sw) = ui.sleep_switch {
+        if let Some(ref mut sw) = ui.sleep_switch {
             sw.set_selected(crate::is_sleep_pause_enabled());
         }
-        if let Some(ref sw) = ui.autofree_switch {
+        if let Some(ref mut sw) = ui.autofree_switch {
             sw.set_selected(crate::is_auto_free_enabled());
         }
-        if let Some(ref sw) = ui.ota_switch {
+        if let Some(ref mut sw) = ui.ota_switch {
             sw.set_selected(crate::is_ota_reserve_enabled());
         }
         if !ui.quality_sub_label.is_null() {
             update_label(ui.quality_sub_label, quality_label(crate::recording_quality()));
-        }
-        if !ui.ota_sub_label.is_null() {
-            let report = crate::fs_space::SpaceQuery::query_data_space(
-                &crate::fs_space::Q66cn179SpaceQuery::new(),
-            );
-            let reserve = crate::current_reserve_bytes(report);
-            let mut ota_buf = [0u8; 48];
-            update_label(ui.ota_sub_label, format_ota_reserve_sub(reserve, &mut ota_buf));
         }
     }
 
@@ -772,7 +764,6 @@ mod device_ui {
         ui.sleep_switch = None;
         ui.quality_sub_label = core::ptr::null_mut();
         ui.ota_switch = None;
-        ui.ota_sub_label = core::ptr::null_mut();
         ui.about_scroll = core::ptr::null_mut();
         ui.about_header = None;
     }
@@ -1060,70 +1051,30 @@ mod device_ui {
         true
     }
 
-    /// Standard AerisUI Band 11 Jump Card (surface + left-aligned title/subtitle + right chevron).
+    /// Official AerisUI Band 11 Jump Card (`cards::jump_card_in`).
     unsafe fn create_jump_card(
         parent: Obj,
         x: i32,
         y: i32,
         width: i32,
-        viewport: aeris_ui::geometry::Viewport,
         title: &str,
         subtitle: &str,
+        indicator: cards::JumpIndicator,
         cb: LvxEventCallback,
     ) -> (i32, Obj) {
-        let height = 88;
-        let card = unsafe { aeris_card_in(parent, Rect::new(x, y, width, height), viewport) };
-        let mut sub_lbl = core::ptr::null_mut();
+        let options = cards::JumpCardOptions {
+            card: cards::CardOptions::default(),
+            indicator,
+        };
+        let height = cards::jump_card_height(width, title, subtitle, options);
+        let (card, detail) = unsafe {
+            cards::jump_card_in(parent, Rect::new(x, y, width, height), title, subtitle, options)
+        };
         if !card.is_null() {
-            unsafe {
-                lvx_object_add_flag(card, lv::CLICKABLE);
-            }
+            unsafe { lvx_object_add_flag(card, lv::CLICKABLE) };
             lv::bind(card, cb, 0);
-            let text_w = width - 18 - 14 - 20 - 4;
-            let _ = unsafe {
-                cards::text_font(
-                    card,
-                    title,
-                    18,
-                    18,
-                    text_w,
-                    24,
-                    Color::PrimaryText.resolve(),
-                    Font::Medium24,
-                    20,
-                )
-            };
-            sub_lbl = unsafe {
-                cards::text_font(
-                    card,
-                    subtitle,
-                    18,
-                    46,
-                    text_w,
-                    22,
-                    Color::SecondaryText.resolve_or(0xAAAAAA),
-                    Font::Small24,
-                    16,
-                )
-            };
-            let chevron = unsafe {
-                cards::text_font(
-                    card,
-                    ">",
-                    width - 28,
-                    (height - 24) / 2,
-                    18,
-                    24,
-                    Color::SecondaryText.resolve_or(0xAAAAAA),
-                    Font::Medium24,
-                    20,
-                )
-            };
-            if !chevron.is_null() {
-                unsafe { lvx_label_set_text_align_center(chevron) };
-            }
         }
-        (height, sub_lbl)
+        (height, detail)
     }
 
     unsafe fn create_info_card(
@@ -1188,82 +1139,27 @@ mod device_ui {
         height
     }
 
+    /// Official AerisUI Band 11 Toggle Card (`lv::card_in` + `cards::Choice::toggle_in`).
     unsafe fn create_switch_card(
         parent: Obj,
         x: i32,
         y: i32,
         width: i32,
-        viewport: aeris_ui::geometry::Viewport,
         title: &str,
         subtitle: &str,
         enabled: bool,
         cb: LvxEventCallback,
-    ) -> (i32, Option<SwitchWidget>, Obj) {
-        let height = 104;
-        let card = unsafe { aeris_card_in(parent, Rect::new(x, y, width, height), viewport) };
-        let mut sub_lbl = core::ptr::null_mut();
-        let widget = if !card.is_null() {
-            unsafe { lvx_object_add_flag(card, lv::CLICKABLE) };
-            lv::bind(card, cb, 0);
-            let track_color = if enabled {
-                Color::Switch.resolve()
-            } else {
-                SWITCH_OFF_COLOR
-            };
-            let track = unsafe { lv::background(card, 64, 32, track_color, 16) };
-            let mut thumb = core::ptr::null_mut();
-            if !track.is_null() {
-                unsafe {
-                    style_box(track, 64, 32, track_color, 255, 16);
-                    lvx_object_align(track, 1, (width - 64) / 2, 10);
-                    lvx_object_clear_flag(track, lv::CLICKABLE | lv::SCROLLABLE);
-                }
-                thumb = unsafe { lv::background(track, 24, 24, 0xFFFFFF, 12) };
-                if !thumb.is_null() {
-                    unsafe {
-                        style_box(thumb, 24, 24, 0xFFFFFF, 255, 12);
-                        lvx_object_align(thumb, 1, if enabled { 36 } else { 4 }, 4);
-                        lvx_object_clear_flag(thumb, lv::CLICKABLE | lv::SCROLLABLE);
-                    }
-                }
-            }
-            let title_lbl = unsafe {
-                cards::text_font(
-                    card,
-                    title,
-                    12,
-                    48,
-                    width - 24,
-                    24,
-                    Color::PrimaryText.resolve(),
-                    Font::Medium24,
-                    20,
-                )
-            };
-            if !title_lbl.is_null() {
-                unsafe { lvx_label_set_text_align_center(title_lbl) };
-            }
-            sub_lbl = unsafe {
-                cards::text_font(
-                    card,
-                    subtitle,
-                    12,
-                    76,
-                    width - 24,
-                    24,
-                    Color::SecondaryText.resolve_or(0xAAAAAA),
-                    Font::Small24,
-                    16,
-                )
-            };
-            if !sub_lbl.is_null() {
-                unsafe { lvx_label_set_text_align_center(sub_lbl) };
-            }
-            Some(SwitchWidget { track, thumb })
-        } else {
-            None
-        };
-        (height, widget, sub_lbl)
+    ) -> (i32, Option<cards::Choice>) {
+        let options = cards::CardOptions::default();
+        let height = cards::toggle_height(width, title, subtitle, options);
+        let card = unsafe { lv::card_in(parent, Rect::new(x, y, width, height)) };
+        if card.is_null() {
+            return (height, None);
+        }
+        unsafe { lvx_object_add_flag(card, lv::CLICKABLE) };
+        lv::bind(card, cb, 0);
+        let choice = unsafe { cards::Choice::toggle_in(card, width, title, subtitle, enabled, options) };
+        (height, Some(choice))
     }
 
     extern "C" fn page_on_signal(
@@ -1356,18 +1252,17 @@ mod device_ui {
     #[inline(never)]
     unsafe fn create_sync_page(root: Obj) -> i32 {
         let strings = crate::i18n::strings();
-        let Some((scroll, viewport, header, inset, card_width)) =
+        let Some((scroll, _viewport, header, inset, card_width)) =
             create_subpage_shell(root, strings.jump_sync_title, on_scroll_sync)
         else {
             return -1;
         };
         let mut y = 4;
-        let (export_h, export_switch, _) = create_switch_card(
+        let (export_h, export_switch) = create_switch_card(
             scroll,
             inset,
             y,
             card_width,
-            viewport,
             strings.switch_export_title,
             strings.switch_export_sub,
             crate::is_export_enabled(),
@@ -1375,12 +1270,11 @@ mod device_ui {
         );
         y += export_h + 8;
 
-        let (autofree_h, autofree_switch, _) = create_switch_card(
+        let (autofree_h, autofree_switch) = create_switch_card(
             scroll,
             inset,
             y,
             card_width,
-            viewport,
             strings.switch_autofree_title,
             strings.switch_autofree_sub,
             crate::is_auto_free_enabled(),
@@ -1401,18 +1295,17 @@ mod device_ui {
     #[inline(never)]
     unsafe fn create_advanced_page(root: Obj) -> i32 {
         let strings = crate::i18n::strings();
-        let Some((scroll, viewport, header, inset, card_width)) =
+        let Some((scroll, _viewport, header, inset, card_width)) =
             create_subpage_shell(root, strings.jump_advanced_title, on_scroll_adv)
         else {
             return -1;
         };
         let mut y = 4;
-        let (sleep_h, sleep_switch, _) = create_switch_card(
+        let (sleep_h, sleep_switch) = create_switch_card(
             scroll,
             inset,
             y,
             card_width,
-            viewport,
             strings.switch_sleep_title,
             strings.switch_sleep_sub,
             crate::is_sleep_pause_enabled(),
@@ -1425,9 +1318,9 @@ mod device_ui {
             inset,
             y,
             card_width,
-            viewport,
             strings.quality_title,
             quality_label(crate::recording_quality()),
+            cards::JumpIndicator::UpDown,
             on_quality_click,
         );
         y += qual_h + 8;
@@ -1435,15 +1328,14 @@ mod device_ui {
         let report = crate::fs_space::SpaceQuery::query_data_space(
             &crate::fs_space::Q66cn179SpaceQuery::new(),
         );
-        let reserve = crate::current_reserve_bytes(report);
+        let reserve = crate::fs_space::effective_reserve_bytes(true, report);
         let mut ota_buf = [0u8; 48];
         let ota_sub = format_ota_reserve_sub(reserve, &mut ota_buf);
-        let (ota_h, ota_switch, ota_sub_label) = create_switch_card(
+        let (ota_h, ota_switch) = create_switch_card(
             scroll,
             inset,
             y,
             card_width,
-            viewport,
             strings.ota_reserve_title,
             ota_sub,
             crate::is_ota_reserve_enabled(),
@@ -1459,7 +1351,6 @@ mod device_ui {
         ui.sleep_switch = sleep_switch;
         ui.quality_sub_label = quality_sub_label;
         ui.ota_switch = ota_switch;
-        ui.ota_sub_label = ota_sub_label;
         0
     }
 
@@ -1706,9 +1597,9 @@ mod device_ui {
             }
             y += 122 + 8;
 
-            // AerisUI Band 11 Jump Cards to the 3 sub-pages.
+            // Official AerisUI Band 11 Jump Cards to the 3 sub-pages.
             if !ASSETS_READY.load(Ordering::Acquire) {
-                if assets::ensure_files(&[(ROUND_BOTTOM_ASSET_NAME, ROUND_BOTTOM_ASSET)]) {
+                if assets::ensure_files(REQUIRED_ASSETS) {
                     ASSETS_READY.store(true, Ordering::Release);
                 }
             }
@@ -1718,9 +1609,9 @@ mod device_ui {
                 inset,
                 y,
                 card_width,
-                viewport,
                 strings.jump_sync_title,
                 strings.jump_sync_sub,
+                cards::JumpIndicator::Chevron,
                 on_open_sync,
             );
             y += sync_h + 8;
@@ -1730,9 +1621,9 @@ mod device_ui {
                 inset,
                 y,
                 card_width,
-                viewport,
                 strings.jump_advanced_title,
                 strings.jump_advanced_sub,
+                cards::JumpIndicator::Chevron,
                 on_open_advanced,
             );
             y += adv_h + 8;
@@ -1742,9 +1633,9 @@ mod device_ui {
                 inset,
                 y,
                 card_width,
-                viewport,
                 strings.jump_about_title,
                 strings.jump_about_sub,
+                cards::JumpIndicator::Chevron,
                 on_open_about,
             );
             y += about_h + 8;

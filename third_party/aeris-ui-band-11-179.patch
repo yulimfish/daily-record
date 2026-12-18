@@ -1,8 +1,8 @@
 diff --git a/crates/aeris-ui/Cargo.toml b/crates/aeris-ui/Cargo.toml
-index ec7ac46..720f9ac 100644
+index ec7ac46..863df41 100644
 --- a/crates/aeris-ui/Cargo.toml
 +++ b/crates/aeris-ui/Cargo.toml
-@@ -24,8 +24,9 @@ band-11 = [
+@@ -24,8 +24,10 @@ band-11 = [
      "dep:canopus-target-private",
      "dep:canopus-target-generated",
      "dep:rolling-digits",
@@ -10,6 +10,60 @@ index ec7ac46..720f9ac 100644
  ]
 +band-11-155 = ["band-11", "canopus-target-private/target-xiaomi-band-11-4-100-155"]
 +band-11-179 = ["band-11", "canopus-target-private/target-xiaomi-band-11-4-100-179"]
++slim-assets = []
  redmi-watch-6 = [
      "dep:canopus-abi",
      "dep:canopus-runtime",
+diff --git a/crates/aeris-ui/src/device/assets.rs b/crates/aeris-ui/src/device/assets.rs
+index af606f3..5e29797 100644
+--- a/crates/aeris-ui/src/device/assets.rs
++++ b/crates/aeris-ui/src/device/assets.rs
+@@ -529,7 +529,12 @@ fn ensure_transformed(
+ #[cfg(not(target_arch = "wasm32"))]
+ const HEX: &[u8; 16] = b"0123456789abcdef";
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(all(not(target_arch = "wasm32"), feature = "slim-assets"))]
++pub(super) fn themed_status_path<'a>(_path: &[u8], _name: &'a mut [u8; 96]) -> Option<&'a [u8]> {
++    None
++}
++
++#[cfg(all(not(target_arch = "wasm32"), not(feature = "slim-assets")))]
+ pub(super) fn themed_status_path<'a>(path: &[u8], name: &'a mut [u8; 96]) -> Option<&'a [u8]> {
+     let source = core::str::from_utf8(path.strip_suffix(b"\0")?).ok()?;
+     let tint = status_art_tint(source)?;
+@@ -560,7 +565,12 @@ pub(super) fn horizontal_slider_path<'a>(path: &[u8], name: &'a mut [u8; 96]) ->
+     })
+ }
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(all(not(target_arch = "wasm32"), feature = "slim-assets"))]
++pub(super) fn themed_round_path<'a>(_path: &[u8], _name: &'a mut [u8; 96]) -> Option<&'a [u8]> {
++    None
++}
++
++#[cfg(all(not(target_arch = "wasm32"), not(feature = "slim-assets")))]
+ pub(super) fn themed_round_path<'a>(path: &[u8], name: &'a mut [u8; 96]) -> Option<&'a [u8]> {
+     let source = core::str::from_utf8(path.strip_suffix(b"\0")?).ok()?;
+     let (accent, stock) = round_glass_tint(source)?;
+diff --git a/crates/aeris-ui/src/device/lv.rs b/crates/aeris-ui/src/device/lv.rs
+index eeb2179..57cd099 100644
+--- a/crates/aeris-ui/src/device/lv.rs
++++ b/crates/aeris-ui/src/device/lv.rs
+@@ -29,7 +29,7 @@ pub const BG_OPA: u32 = 29;
+ pub(super) const BG_GRAD_DIR: u32 = 32;
+ pub(super) const BG_GRAD_COLOR: u32 = 35;
+ pub(super) const IMAGE_OPA: u32 = 68;
+-pub(super) const RADIUS: u32 = 44;
++pub(super) const RADIUS: u32 = if cfg!(feature = "band-11") { 12 } else { 44 };
+ const BORDER_WIDTH: u32 = 48;
+ const BORDER_OPA: u32 = 50;
+ const IMAGE_RECOLOR: u32 = 69;
+@@ -238,6 +238,7 @@ pub unsafe fn background(parent: Obj, width: i32, height: i32, color: u32, radiu
+         return object;
+     }
+     unsafe {
++        lvx_object_remove_style_all(object);
+         lvx_object_set_size(object, width, height);
+         lvx_object_align(object, ALIGN_TOP_LEFT, 0, 0);
+     }

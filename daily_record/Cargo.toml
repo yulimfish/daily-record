@@ -15,6 +15,7 @@ device = [
     "i18n",
     "dep:canopus-target-private",
     "aeris-ui/band-11-179",
+    "aeris-ui/slim-assets",
 ]
 
 [dependencies]
