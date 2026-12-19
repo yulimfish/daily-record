@@ -90,7 +90,7 @@ impl ActiveTransfer {
         // Daily Record v1 publishes exactly one independent WAV per object.
         let [part] = manifest.segments.as_slice() else { return Err("invalid v1 segment count".into()) };
         let pcm16_size = part.frames.checked_mul(2).and_then(|n| n.checked_add(44));
-        let adpcm2_size = (part.rate == crate::adpcm2::ADPCM2_RATE_HZ
+        let adpcm2_size = (matches!(part.rate, 8_000 | 16_000)
             && part.frames % crate::adpcm2::BLOCK_SAMPLES as u64 == 0)
             .then(|| {
                 (part.frames / crate::adpcm2::BLOCK_SAMPLES as u64)

@@ -346,6 +346,7 @@ pub fn quality_label(quality: crate::config::RecordingQuality) -> &'static str {
         crate::config::RecordingQuality::High16k => s.quality_high,
         crate::config::RecordingQuality::Standard8k => s.quality_std,
         crate::config::RecordingQuality::Long8k => s.quality_long,
+        crate::config::RecordingQuality::Long16k => s.quality_long16,
     }
 }
 

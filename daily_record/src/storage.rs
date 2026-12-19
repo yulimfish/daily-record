@@ -925,7 +925,11 @@ fn recover_renamed_wav<F: FsOps>(fs: &F, meta: &SessionMeta, cursor: &mut Cursor
             && pcm % block == 0
             && pcm >= meta.verified_pcm_len
             && size <= daily_record_core::recording::DEFAULT_SEGMENT_BUDGET_BYTES
-            && u32::try_from(pcm).map(crate::adpcm2::adpcm2_wav_header).ok() == Some(header);
+            && matches!(meta.sample_rate, 8_000 | 16_000)
+            && u32::try_from(pcm)
+                .map(|n| crate::adpcm2::adpcm2_wav_header_with_rate(meta.sample_rate, n))
+                .ok()
+                == Some(header);
         (frames, ok)
     } else {
         let frame_bytes = 2 * u64::from(meta.channels);
@@ -1626,7 +1630,7 @@ fn recover_adpcm2_open_tmp<F: FsOps>(
     };
     let copy_res = (|| -> Result<[u8; 32], ()> {
         let mut hasher = Sha256::new();
-        let hdr = crate::adpcm2::adpcm2_wav_header(data_u32);
+        let hdr = crate::adpcm2::adpcm2_wav_header_with_rate(meta.sample_rate, data_u32);
         write_all_fd(fs, dst_fd, &hdr)?;
         hasher.update(&hdr);
         fs.seek(src_fd, 44)?;
@@ -2204,7 +2208,7 @@ pub(crate) fn scan_session_records<F: FsOps, V: FnMut([u8; 16], u64, u64, &Segme
                     .checked_mul(u64::from(channels))
                     .and_then(|v| v.checked_mul(2))
                     .and_then(|v| v.checked_add(44));
-                let adpcm2_wav_bytes = (sample_rate == crate::adpcm2::ADPCM2_RATE_HZ
+                let adpcm2_wav_bytes = (matches!(sample_rate, 8_000 | 16_000)
                     && channels == 1
                     && frames % crate::adpcm2::BLOCK_SAMPLES as u64 == 0)
                     .then(|| {

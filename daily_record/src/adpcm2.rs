@@ -12,6 +12,12 @@ pub const BLOCK_BYTES: usize = 68;
 pub const WAV_FORMAT_ADPCM2: u16 = 0x5A32;
 pub const ADPCM2_RATE_HZ: u32 = 8_000;
 pub const ADPCM2_BYTES_PER_SEC: u32 = 2_125;
+pub const ADPCM2_16K_RATE_HZ: u32 = 16_000;
+pub const ADPCM2_16K_BYTES_PER_SEC: u32 = 4_250;
+
+pub const fn adpcm2_bytes_per_sec(rate_hz: u32) -> u32 {
+    (rate_hz * BLOCK_BYTES as u32) / BLOCK_SAMPLES as u32
+}
 
 #[rustfmt::skip]
 const STEP_TABLE: [i32; 89] = [
@@ -115,6 +121,11 @@ pub fn decode_block(block: &[u8; BLOCK_BYTES], out: &mut [i16; BLOCK_SAMPLES]) {
 
 /// Builds a 44-byte WAV header for 8 kHz mono 2-bit ADPCM (`0x5A32`).
 pub fn adpcm2_wav_header(data_bytes: u32) -> [u8; 44] {
+    adpcm2_wav_header_with_rate(ADPCM2_RATE_HZ, data_bytes)
+}
+
+/// Builds a 44-byte WAV header for `rate_hz` (`8_000` or `16_000`) mono 2-bit ADPCM (`0x5A32`).
+pub fn adpcm2_wav_header_with_rate(rate_hz: u32, data_bytes: u32) -> [u8; 44] {
     let mut h = [0u8; 44];
     let riff_size = data_bytes.saturating_add(36);
     h[0..4].copy_from_slice(b"RIFF");
@@ -123,8 +134,8 @@ pub fn adpcm2_wav_header(data_bytes: u32) -> [u8; 44] {
     h[16..20].copy_from_slice(&16u32.to_le_bytes());
     h[20..22].copy_from_slice(&WAV_FORMAT_ADPCM2.to_le_bytes());
     h[22..24].copy_from_slice(&1u16.to_le_bytes());
-    h[24..28].copy_from_slice(&ADPCM2_RATE_HZ.to_le_bytes());
-    h[28..32].copy_from_slice(&ADPCM2_BYTES_PER_SEC.to_le_bytes());
+    h[24..28].copy_from_slice(&rate_hz.to_le_bytes());
+    h[28..32].copy_from_slice(&adpcm2_bytes_per_sec(rate_hz).to_le_bytes());
     h[32..34].copy_from_slice(&(BLOCK_BYTES as u16).to_le_bytes());
     h[34..36].copy_from_slice(&2u16.to_le_bytes());
     h[36..40].copy_from_slice(b"data");

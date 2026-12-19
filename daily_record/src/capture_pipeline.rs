@@ -11,7 +11,7 @@ use daily_record_core::recording::{
 use daily_record_core::recovery::pcm16_header;
 use daily_record_core::segment_index::{self, Cursor, REASON_NORMAL};
 
-use crate::adpcm2::{adpcm2_wav_header, Adpcm2Encoder, BLOCK_BYTES, BLOCK_SAMPLES};
+use crate::adpcm2::{adpcm2_wav_header_with_rate, Adpcm2Encoder, BLOCK_BYTES, BLOCK_SAMPLES};
 use crate::fs_space::{Q66cn179SpaceQuery, SpaceQuery, LOW_SPACE_WARN_BYTES};
 use crate::mic::{FirmwareMicOps, MicCapture, MicError, Q66cn179FirmwareMic, CHANNELS, SAMPLE_RATE_HZ};
 use crate::storage::{
@@ -314,7 +314,7 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
             }
         }
         let placeholder = if self.compressed_8k {
-            adpcm2_wav_header(0)
+            adpcm2_wav_header_with_rate(u32::from(self.sample_rate_hz), 0)
         } else {
             [0u8; 44]
         };
@@ -374,7 +374,7 @@ impl<Q: SpaceQuery> Sink for CanopusFsSink<Q> {
         }
         let header = if self.compressed_8k {
             let data_bytes = u32::try_from(self.pcm_written).map_err(|_| ())?;
-            adpcm2_wav_header(data_bytes)
+            adpcm2_wav_header_with_rate(u32::from(self.sample_rate_hz), data_bytes)
         } else {
             pcm16_header(u32::from(self.sample_rate_hz), CHANNELS, frames).map_err(|_| ())?
         };

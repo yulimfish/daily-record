@@ -26,8 +26,9 @@ An all-day voice recorder **Canopus** native module and **AstroBox NG** companio
 ## Key Features
 
 - **All-Day Segmented Capture & Crash-Safe Storage**
-  - Supports three quality presets with live remaining recording duration estimation (accounting for OTA reserve space):
+  - Supports four quality presets with live remaining recording duration estimation (accounting for OTA reserve space):
     - **High 16 kHz** (mono 16-bit PCM, `32,000 B/s`, default)
+    - **Long 16 kHz** (2-bit block-adaptive ADPCM `0x5A32`, `4,250 B/s`, preserves 16 kHz bandwidth, ~4.1 hours per 60 MB; transparently decoded to standard 16 kHz PCM16 WAV on AstroBox export)
     - **Standard 8 kHz** (mono 16-bit PCM, `16,000 B/s`, 2x storage duration)
     - **Long 8 kHz** (2-bit block-adaptive ADPCM `0x5A32`, `2,125 B/s`, ~8.2 hours per 60 MB; transparently decoded to standard 8 kHz PCM16 WAV on AstroBox export)
   - Seals segments frequently at `256 KiB` (including 44 B WAV header) to minimize data loss on sudden power-off; supports multi-session archive rotation (`a<slot>_*`) and persistent wall-clock timestamps (`seg_times.bin`).

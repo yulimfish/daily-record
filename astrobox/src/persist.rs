@@ -174,8 +174,8 @@ pub fn is_valid_wav(wav: &[u8]) -> bool {
         return false;
     }
     if fmt_tag == crate::adpcm2::WAV_FORMAT_ADPCM2 {
-        sample_rate == crate::adpcm2::ADPCM2_RATE_HZ
-            && byte_rate == crate::adpcm2::ADPCM2_BYTES_PER_SEC
+        matches!(sample_rate, 8_000 | 16_000)
+            && byte_rate == crate::adpcm2::adpcm2_bytes_per_sec(sample_rate)
             && block_align == crate::adpcm2::BLOCK_BYTES as u16
             && bits_per_sample == 2
             && (wav.len() - 44) >= crate::adpcm2::BLOCK_BYTES

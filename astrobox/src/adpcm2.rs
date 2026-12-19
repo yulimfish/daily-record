@@ -8,6 +8,10 @@ pub const WAV_FORMAT_ADPCM2: u16 = 0x5A32;
 pub const ADPCM2_RATE_HZ: u32 = 8_000;
 pub const ADPCM2_BYTES_PER_SEC: u32 = 2_125;
 
+pub const fn adpcm2_bytes_per_sec(rate_hz: u32) -> u32 {
+    (rate_hz * BLOCK_BYTES as u32) / BLOCK_SAMPLES as u32
+}
+
 #[rustfmt::skip]
 const STEP_TABLE: [i32; 89] = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
@@ -44,8 +48,8 @@ pub fn is_adpcm2_wav(wav: &[u8]) -> bool {
         && u16::from_le_bytes([wav[20], wav[21]]) == WAV_FORMAT_ADPCM2
 }
 
-/// If `wav` is `0x5A32` 2-bit ADPCM, decodes it into a standard 8 kHz 16-bit PCM WAV.
-/// Otherwise returns the input slice unchanged.
+/// If `wav` is `0x5A32` 2-bit ADPCM (`8 kHz` or `16 kHz`), decodes it into a
+/// standard 16-bit PCM WAV at the same sample rate. Otherwise returns unchanged.
 pub fn decode_if_adpcm2(wav: &[u8]) -> Result<Cow<'_, [u8]>, String> {
     if wav.len() < 44 {
         return Err("WAV too short".to_string());
@@ -53,6 +57,10 @@ pub fn decode_if_adpcm2(wav: &[u8]) -> Result<Cow<'_, [u8]>, String> {
     let fmt_tag = u16::from_le_bytes([wav[20], wav[21]]);
     if fmt_tag != WAV_FORMAT_ADPCM2 {
         return Ok(Cow::Borrowed(wav));
+    }
+    let sample_rate = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
+    if !matches!(sample_rate, 8_000 | 16_000) {
+        return Err("unsupported ADPCM2 sample rate".to_string());
     }
     let data = &wav[44..];
     if data.is_empty() || data.len() % BLOCK_BYTES != 0 {
@@ -67,8 +75,8 @@ pub fn decode_if_adpcm2(wav: &[u8]) -> Result<Cow<'_, [u8]>, String> {
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&ADPCM2_RATE_HZ.to_le_bytes());
-    out.extend_from_slice(&(ADPCM2_RATE_HZ * 2).to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
     out.extend_from_slice(&2u16.to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");

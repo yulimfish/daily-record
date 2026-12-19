@@ -90,8 +90,8 @@ fn valid_segment(s: &SegmentRecord, cursor: &Cursor) -> bool {
         .checked_mul(s.channels as u64)
         .and_then(|v| v.checked_mul(2))
         .and_then(|v| v.checked_add(44));
-    // 2-bit block-adaptive ADPCM (`0x5A32`, 8 kHz mono): 256 samples -> 68 bytes.
-    let adpcm2_bytes = (s.sample_rate == 8_000 && s.channels == 1 && s.frames % 256 == 0)
+    // 2-bit block-adaptive ADPCM (`0x5A32`, 8 kHz or 16 kHz mono): 256 samples -> 68 bytes.
+    let adpcm2_bytes = (matches!(s.sample_rate, 8_000 | 16_000) && s.channels == 1 && s.frames % 256 == 0)
         .then(|| {
             (s.frames / 256)
                 .checked_mul(68)
